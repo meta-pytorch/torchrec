@@ -6,14 +6,29 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import contextlib
 import unittest
-from typing import Any, Callable, cast, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    cast,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 from unittest.mock import patch
 
 import torch
+import torch._functorch.partitioners as partitioners
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters
 from torch._functorch.aot_autograd import make_boxed_func
+from torch._functorch.partitioners import min_cut_rematerialization_partition
+from torch._inductor.custom_graph_pass import CustomGraphPass, CustomPartitionerFn
 from torch.utils._python_dispatch import TorchDispatchMode
 from torchrec.distributed.maglev.data_parallel import (
     _accumulate_weight_grads,
@@ -30,6 +45,8 @@ from torchrec.distributed.maglev.split_backward import (
     Compiler,
     eager_compiler,
     inductor_compiler,
+    MAGLEV_SPLIT_BACKEND_NAME,
+    register_maglev_split_backend,
     SplitBackwardBackend,
 )
 from torchrec.distributed.maglev.stage import StageWrapper
@@ -86,6 +103,48 @@ class _RecordingCompiler:
     ) -> Callable[..., Any]:
         self.graphs.append(gm)
         return self._compiler(gm, example_inputs)
+
+
+class _CountingPartitioner(CustomPartitionerFn):
+    """A ``custom_partitioner_fn`` that counts its calls and partitions by min-cut."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def uuid(self) -> Any:
+        return "counting-partitioner"
+
+    def __call__(
+        self, gm: torch.fx.GraphModule, joint_inputs: Sequence[object], **kwargs: Any
+    ) -> Tuple[torch.fx.GraphModule, torch.fx.GraphModule]:
+        self.calls += 1
+        return min_cut_rematerialization_partition(gm, joint_inputs, **kwargs)
+
+
+class _CountingJointPass(CustomGraphPass):
+    """A ``joint_custom_post_pass`` that counts the joint graphs it sees."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def uuid(self) -> Any:
+        return "counting-joint-pass"
+
+    def __call__(self, graph: torch.fx.Graph) -> None:
+        self.calls += 1
+
+
+class _Budgeted(torch.nn.Module):
+    """A dense block whose whole forward runs under one activation memory budget."""
+
+    def __init__(self, budget: float) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4)
+        self.budget = budget
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        with torch.autograd.graph.region_activation_memory_budget(self.budget):
+            return self.linear(value).sin()
 
 
 def _model() -> MaglevTestModel:
@@ -277,6 +336,24 @@ def _assert_grads_close(actual: torch.nn.Module, expected: torch.nn.Module) -> N
         torch.testing.assert_close(parameter.grad, expected_grads[name], msg=name)
 
 
+@contextlib.contextmanager
+def _recorded_memory_budgets() -> Iterator[List[float]]:
+    """The activation memory budget of every joint graph partitioned in the context."""
+    budgets: List[float] = []
+    choose_saved_values_set = partitioners.choose_saved_values_set
+
+    def recording(
+        joint_graph: torch.fx.Graph, node_info: Any, memory_budget: float = 1
+    ) -> Any:
+        budgets.append(memory_budget)
+        return choose_saved_values_set(
+            joint_graph, node_info, memory_budget=memory_budget
+        )
+
+    with patch.object(partitioners, "choose_saved_values_set", recording):
+        yield budgets
+
+
 # Dynamo skips torchrec/distributed by default, which would leave the test
 # model's dense nets silently eager and every assertion here vacuous.
 @torch._dynamo.config.patch(skip_torchrec=False)
@@ -437,3 +514,156 @@ class SplitBackwardCompileTest(unittest.TestCase):
         self.assertGreater(eager_weight, 0)
         self.assertEqual((compiled_input, compiled_weight), (eager_input, eager_weight))
         _assert_grads_close(compiled, eager)
+
+    def test_split_backend_partitions_with_the_custom_partitioner(self) -> None:
+        """A ``custom_partitioner_fn`` partitions each region; each part still runs alone."""
+        eager = _model()
+        eager_input, eager_weight = _run_split_backward(eager)
+
+        partitioner = _CountingPartitioner()
+        compiler = _RecordingCompiler()
+        with torch._inductor.config.patch(
+            custom_partitioner_fn=partitioner, force_disable_caches=True
+        ):
+            compiled = _model()
+            _compile_dense_nets(compiled, SplitBackwardBackend(compiler))
+            compiled_input, compiled_weight = _run_split_backward(compiled)
+
+        self._assert_captured_whole(_NUM_LAYERS)
+        self.assertEqual(partitioner.calls, _NUM_LAYERS)
+        self.assertEqual(len(compiler.graphs), 3 * _NUM_LAYERS)
+        self.assertEqual(compiled_input, eager_input)
+        self.assertEqual(compiled_weight, eager_weight)
+        _assert_grads_close(compiled, eager)
+
+    def test_split_backend_runs_the_joint_graph_passes(self) -> None:
+        """Inductor's joint-graph passes, a custom one included, run on each region."""
+        eager = _model()
+        eager_input, eager_weight = _run_split_backward(eager)
+
+        joint_pass = _CountingJointPass()
+        with torch._inductor.config.patch(
+            joint_custom_post_pass=joint_pass, force_disable_caches=True
+        ):
+            compiled = _model()
+            _compile_dense_nets(compiled, SplitBackwardBackend(eager_compiler))
+            compiled_input, compiled_weight = _run_split_backward(compiled)
+
+        self._assert_captured_whole(_NUM_LAYERS)
+        self.assertEqual(joint_pass.calls, _NUM_LAYERS)
+        self.assertEqual(compiled_input, eager_input)
+        self.assertEqual(compiled_weight, eager_weight)
+        _assert_grads_close(compiled, eager)
+
+    @unittest.skipIf(
+        not hasattr(torch.autograd.graph, "region_activation_memory_budget"),
+        "this PyTorch has no per-region activation memory budget",
+    )
+    @torch._functorch.config.patch(activation_memory_budget=0.9)
+    def test_split_backend_partitions_under_the_region_memory_budget(self) -> None:
+        """The partitioner sees a region's own budget, not the process-wide one."""
+        torch.manual_seed(0)
+        eager = _Budgeted(0.0)
+        compiled = _Budgeted(0.0)
+        compiled.load_state_dict(eager.state_dict())
+        value = torch.randn(5, 4, requires_grad=True)
+
+        eager.linear(value).sin().sum().backward()
+        with _recorded_memory_budgets() as budgets:
+            torch.compile(compiled, backend=SplitBackwardBackend(eager_compiler))(
+                value
+            ).sum().backward()
+
+        self._assert_captured_whole(1)
+        self.assertEqual(budgets, [0.0])
+        _assert_grads_close(compiled, eager)
+
+    def test_registered_backend_splits_by_name(self) -> None:
+        """``torch.compile(backend=<registered name>)`` runs the split backward."""
+        name = "maglev_split_backward_eager_test"
+        register_maglev_split_backend(name=name, compiler=eager_compiler)
+        eager = _model()
+        eager_input, eager_weight = _run_split_backward(eager)
+
+        compiled = _model()
+        _compile_dense_nets(compiled, name)
+        compiled_input, compiled_weight = _run_split_backward(compiled)
+
+        self._assert_captured_whole(_NUM_LAYERS)
+        self.assertEqual(compiled_input, eager_input)
+        self.assertEqual(compiled_weight, eager_weight)
+        _assert_grads_close(compiled, eager)
+
+    def test_registered_backend_compiles_under_torch_compile_options(self) -> None:
+        """Every extracted graph compiles under the options ``torch.compile`` passes."""
+        wanted = not torch._inductor.config.max_autotune_gemm
+        seen: List[bool] = []
+
+        def recording(
+            gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
+        ) -> Callable[..., Any]:
+            seen.append(torch._inductor.config.max_autotune_gemm)
+            return eager_compiler(gm, example_inputs)
+
+        name = "maglev_split_backward_options_test"
+        register_maglev_split_backend(name=name, compiler=recording)
+        eager = _model()
+        _run_split_backward(eager)
+
+        compiled = _model()
+        for layer in compiled.modules():
+            if isinstance(layer, MaglevLayer):
+                layer.dense = cast(
+                    torch.nn.Module,
+                    torch.compile(
+                        layer.require_dense(),
+                        backend=name,
+                        options={"max_autotune_gemm": wanted},
+                    ),
+                )
+        _run_split_backward(compiled)
+
+        self._assert_captured_whole(_NUM_LAYERS)
+        # Each layer's forward, input-gradient graph and weight-gradient graph.
+        self.assertEqual(seen, [wanted] * (3 * _NUM_LAYERS))
+        _assert_grads_close(compiled, eager)
+
+    def test_registered_backend_compiles_under_the_torch_compile_mode(self) -> None:
+        """Every extracted graph compiles under the mode ``torch.compile`` passes."""
+        self.assertFalse(torch._inductor.config.max_autotune)
+        seen: List[bool] = []
+
+        def recording(
+            gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tensor]
+        ) -> Callable[..., Any]:
+            seen.append(torch._inductor.config.max_autotune)
+            return eager_compiler(gm, example_inputs)
+
+        name = "maglev_split_backward_mode_test"
+        register_maglev_split_backend(name=name, compiler=recording)
+        eager = _model()
+        _run_split_backward(eager)
+
+        compiled = _model()
+        for layer in compiled.modules():
+            if isinstance(layer, MaglevLayer):
+                layer.dense = cast(
+                    torch.nn.Module,
+                    torch.compile(
+                        layer.require_dense(),
+                        backend=name,
+                        mode="max-autotune-no-cudagraphs",
+                    ),
+                )
+        _run_split_backward(compiled)
+
+        self._assert_captured_whole(_NUM_LAYERS)
+        self.assertEqual(seen, [True] * (3 * _NUM_LAYERS))
+        _assert_grads_close(compiled, eager)
+
+    def test_registers_the_inductor_split_backend_under_its_default_name(
+        self,
+    ) -> None:
+        register_maglev_split_backend()
+
+        self.assertIn(MAGLEV_SPLIT_BACKEND_NAME, torch._dynamo.list_backends())
