@@ -10,7 +10,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import cast, Dict, List, Optional
 
 import fbgemm_gpu.sparse_ops  # noqa: F401
 
@@ -18,9 +18,13 @@ import torch
 from torchrec.datasets.criteo import DEFAULT_CAT_NAMES, DEFAULT_INT_NAMES
 from torchrec.datasets.random import RandomRecDataset
 from torchrec.datasets.utils import Batch
+from torchrec.distributed.fused_params import FUSED_PARAM_BOUNDS_CHECK_MODE
 from torchrec.distributed.global_settings import set_propogate_device
+from torchrec.distributed.quant_embeddingbag import QuantEmbeddingBagCollectionSharder
+from torchrec.distributed.types import BoundsCheckMode, ModuleSharder
 from torchrec.fx.tracer import Tracer
 from torchrec.inference.modules import (
+    DEFAULT_FUSED_PARAMS,
     PredictFactory,
     PredictModule,
     quantize_inference_model,
@@ -187,8 +191,22 @@ class DLRMPredictFactory(PredictFactory):
         )
 
         quant_model = quantize_inference_model(module)
+        # Ids come straight from the request, so keep embedding bounds checks
+        # on: out-of-range ids are logged and looked up as row 0.
+        sharder = cast(
+            ModuleSharder[torch.nn.Module],
+            QuantEmbeddingBagCollectionSharder(
+                fused_params={
+                    **DEFAULT_FUSED_PARAMS,
+                    FUSED_PARAM_BOUNDS_CHECK_MODE: BoundsCheckMode.WARNING,
+                }
+            ),
+        )
         sharded_model, _ = shard_quant_model(
-            quant_model, compute_device=device, sharding_device=device
+            quant_model,
+            compute_device=device,
+            sharding_device=device,
+            sharders=[sharder],
         )
 
         batch = {}

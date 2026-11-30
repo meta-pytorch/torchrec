@@ -15,6 +15,7 @@ import torch
 from fbgemm_gpu.split_embedding_configs import SparseType
 from torchrec import PoolingType
 from torchrec.datasets.criteo import DEFAULT_CAT_NAMES, DEFAULT_INT_NAMES
+from torchrec.datasets.utils import Batch
 from torchrec.distributed.fused_params import (
     FUSED_PARAM_LENGTHS_TO_OFFSETS_LOOKUP,
     FUSED_PARAM_REGISTER_TBE_BOOL,
@@ -44,6 +45,7 @@ from torchrec.inference.modules import (
 )
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 
 class InferenceTest(unittest.TestCase):
@@ -104,6 +106,55 @@ class InferenceTest(unittest.TestCase):
         DLRMPredictFactory(model_config).create_predict_module(
             world_size=1, device="cpu"
         )
+
+    def test_dlrm_predict_handles_out_of_range_ids(self) -> None:
+        keys = ["f1", "f2"]
+        num_embeddings = 10
+        sample = Batch(
+            dense_features=torch.rand(2, 4),
+            sparse_features=KeyedJaggedTensor(
+                keys=keys,
+                lengths=torch.tensor([1, 1, 1, 1]),
+                values=torch.tensor([1, 2, 3, 4]),
+            ),
+            labels=torch.zeros(2),
+        )
+        model_config = DLRMModelConfig(
+            dense_arch_layer_sizes=[8],
+            dense_in_features=4,
+            embedding_dim=8,
+            id_list_features_keys=keys,
+            num_embeddings_per_feature=[num_embeddings] * len(keys),
+            num_embeddings=num_embeddings,
+            over_arch_layer_sizes=[8, 1],
+            sample_input=sample,
+        )
+        module = DLRMPredictFactory(model_config).create_predict_module(
+            world_size=1, device="cpu"
+        )
+
+        def predict(lengths: List[int], values: List[int]) -> torch.Tensor:
+            return module(
+                {
+                    "float_features": sample.dense_features,
+                    "id_list_features.lengths": torch.tensor(lengths),
+                    "id_list_features.values": torch.tensor(values),
+                }
+            )["default"]
+
+        # Out-of-range ids are looked up as row 0 instead of reading past the
+        # end of the table.
+        expected = predict([1, 1, 1, 1], [0, 0, 0, 0])
+        for bad_id in [num_embeddings, -2]:
+            with self.subTest(bad_id=bad_id):
+                torch.testing.assert_close(
+                    predict([1, 1, 1, 1], [bad_id, 0, 0, 0]), expected
+                )
+
+        # Lengths that claim more ids than were sent must not read past the
+        # values buffer.
+        predictions = predict([2, 2, 2, 2], [0, 0, 0, 0])
+        self.assertTrue(torch.isfinite(predictions).all())
 
     def test_regroup_module_inference(self) -> None:
         set_propogate_device(True)
