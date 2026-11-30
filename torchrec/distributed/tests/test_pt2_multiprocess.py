@@ -536,8 +536,7 @@ def _test_compile_validate_collectives_rank_fn(
     backend: str,
     local_size: Optional[int] = None,
 ) -> None:
-    # _resolve_enablement_on_leader reads this env var ahead of the JustKnob.
-    # DMP init latches the value, so set it before the model is built.
+    # DMP init reads this value once and keeps it, so set it before the model is built.
     os.environ["TORCHREC_VALIDATE_COLLECTIVES"] = "1"
 
     _test_compile_rank_fn(
