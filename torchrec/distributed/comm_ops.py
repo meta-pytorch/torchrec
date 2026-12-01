@@ -139,23 +139,31 @@ def _is_fp8_rowwise_padding_enabled() -> bool:
     return bool(int(os.environ.get("TORCHREC_ENABLE_FP8_ROWWISE_PADDING", 0)))
 
 
-def _fp8_rowwise_padded_splits(
-    codec: Any, qcomm_ctx: Any, splits: List[int]
-) -> Optional[List[int]]:
-    """
-    Rounds each split up to a multiple of `row_dim` for FP8 rowwise qcomms.
-    Returns None if padding is disabled, the codec is not FP8 rowwise, or every
-    split is already aligned, in which case the comm is unchanged.
-    """
-    if (
-        not _is_fp8_rowwise_padding_enabled()
-        or qcomm_ctx is None
-        or getattr(qcomm_ctx, "row_dim", -1) <= 0
-        or getattr(codec, "_comm_precision", None) != SparseType.FP8
+def _is_mx4_padding_enabled() -> bool:
+    return bool(int(os.environ.get("TORCHREC_ENABLE_MX4_PADDING", 0)))
+
+
+def _qcomm_split_alignment(codec: Any, qcomm_ctx: Any, *, allow_mx4: bool) -> int:
+    """Resolve the split alignment once per collective; zero disables padding."""
+    fp8_enabled = _is_fp8_rowwise_padding_enabled()
+    mx4_enabled = allow_mx4 and _is_mx4_padding_enabled()
+    if not (fp8_enabled or mx4_enabled) or qcomm_ctx is None:
+        return 0
+    row_dim = getattr(qcomm_ctx, "row_dim", -1)
+    if row_dim <= 0:
+        return 0
+    precision = getattr(codec, "_comm_precision", None)
+    if (fp8_enabled and precision == SparseType.FP8) or (
+        mx4_enabled and precision == SparseType.MX4
     ):
+        return row_dim
+    return 0
+
+
+def _qcomm_padded_splits(splits: List[int], alignment: int) -> Optional[List[int]]:
+    if alignment == 0:
         return None
-    row_dim = qcomm_ctx.row_dim
-    padded = [split + (row_dim - split % row_dim) % row_dim for split in splits]
+    padded = [split + (alignment - split % alignment) % alignment for split in splits]
     return padded if padded != splits else None
 
 
@@ -246,6 +254,8 @@ class Request(Awaitable[W]):
         self.send_tensor: Optional[torch.Tensor] = None
         self.a2ai = None  # type: ignore
         self.qcomm_ctx = None  # type: ignore
+        # Receive splits before encoding, reused after decoding.
+        self.padded_output_splits: Optional[List[int]] = None
         self.rsi = None  # type: ignore
         self.agi = None  # type: ignore
         self.wait_function = None  # type: ignore
@@ -910,21 +920,19 @@ def variable_batch_all2all_pooled_sync(
 
     sharded_input_embeddings = input_embeddings.view(-1)
     qcomm_ctx = None
+    padded_output_split_sizes = None
 
     if a2ai.codecs is not None:
         codecs = none_throws(a2ai.codecs)
         qcomm_ctx = codecs.forward.create_context()
-        padded_input_split_sizes = _fp8_rowwise_padded_splits(
-            codecs.forward, qcomm_ctx, input_split_sizes
-        )
+        alignment = _qcomm_split_alignment(codecs.forward, qcomm_ctx, allow_mx4=False)
+        padded_input_split_sizes = _qcomm_padded_splits(input_split_sizes, alignment)
         if padded_input_split_sizes is not None:
             sharded_input_embeddings = _pad_splits(
                 sharded_input_embeddings, input_split_sizes, padded_input_split_sizes
             )
             input_split_sizes = padded_input_split_sizes
-        padded_output_split_sizes = _fp8_rowwise_padded_splits(
-            codecs.forward, qcomm_ctx, output_split_sizes
-        )
+        padded_output_split_sizes = _qcomm_padded_splits(output_split_sizes, alignment)
         if padded_output_split_sizes is not None:
             output_split_sizes = padded_output_split_sizes
 
@@ -974,11 +982,11 @@ def variable_batch_all2all_pooled_sync(
             sharded_output_embeddings,
             qcomm_ctx,
         )
-        splits = none_throws(a2ai.output_splits)
-        padded_splits = _fp8_rowwise_padded_splits(codecs.forward, qcomm_ctx, splits)
-        if padded_splits is not None:
+        if padded_output_split_sizes is not None:
             sharded_output_embeddings = _strip_splits(
-                sharded_output_embeddings, padded_splits, splits
+                sharded_output_embeddings,
+                padded_output_split_sizes,
+                none_throws(a2ai.output_splits),
             )
     return sharded_output_embeddings
 
@@ -1686,9 +1694,7 @@ class All2All_Pooled_Req(Function):
             codecs = none_throws(a2ai.codecs)
             grad_input = codecs.backward.decode(grad_output, myreq.qcomm_ctx)
             splits = [D_local_sum * B_rank for B_rank in batch_size_per_rank]
-            padded_splits = _fp8_rowwise_padded_splits(
-                codecs.backward, myreq.qcomm_ctx, splits
-            )
+            padded_splits = myreq.padded_output_splits
             if padded_splits is not None:
                 grad_input = _strip_splits(grad_input, padded_splits, splits)
             grad_input = grad_input.view(B_global, D_local_sum)
@@ -1795,17 +1801,21 @@ class All2All_Pooled_Wait(Function):
             output_split_sizes = [
                 D_local_sum * B_rank for B_rank in batch_size_per_rank
             ]
-            padded_input_split_sizes = _fp8_rowwise_padded_splits(
-                codecs.backward, qcomm_ctx, input_split_sizes
+            alignment = _qcomm_split_alignment(
+                codecs.backward, qcomm_ctx, allow_mx4=True
+            )
+            padded_input_split_sizes = _qcomm_padded_splits(
+                input_split_sizes, alignment
             )
             if padded_input_split_sizes is not None:
                 sharded_grad_output = _pad_splits(
                     sharded_grad_output, input_split_sizes, padded_input_split_sizes
                 )
                 input_split_sizes = padded_input_split_sizes
-            padded_output_split_sizes = _fp8_rowwise_padded_splits(
-                codecs.backward, qcomm_ctx, output_split_sizes
+            padded_output_split_sizes = _qcomm_padded_splits(
+                output_split_sizes, alignment
             )
+            myreq.padded_output_splits = padded_output_split_sizes
             if padded_output_split_sizes is not None:
                 output_split_sizes = padded_output_split_sizes
             sharded_grad_output = codecs.backward.encode(
@@ -1894,8 +1904,11 @@ class Variable_Batch_All2All_Pooled_Req(Function):
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
             qcomm_ctx = codecs.forward.create_context()
-            padded_input_split_sizes = _fp8_rowwise_padded_splits(
-                codecs.forward, qcomm_ctx, input_split_sizes
+            alignment = _qcomm_split_alignment(
+                codecs.forward, qcomm_ctx, allow_mx4=True
+            )
+            padded_input_split_sizes = _qcomm_padded_splits(
+                input_split_sizes, alignment
             )
             if padded_input_split_sizes is not None:
                 sharded_input_embeddings = _pad_splits(
@@ -1904,9 +1917,10 @@ class Variable_Batch_All2All_Pooled_Req(Function):
                     padded_input_split_sizes,
                 )
                 input_split_sizes = padded_input_split_sizes
-            padded_output_split_sizes = _fp8_rowwise_padded_splits(
-                codecs.forward, qcomm_ctx, output_split_sizes
+            padded_output_split_sizes = _qcomm_padded_splits(
+                output_split_sizes, alignment
             )
+            myreq.padded_output_splits = padded_output_split_sizes
             if padded_output_split_sizes is not None:
                 output_split_sizes = padded_output_split_sizes
 
@@ -1978,9 +1992,7 @@ class Variable_Batch_All2All_Pooled_Req(Function):
             codecs = none_throws(a2ai.codecs)
             grad_input = codecs.backward.decode(grad_output, myreq.qcomm_ctx)
             splits = none_throws(a2ai.input_splits)
-            padded_splits = _fp8_rowwise_padded_splits(
-                codecs.backward, myreq.qcomm_ctx, splits
-            )
+            padded_splits = myreq.padded_output_splits
             if padded_splits is not None:
                 grad_input = _strip_splits(grad_input, padded_splits, splits)
         else:
@@ -2022,12 +2034,7 @@ class Variable_Batch_All2All_Pooled_Wait(Function):
             )
             # pyrefly: ignore[missing-attribute]
             splits = none_throws(a2ai.output_splits)
-            padded_splits = _fp8_rowwise_padded_splits(
-                # pyrefly: ignore[missing-attribute]
-                codecs.forward,
-                myreq.qcomm_ctx,
-                splits,
-            )
+            padded_splits = myreq.padded_output_splits
             if padded_splits is not None:
                 sharded_output_embeddings = _strip_splits(
                     sharded_output_embeddings, padded_splits, splits
@@ -2055,17 +2062,21 @@ class Variable_Batch_All2All_Pooled_Wait(Function):
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
             qcomm_ctx = codecs.backward.create_context()
-            padded_input_split_sizes = _fp8_rowwise_padded_splits(
-                codecs.backward, qcomm_ctx, input_split_sizes
+            alignment = _qcomm_split_alignment(
+                codecs.backward, qcomm_ctx, allow_mx4=True
+            )
+            padded_input_split_sizes = _qcomm_padded_splits(
+                input_split_sizes, alignment
             )
             if padded_input_split_sizes is not None:
                 sharded_grad_output = _pad_splits(
                     sharded_grad_output, input_split_sizes, padded_input_split_sizes
                 )
                 input_split_sizes = padded_input_split_sizes
-            padded_output_split_sizes = _fp8_rowwise_padded_splits(
-                codecs.backward, qcomm_ctx, output_split_sizes
+            padded_output_split_sizes = _qcomm_padded_splits(
+                output_split_sizes, alignment
             )
+            myreq.padded_output_splits = padded_output_split_sizes
             if padded_output_split_sizes is not None:
                 output_split_sizes = padded_output_split_sizes
             sharded_grad_output = codecs.backward.encode(
