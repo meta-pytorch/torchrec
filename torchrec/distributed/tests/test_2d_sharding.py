@@ -24,8 +24,16 @@ from hypothesis import (
 )
 from torchrec.distributed.embedding_types import EmbeddingComputeKernel
 from torchrec.distributed.fbgemm_qcomm_codec import CommType, QCommsConfig
-from torchrec.distributed.planner import ParameterConstraints
-from torchrec.distributed.test_utils.multi_process import MultiProcessTestBase
+from torchrec.distributed.model_parallel import DMPCollection
+from torchrec.distributed.planner import (
+    EmbeddingShardingPlanner,
+    ParameterConstraints,
+    Topology,
+)
+from torchrec.distributed.test_utils.multi_process import (
+    MultiProcessContext,
+    MultiProcessTestBase,
+)
 from torchrec.distributed.test_utils.test_model import (
     TestMixedEmbeddingSparseArch,
     TestSparseNNBase,
@@ -2119,4 +2127,243 @@ class TestFullySharded2DECParallel(MultiProcessTestBase):
             global_constant_batch=True,
             sharding_strategy=sharding_strategy,
             rs_awaitable_hook_module=rs_awaitable_hook_module,
+        )
+
+
+def _test_submodule_pg_reuse(
+    rank: int,
+    world_size: int,
+    world_size_2D: int,
+    tables: List[Any],
+    embedding_groups: Dict[str, List[str]],
+    submodule_sharding_group_size: int,
+    expect_pg_reuse: bool,
+    backend: str = "nccl",
+) -> None:
+    """Worker that builds a 2D DMPCollection with a FULLY_SHARDED top-level model
+    plus a DEFAULT-strategy EmbeddingCollection submodule, then asserts whether the
+    submodule context reuses the default context's process groups.
+
+    Reuse is expected iff the submodule resolves to the same 2D topology as the
+    top-level (same sharding group size and inter-host-allreduce setting).
+    """
+    with MultiProcessContext(rank, world_size, backend) as ctx:
+        assert ctx.pg is not None
+        constraints = {
+            table.name: ParameterConstraints(min_partition=2) for table in tables
+        }
+        local_model = TestMixedEmbeddingSparseArch(
+            tables=tables,
+            embedding_groups=embedding_groups,
+            dense_device=ctx.device,
+            sparse_device=torch.device("meta"),
+            device=torch.device("meta"),
+        )
+
+        ebc_sharder = cast(
+            ModuleSharder[nn.Module],
+            create_test_sharder(
+                SharderType.EMBEDDING_BAG_COLLECTION.value,
+                ShardingType.ROW_WISE.value,
+                EmbeddingComputeKernel.FUSED.value,
+                device=ctx.device,
+            ),
+        )
+        sharders: List[ModuleSharder[nn.Module]] = [ebc_sharder]
+
+        # Top-level plan over the 2D sharding group (EBC tables only).
+        planner = EmbeddingShardingPlanner(
+            topology=Topology(
+                world_size=world_size_2D,
+                compute_device=ctx.device.type,
+                local_world_size=world_size_2D,
+            ),
+            constraints=constraints,
+        )
+        plan = planner.collective_plan(local_model, sharders, ctx.pg)
+
+        # DEFAULT-strategy submodule for the EmbeddingCollection tables.
+        ec_submodule_config = DMPCollectionConfig(
+            module=EmbeddingCollection,
+            sharding_group_size=submodule_sharding_group_size,
+            # pyrefly: ignore[bad-argument-type]
+            plan=None,
+            sharding_strategy=ShardingStrategy.DEFAULT,
+            reuse_process_groups=True,
+        )
+        ec_sharder = cast(
+            ModuleSharder[nn.Module],
+            TestEmbeddingCollectionSharder(
+                sharding_type=ShardingType.ROW_WISE.value,
+                kernel_type=EmbeddingComputeKernel.FUSED.value,
+            ),
+        )
+        sub_planner = EmbeddingShardingPlanner(
+            topology=Topology(
+                world_size=submodule_sharding_group_size,
+                compute_device=ctx.device.type,
+                local_world_size=submodule_sharding_group_size,
+            ),
+            constraints=constraints,
+        )
+        ec_submodule_config.plan = sub_planner.collective_plan(
+            local_model, [ec_sharder], ctx.pg
+        )
+        sharders.append(ec_sharder)
+
+        dmpc = DMPCollection(
+            module=local_model,
+            sharding_group_size=world_size_2D,
+            world_size=world_size,
+            global_pg=ctx.pg,
+            node_group_size=world_size_2D,
+            plan=plan,
+            sharders=sharders,
+            device=ctx.device,
+            use_inter_host_allreduce=False,
+            submodule_configs=[ec_submodule_config],
+            sharding_strategy=ShardingStrategy.FULLY_SHARDED,
+        )
+
+        default_ctx = dmpc._default_ctx
+        sub_ctx = dmpc._submodule_ctxs[0]
+
+        # Strategy must remain per-context regardless of pg sharing.
+        assert default_ctx.sharding_strategy == ShardingStrategy.FULLY_SHARDED
+        assert sub_ctx.sharding_strategy == ShardingStrategy.DEFAULT
+
+        if expect_pg_reuse:
+            assert (
+                sub_ctx.sharding_pg is default_ctx.sharding_pg
+            ), "expected submodule to reuse the default context's sharding_pg"
+            assert (
+                sub_ctx.replica_pg is default_ctx.replica_pg
+            ), "expected submodule to reuse the default context's replica_pg"
+            assert (
+                sub_ctx.device_mesh is default_ctx.device_mesh
+            ), "expected submodule to reuse the default context's device_mesh"
+        else:
+            assert (
+                sub_ctx.sharding_pg is not default_ctx.sharding_pg
+            ), "expected submodule with a different topology to get its own sharding_pg"
+            assert (
+                sub_ctx.replica_pg is not default_ctx.replica_pg
+            ), "expected submodule with a different topology to get its own replica_pg"
+            assert (
+                sub_ctx.device_mesh is not default_ctx.device_mesh
+            ), "expected submodule with a different topology to get its own device_mesh"
+
+
+class TestDynamic2DSubmodulePgReuse(MultiProcessTestBase):
+    """Tests that 2D submodule contexts reuse process groups when their topology
+    matches the top-level, instead of spawning duplicate communicators over an
+    identical rank set."""
+
+    WORLD_SIZE = 4
+    WORLD_SIZE_2D = 2
+
+    def setUp(self, backend: str = "nccl") -> None:
+        super().setUp()
+        self.backend = backend
+
+        ec_tables = [
+            EmbeddingConfig(
+                num_embeddings=(i + 1) * 16,
+                embedding_dim=16,
+                name="table_" + str(i),
+                feature_names=["feature_" + str(i)],
+            )
+            for i in range(2)
+        ]
+        ebc_tables = [
+            EmbeddingBagConfig(
+                num_embeddings=(i + 1) * 16,
+                embedding_dim=16,
+                name="table_" + str(i + 2),
+                feature_names=["feature_" + str(i + 2)],
+                data_type=DataType.FP32,
+            )
+            for i in range(2)
+        ]
+        self.tables = ec_tables + ebc_tables
+        self.embedding_groups = {
+            "group_0": [
+                feature for table in self.tables for feature in table.feature_names
+            ]
+        }
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 4,
+        "Not enough GPUs, this test requires at least four GPUs",
+    )
+    def test_submodule_reuses_pg_when_topology_matches(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_submodule_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            world_size_2D=self.WORLD_SIZE_2D,
+            tables=self.tables,
+            embedding_groups=self.embedding_groups,
+            # Same sharding group size as the top-level -> reuse.
+            submodule_sharding_group_size=self.WORLD_SIZE_2D,
+            expect_pg_reuse=True,
+            backend=self.backend,
+        )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 4,
+        "Not enough GPUs, this test requires at least four GPUs",
+    )
+    def test_submodule_gets_own_pg_when_topology_differs(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_submodule_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            world_size_2D=self.WORLD_SIZE_2D,
+            tables=self.tables,
+            embedding_groups=self.embedding_groups,
+            # Different sharding group size -> distinct process groups.
+            submodule_sharding_group_size=self.WORLD_SIZE,
+            expect_pg_reuse=False,
+            backend=self.backend,
+        )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 4,
+        "Not enough GPUs, this test requires at least four GPUs",
+    )
+    def test_submodule_reuses_pg_training_step(self) -> None:
+        ec_submodule_config = DMPCollectionConfig(
+            module=EmbeddingCollection,
+            sharding_group_size=self.WORLD_SIZE_2D,
+            # pyrefly: ignore[bad-argument-type]
+            plan=None,
+            sharding_strategy=ShardingStrategy.DEFAULT,
+            reuse_process_groups=True,
+        )
+        self._run_multi_process_test(
+            callable=sharding_single_rank_test,
+            world_size=self.WORLD_SIZE,
+            world_size_2D=self.WORLD_SIZE_2D,
+            model_class=TestMixedEmbeddingSparseArch,
+            tables=self.tables,
+            embedding_groups=self.embedding_groups,
+            sharders=[
+                cast(
+                    ModuleSharder[nn.Module],
+                    create_test_sharder(
+                        SharderType.EMBEDDING_BAG_COLLECTION.value,
+                        ShardingType.ROW_WISE.value,
+                        EmbeddingComputeKernel.FUSED.value,
+                        device=torch.device("cuda"),
+                    ),
+                ),
+            ],
+            optim=EmbOptimType.EXACT_SGD,
+            backend=self.backend,
+            constraints={
+                table.name: ParameterConstraints(min_partition=2)
+                for table in self.tables
+            },
+            global_constant_batch=True,
+            submodule_configs=[ec_submodule_config],
+            sharding_strategy=ShardingStrategy.FULLY_SHARDED,
         )
