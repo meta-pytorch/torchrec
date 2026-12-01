@@ -66,12 +66,12 @@ jobs:
       - name: Install PyTorch and CUDA
         shell: bash
         run: |
-          conda run -n build_binary pip install torch==2.15.0
+          conda run -n build_binary pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cu132
       - name: Install fbgemm
         shell: bash
         run: |
           conda run -n build_binary pip install numpy
-          conda run -n build_binary pip install fbgemm-gpu==1.10.0
+          conda run -n build_binary pip install fbgemm-gpu==1.10.0 --index-url https://download.pytorch.org/whl/cu132
       - name: Install Dependencies
         shell: bash
         run: |
@@ -156,13 +156,13 @@ jobs:
       - name: Install PyTorch and CUDA
         shell: bash
         run: |
-          conda run -n build_binary pip install torch==2.15.0
+          conda run -n build_binary pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cu132
       # download wheel from GHA
       - name: Install fbgemm
         shell: bash
         run: |
           conda run -n build_binary pip install numpy
-          conda run -n build_binary pip install fbgemm-gpu==1.10.0
+          conda run -n build_binary pip install fbgemm-gpu==1.10.0 --index-url https://download.pytorch.org/whl/cu132
       - name: Install torchmetrics
         shell: bash
         run: |
