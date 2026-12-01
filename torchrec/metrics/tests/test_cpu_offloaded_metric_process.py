@@ -597,12 +597,13 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         self.assertEqual(shutdown["event_type"], EventType.INFO)
         self.assertIn("Connection closed by peer", shutdown["error_message"])
 
-    def test_worker_failure_is_failure_at_shutdown(self) -> None:
+    def test_worker_failure_is_info_at_shutdown_with_prior_failure(self) -> None:
         compute_error, shutdown = self._fail_worker_then_shutdown(
             _SlowFailingUpdateModule
         )
         self.assertFalse(is_secondary_failure(compute_error))
-        self.assertEqual(shutdown["event_type"], EventType.FAILURE)
+        self.assertEqual(shutdown["event_type"], EventType.INFO)
+        self.assertEqual(shutdown["metadata"]["prior_failure"], "True")
         self.assertIn("injected update failure", shutdown["error_message"])
 
     def test_shutdown_is_idempotent_and_stops_worker(self) -> None:
@@ -1100,6 +1101,196 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
             pending.result(timeout=5)
         with self.assertRaisesRegex(RecMetricException, "ring publisher failed"):
             isolated.update(_batch(0))
+
+    def test_trainer_failure_logs_error_message_once_and_shutdown_stays_info(
+        self,
+    ) -> None:
+        with patch(
+            "torchrec.metrics.cpu_offloaded_metric_process.EventLoggingHandler.log_event"
+        ) as log_event:
+            isolated = self._track(_process_module(_metrics_config()))
+            isolated._fail(RecMetricException("injected worker boom"))
+            failure_calls = [
+                call
+                for call in log_event.call_args_list
+                if call.kwargs["event_type"] == EventType.FAILURE
+            ]
+            self.assertEqual(failure_calls, [])
+
+            with self.assertRaisesRegex(RecMetricException, "injected worker boom"):
+                isolated.update(_batch(0))
+            with self.assertRaisesRegex(RecMetricException, "injected worker boom"):
+                isolated.update(_batch(1))
+            isolated.shutdown()
+
+        failure_calls = [
+            call
+            for call in log_event.call_args_list
+            if call.kwargs["event_type"] == EventType.FAILURE
+        ]
+        self.assertEqual(len(failure_calls), 1)
+        self.assertEqual(
+            failure_calls[0].kwargs["event_name"],
+            "ProcessIsolatedCPUOffloadedRecMetricModule.worker_failure",
+        )
+        self.assertEqual(
+            failure_calls[0].kwargs["error_message"], "injected worker boom"
+        )
+        shutdown_calls = [
+            call
+            for call in log_event.call_args_list
+            if call.kwargs["event_name"]
+            == "ProcessIsolatedCPUOffloadedRecMetricModule.shutdown"
+        ]
+        self.assertEqual(len(shutdown_calls), 1)
+        self.assertEqual(shutdown_calls[0].kwargs["event_type"], EventType.INFO)
+        self.assertEqual(shutdown_calls[0].kwargs["metadata"]["prior_failure"], "True")
+
+    def test_shutdown_after_unobserved_worker_failure_logs_info_not_failure(
+        self,
+    ) -> None:
+        with patch(
+            "torchrec.metrics.cpu_offloaded_metric_process.EventLoggingHandler.log_event"
+        ) as log_event:
+            isolated = self._track(_process_module(_metrics_config()))
+            isolated._fail(RecMetricException("peer closed"))
+            isolated.shutdown()
+
+        failure_calls = [
+            call
+            for call in log_event.call_args_list
+            if call.kwargs["event_type"] == EventType.FAILURE
+        ]
+        self.assertEqual(failure_calls, [])
+        shutdown_calls = [
+            call
+            for call in log_event.call_args_list
+            if call.kwargs["event_name"]
+            == "ProcessIsolatedCPUOffloadedRecMetricModule.shutdown"
+        ]
+        self.assertEqual(len(shutdown_calls), 1)
+        self.assertEqual(shutdown_calls[0].kwargs["event_type"], EventType.INFO)
+        self.assertEqual(shutdown_calls[0].kwargs["metadata"]["prior_failure"], "True")
+
+    def test_pending_future_failure_logs_error_message_on_trainer(self) -> None:
+        with patch(
+            "torchrec.metrics.cpu_offloaded_metric_process.EventLoggingHandler.log_event"
+        ) as log_event:
+            isolated = self._track(_process_module(_metrics_config()))
+            pending = _WorkerFuture(isolated)
+            pending.set_exception(RecMetricException("compute boom"))
+            with self.assertRaisesRegex(RecMetricException, "compute boom"):
+                pending.result(timeout=5)
+            isolated.shutdown()
+
+        failure_calls = [
+            call
+            for call in log_event.call_args_list
+            if call.kwargs["event_type"] == EventType.FAILURE
+        ]
+        self.assertEqual(len(failure_calls), 1)
+        self.assertEqual(failure_calls[0].kwargs["error_message"], "compute boom")
+
+    def test_caller_result_timeout_does_not_log_or_block_real_failure(self) -> None:
+        with patch(
+            "torchrec.metrics.cpu_offloaded_metric_process.EventLoggingHandler.log_event"
+        ) as log_event:
+            isolated = self._track(_process_module(_metrics_config()))
+            pending = _WorkerFuture(isolated)
+            with self.assertRaises(concurrent.futures.TimeoutError):
+                pending.result(timeout=0.01)
+            cancelled = _WorkerFuture(isolated)
+            cancelled.cancel()
+            with self.assertRaises(concurrent.futures.CancelledError):
+                cancelled.result()
+
+            failure_calls = [
+                call
+                for call in log_event.call_args_list
+                if call.kwargs["event_type"] == EventType.FAILURE
+            ]
+            self.assertEqual(failure_calls, [])
+
+            isolated._fail(RecMetricException("real worker crash"))
+            with self.assertRaisesRegex(RecMetricException, "real worker crash"):
+                isolated.update(_batch(0))
+            isolated.shutdown()
+
+        failure_calls = [
+            call
+            for call in log_event.call_args_list
+            if call.kwargs["event_type"] == EventType.FAILURE
+        ]
+        self.assertEqual(len(failure_calls), 1)
+        self.assertEqual(failure_calls[0].kwargs["error_message"], "real worker crash")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_cudagraph_outputs_survive_subsequent_graph_replays(self) -> None:
+        device = torch.device("cuda")
+        config = _metrics_config()
+        isolated = self._track(_process_module(config, model_out_device=device))
+        threaded = self._track(_threaded_module(config))
+
+        sample = _batch(0)
+        static_in = {k: torch.empty_like(v, device=device) for k, v in sample.items()}
+        static_out = {k: torch.empty_like(v, device=device) for k, v in sample.items()}
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for k in static_in:
+                static_out[k].copy_(static_in[k])
+
+        for step in range(20):
+            cpu_batch = _batch(step)
+            for k, v in cpu_batch.items():
+                static_in[k].copy_(v, non_blocking=True)
+            graph.replay()
+            isolated.update(static_out)
+            threaded.update(cpu_batch)
+
+        iso_metrics = isolated.async_compute().resolve()
+        ref_metrics = threaded.async_compute().resolve()
+        self.assertEqual(set(iso_metrics.keys()), set(ref_metrics.keys()))
+        for key in ref_metrics:
+            torch.testing.assert_close(iso_metrics[key], ref_metrics[key])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_compiled_cudagraph_trees_outputs_not_retained_past_update(self) -> None:
+        device = torch.device("cuda")
+        config = _metrics_config()
+        isolated = self._track(_process_module(config, model_out_device=device))
+        threaded = self._track(_threaded_module(config))
+
+        def produce_preds(x: torch.Tensor) -> torch.Tensor:
+            return torch.sigmoid(x * 1.5 + 0.1)
+
+        compiled = torch.compile(produce_preds, mode="reduce-overhead")
+        for step in range(15):
+            cpu_batch = _batch(step)
+            torch.compiler.cudagraph_mark_step_begin()
+            gpu_batch: dict[str, torch.Tensor] = {}
+            expected_cpu: dict[str, torch.Tensor] = {}
+            for task in TASKS:
+                raw_pred = cpu_batch[task.prediction_name].to(device)
+                pred = compiled(raw_pred)
+                gpu_batch[task.prediction_name] = pred
+                gpu_batch[task.label_name] = cpu_batch[task.label_name].to(device)
+                gpu_batch[task.weight_name] = cpu_batch[task.weight_name].to(device)
+                expected_cpu[task.prediction_name] = produce_preds(
+                    cpu_batch[task.prediction_name]
+                )
+                expected_cpu[task.label_name] = cpu_batch[task.label_name]
+                expected_cpu[task.weight_name] = cpu_batch[task.weight_name]
+            isolated.update(gpu_batch)
+            threaded.update(expected_cpu)
+
+        iso_metrics = isolated.async_compute().resolve()
+        ref_metrics = threaded.async_compute().resolve()
+        self.assertEqual(set(iso_metrics.keys()), set(ref_metrics.keys()))
+        for key in ref_metrics:
+            torch.testing.assert_close(
+                iso_metrics[key], ref_metrics[key], rtol=1e-4, atol=1e-5
+            )
 
     def test_worker_trace_link_logged_on_trainer(self) -> None:
         isolated = self._track(

@@ -436,7 +436,14 @@ class _WorkerFuture(concurrent.futures.Future):
 
     def result(self, timeout: Optional[float] = None) -> Any:
         self._owner._before_wait(self)
-        return super().result(timeout)
+        try:
+            return super().result(timeout)
+        except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
+            raise
+        except Exception as error:
+            if not self._owner._shutting_down:
+                self._owner._log_failure_once(error)
+            raise
 
     def exception(self, timeout: Optional[float] = None) -> Optional[BaseException]:
         self._owner._before_wait(self)
@@ -515,6 +522,8 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
         self._shutting_down = False
         self._shutdown_lock = threading.Lock()
         self._captured_exception: Optional[Exception] = None
+        self._failure_logged = False
+        self._failure_log_lock = threading.Lock()
         self._pending: dict[int, concurrent.futures.Future[Any]] = {}
         self._request_ids: itertools.count[int] = itertools.count()
         self._worker_ready = threading.Event()
@@ -668,6 +677,20 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
             error_message=error_message,
         )
 
+    def _log_failure_once(self, error: Exception) -> None:
+        if is_secondary_failure(error):
+            return
+        with self._failure_log_lock:
+            if self._failure_logged:
+                return
+            self._failure_logged = True
+        self._log_event(
+            "worker_failure",
+            {"trainer_updates": self._seq},
+            EventType.FAILURE,
+            error_message=str(error) or type(error).__name__,
+        )
+
     def _fail(self, error: Exception) -> None:
         if self._captured_exception is None:
             self._captured_exception = error
@@ -682,6 +705,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
 
     def _raise_if_failed(self) -> None:
         if self._captured_exception is not None:
+            self._log_failure_once(self._captured_exception)
             raise self._captured_exception
         if self._shutdown_complete:
             raise RecMetricException("metric worker is shut down.")
@@ -694,16 +718,32 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
         # The listener may have failed pending futures before this one was added.
         if self._captured_exception is not None:
             self._pending.pop(req_id, None)
+            self._log_failure_once(self._captured_exception)
             raise self._captured_exception
         try:
             self._send_control(kind, *payload, req_id=req_id)
         except OSError as error:
             self._pending.pop(req_id, None)
-            raise RecMetricException("metric worker is unreachable") from error
+            unreachable = RecMetricException("metric worker is unreachable")
+            if not self._shutting_down:
+                self._log_failure_once(unreachable)
+            raise unreachable from error
         return future
 
     def _request(self, kind: Control, *payload: Any) -> Any:
-        return self._send(kind, *payload).result(timeout=_WORKER_REQUEST_TIMEOUT_SEC)
+        try:
+            return self._send(kind, *payload).result(
+                timeout=_WORKER_REQUEST_TIMEOUT_SEC
+            )
+        except concurrent.futures.TimeoutError:
+            if not self._shutting_down:
+                self._log_failure_once(
+                    RecMetricException(
+                        f"metric worker {kind.name} timed out after "
+                        f"{_WORKER_REQUEST_TIMEOUT_SEC}s"
+                    )
+                )
+            raise
 
     def _sync_worker_profiler(self) -> None:
         """Starts or stops the worker's profiler at this update when the trainer's
@@ -794,9 +834,11 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
                 self._raise_if_failed()
                 time.sleep(0.001)
                 if time.monotonic() - start > _RING_FULL_TIMEOUT_SEC:
-                    raise RecMetricException(
+                    timeout_error = RecMetricException(
                         f"ZORM worker made no progress for {_RING_FULL_TIMEOUT_SEC}s"
                     )
+                    self._log_failure_once(timeout_error)
+                    raise timeout_error
                 if time.monotonic() - last_warn > _RING_FULL_WARN_INTERVAL_SEC:
                     last_warn = time.monotonic()
                     logger.warning(
@@ -959,11 +1001,14 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
             f"worker={counters}"
         )
         error = self._captured_exception
-        failed = error is not None and not is_secondary_failure(error)
         self._log_event(
             "shutdown",
-            {"trainer_updates": self._seq, **(counters or {})},
-            EventType.FAILURE if failed else EventType.INFO,
+            {
+                "trainer_updates": self._seq,
+                "prior_failure": error is not None,
+                **(counters or {}),
+            },
+            EventType.INFO,
             error_message=str(error) if error is not None else None,
         )
         # Best-effort like threaded ZORM: raising here would mask the training error.
