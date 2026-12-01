@@ -31,11 +31,10 @@ def tpu_is_available() -> bool:
     return bool(getattr(tpu, "available", False))
 
 
+@unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
 class SegmentSumCsrTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        if not tpu_is_available():
-            raise unittest.SkipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import dispatcher, impl
 
         _ = dispatcher

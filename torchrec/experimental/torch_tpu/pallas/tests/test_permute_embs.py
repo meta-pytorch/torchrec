@@ -52,6 +52,9 @@ def _metadata(
     )
 
 
+requires_tpu = unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
+
+
 class PermutePooledEmbeddingsTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
@@ -59,8 +62,6 @@ class PermutePooledEmbeddingsTest(unittest.TestCase):
             dist.destroy_process_group()
 
     def _setup_tpu(self) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import impl  # noqa: F401
 
         if not dist.is_initialized():
@@ -98,10 +99,12 @@ class PermutePooledEmbeddingsTest(unittest.TestCase):
     def test_cpu_forward_backward(self) -> None:
         self._check_forward_backward(torch.device("cpu"))
 
+    @requires_tpu
     def test_tpu_forward_backward(self) -> None:
         self._setup_tpu()
         self._check_forward_backward(torch.device("tpu"))
 
+    @requires_tpu
     def test_tpu_forward_backward_large(self) -> None:
         # Rows x width of a permute that OmniFM v4 hits on TPU, where a [B, D]
         # scatter-add backward fails to compile (CompileTimeScopedVmemOom).
@@ -110,6 +113,7 @@ class PermutePooledEmbeddingsTest(unittest.TestCase):
             torch.device("tpu"), [128, 64, 192], [2, 0, 1], batch_size=61349
         )
 
+    @requires_tpu
     def test_sparse_core_forward(self) -> None:
         self._setup_tpu()
         from torchrec.experimental.torch_tpu.pallas import impl

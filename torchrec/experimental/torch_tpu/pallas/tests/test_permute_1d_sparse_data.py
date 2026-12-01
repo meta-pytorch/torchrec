@@ -27,6 +27,9 @@ def tpu_is_available() -> bool:
     return bool(getattr(tpu, "available", False))
 
 
+requires_tpu = unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
+
+
 class Permute1DSparseDataTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
@@ -36,8 +39,6 @@ class Permute1DSparseDataTest(unittest.TestCase):
     def _check_tpu_backward(
         self, lengths: torch.Tensor, permute: torch.Tensor, values: torch.Tensor
     ) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import dispatcher, impl
 
         _ = impl
@@ -91,9 +92,8 @@ class Permute1DSparseDataTest(unittest.TestCase):
         assert actual_input.grad is not None
         torch.testing.assert_close(actual_input.grad.cpu(), reference_input.grad)
 
+    @requires_tpu
     def test_tpu_backward_cases(self) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         cases = (
             ("identity", [0, 1, 15, 16, 17, 31, 32, 33], list(range(8))),
             ("reverse", [0, 1, 15, 16, 17, 31, 32, 33], list(reversed(range(8)))),
@@ -110,9 +110,8 @@ class Permute1DSparseDataTest(unittest.TestCase):
                     torch.randn(sum(lengths), generator=generator),
                 )
 
+    @requires_tpu
     def test_tpu_backward_randomized(self) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         generator = torch.Generator().manual_seed(1)
         for num_segments, max_length in ((7, 17), (131, 65)):
             with self.subTest(num_segments=num_segments):
@@ -136,6 +135,7 @@ class Permute1DSparseDataTest(unittest.TestCase):
                     torch.randn(int(lengths.sum().item()), generator=generator),
                 )
 
+    @requires_tpu
     def test_tpu_vbe_backward(self) -> None:
         counts = [[2, 2], [0, 0], [1, 1]]
         dimension = 16
@@ -172,9 +172,8 @@ class Permute1DSparseDataTest(unittest.TestCase):
             [2.0, 3.0, 4.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
         )
 
+    @requires_tpu
     def test_tpu_forward_backward(self) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import (  # noqa: F401
             dispatcher,
             impl,
@@ -246,9 +245,8 @@ class Permute1DSparseDataTest(unittest.TestCase):
         self.assertIsNone(expected_weights)
         self.assertIsNone(actual_weights)
 
+    @requires_tpu
     def test_permute_1d_randomized_matches_fbgemm_cpu(self) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import (  # noqa: F401
             dispatcher,
             impl,
@@ -294,9 +292,8 @@ class Permute1DSparseDataTest(unittest.TestCase):
                 )
                 self._assert_tpu_matches_fbgemm_cpu(lengths, permute, values)
 
+    @requires_tpu
     def test_permute_1d_edge_cases_match_fbgemm_cpu(self) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import (  # noqa: F401
             dispatcher,
             impl,
