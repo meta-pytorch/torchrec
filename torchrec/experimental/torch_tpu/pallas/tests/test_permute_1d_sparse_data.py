@@ -18,13 +18,10 @@ def tpu_is_available() -> bool:
         import torch_tpu  # pyrefly: ignore [missing-import]  # noqa: F401
     except ImportError:
         return False
-    tpu = getattr(torch, "tpu", None)
-    if tpu is None:
-        return False
-    is_available = getattr(tpu, "is_available", None)
-    if callable(is_available):
-        return bool(is_available())
-    return bool(getattr(tpu, "available", False))
+    device = torch.accelerator.current_accelerator()
+    return (
+        device is not None and device.type == "tpu" and torch.accelerator.is_available()
+    )
 
 
 class Permute1DSparseDataTest(unittest.TestCase):
@@ -98,6 +95,11 @@ class Permute1DSparseDataTest(unittest.TestCase):
             ("identity", [0, 1, 15, 16, 17, 31, 32, 33], list(range(8))),
             ("reverse", [0, 1, 15, 16, 17, 31, 32, 33], list(reversed(range(8)))),
             ("cycle", [4, 1, 3, 2], [2, 0, 3, 1]),
+            (
+                "large_tiles",
+                [1, 15, 16, 17, 255, 256, 257, 1023, 1024, 1025, 4095, 4096, 4097],
+                list(reversed(range(13))),
+            ),
             ("empty_values", [0, 0, 0], [2, 0, 1]),
             ("no_segments", [], []),
         )
@@ -321,6 +323,34 @@ class Permute1DSparseDataTest(unittest.TestCase):
                 "tile_boundaries",
                 torch.tensor([1, 15, 16, 17, 31, 32, 33], dtype=torch.int32),
                 torch.tensor([6, 0, 3, 2, 5, 1, 4], dtype=torch.int32),
+            ),
+        )
+        cases += (
+            (
+                "large_and_duplicate_segments",
+                torch.tensor(
+                    [
+                        0,
+                        1,
+                        15,
+                        16,
+                        17,
+                        255,
+                        256,
+                        257,
+                        1023,
+                        1024,
+                        1025,
+                        4095,
+                        4096,
+                        4097,
+                    ],
+                    dtype=torch.int32,
+                ),
+                torch.tensor(
+                    [13, 1, 4, 7, 13, 10, 12, 3, 9, 6, 8, 2, 5, 11, 0],
+                    dtype=torch.int32,
+                ),
             ),
         )
         for name, lengths, permute in cases:
