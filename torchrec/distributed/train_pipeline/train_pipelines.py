@@ -41,6 +41,9 @@ from torchrec.distributed.embedding import EmbeddingCollectionAwaitable  # noqa:
 from torchrec.distributed.embeddingbag import (
     EmbeddingBagCollectionAwaitable,  # noqa: F401
 )
+from torchrec.distributed.fp_embeddingbag import (
+    ShardedFeatureProcessedEmbeddingBagCollection,
+)
 
 try:
     from torchrec.distributed.logger import one_time_rank0_logger
@@ -917,6 +920,11 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         # waiting for the main stream.
         self._async_wait_for_caller_stream: bool = False
         self._async_main_stream_steps_left: int = async_num_opt_steps_on_main_stream
+        # Set by TrainPipelineFusedSparseDist's async_optimizer_defer_wait: the
+        # side-stream step records an event instead of making the caller stream
+        # wait for it.
+        self._async_optimizer_defer_wait: bool = False
+        self._async_optimizer_done: Optional[torch.Event] = None
 
         self._original_forwards: List[Callable[..., Any]] = []
 
@@ -1335,7 +1343,12 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
                 if self._async_wait_for_caller_stream:
                     async_stream.wait_stream(caller_stream)
                 self._finalize_backward_and_step("async optimizer")
-        finally:
+        except BaseException:
+            caller_stream.wait_stream(async_stream)
+            raise
+        if self._async_optimizer_defer_wait:
+            self._async_optimizer_done = async_stream.record_event()
+        else:
             caller_stream.wait_stream(async_stream)
 
     def _create_context(self) -> TrainPipelineContext:
@@ -2110,6 +2123,15 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             run in the forward, after the optimizer step; without it, the
             pipeline raises ``ValueError``.
         async_num_opt_steps_on_main_stream (int): see `TrainPipelineSparseDist`.
+        async_optimizer_defer_wait (bool): with ``async_optimizer``, the main
+            stream waits for the side-stream optimizer step just before the next
+            dense forward instead of right after issuing it, so the step also
+            overlaps the next batch's embedding lookups. Raises ``ValueError``
+            for feature-processed embedding modules, whose lookups read weights
+            the step updates, and for a subclass that overrides ``progress``.
+            ``detach()`` and the end of the data wait for the step; call
+            ``wait_for_optimizer()`` before reading the weights or optimizer
+            state between ``progress()`` calls.
     """
 
     # The PipelinedForward class that is used in _rewrite_model
@@ -2143,7 +2165,18 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         defer_pipeline_stream_fences: bool = False,
         async_optimizer: bool = False,
         async_num_opt_steps_on_main_stream: int = 1,
+        async_optimizer_defer_wait: bool = False,
     ) -> None:
+        if (
+            async_optimizer_defer_wait
+            and type(self).progress is not TrainPipelineFusedSparseDist.progress
+        ):
+            raise ValueError(
+                f"async_optimizer_defer_wait: {type(self).__name__} overrides "
+                "progress(), which may not wait for the side-stream optimizer "
+                "step before zero_grad and the forward. Turn off "
+                "async_optimizer_defer_wait."
+            )
         super().__init__(
             model=model,
             optimizer=optimizer,
@@ -2159,6 +2192,9 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             clear_data_dist_inputs=clear_data_dist_inputs,
             async_optimizer=async_optimizer,
             async_num_opt_steps_on_main_stream=async_num_opt_steps_on_main_stream,
+        )
+        self._async_optimizer_defer_wait = (
+            async_optimizer_defer_wait and self._async_optimizer
         )
 
         self._embedding_lookup_phase = _resolve_embedding_lookup_phase(
@@ -2212,8 +2248,19 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         Raises ``ValueError`` when the model has DATA_PARALLEL tables and
         ``defer_dp_lookup`` is off. Their weights are updated by the optimizer
         step, and a lookup issued outside the forward is not ordered after the
-        side stream.
+        side stream. With ``async_optimizer_defer_wait``, also raises for
+        feature-processed embedding modules, for the same reason.
         """
+        if self._async_optimizer_defer_wait and any(
+            isinstance(module, ShardedFeatureProcessedEmbeddingBagCollection)
+            for module in self._pipelined_modules
+        ):
+            raise ValueError(
+                "async_optimizer_defer_wait: feature-processed embedding modules "
+                "are not supported, because their lookups read feature processor "
+                "weights before the side-stream optimizer step finishes updating "
+                "them. Turn off async_optimizer_defer_wait."
+            )
         # Sharded modules wrap each DATA_PARALLEL lookup in a DDP.
         if (
             self._async_optimizer
@@ -2281,6 +2328,20 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         event = torch.get_device_module(self._device).Event()
         event.record()
         context.embedding_lookup_events[name] = event
+
+    def wait_for_optimizer(self) -> None:
+        """
+        With ``async_optimizer_defer_wait``, makes the current stream wait for the
+        latest side-stream optimizer step. A no-op otherwise.
+        """
+        if self._async_optimizer_done is not None:
+            torch.get_device_module(self._device).current_stream().wait_event(
+                self._async_optimizer_done
+            )
+
+    def detach(self) -> torch.nn.Module:
+        self.wait_for_optimizer()
+        return super().detach()
 
     def wait_embedding_lookup(self) -> None:
         """
@@ -2407,6 +2468,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             one_time_rank0_logger.info(
                 f"training stopped at {self._batch_count} batches"
             )
+            self.wait_for_optimizer()
             raise StopIteration
 
         # TODO: Remove once Bulk Eval migrated (needed for bwd compat, this class only)
@@ -2415,7 +2477,9 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         # start embedding_lookup so it can overlap with previous optimizer
         self._maybe_start_embedding_lookup_at(EmbeddingLookupPhase.PROGRESS_START)
 
-        if self._model.training:
+        # With async_optimizer_defer_wait, zero_grad waits for the side-stream
+        # optimizer step, which reads the gradients.
+        if self._model.training and not self._async_optimizer_defer_wait:
             with record_function("## zero_grad ##"):
                 self._optimizer.zero_grad()
 
@@ -2436,6 +2500,12 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             self.enqueue_batch(dataloader_iter)
 
         self._maybe_start_embedding_lookup_at(EmbeddingLookupPhase.AFTER_DATA_DIST)
+
+        if self._async_optimizer_defer_wait:
+            self.wait_for_optimizer()
+            if self._model.training:
+                with record_function("## zero_grad ##"):
+                    self._optimizer.zero_grad()
 
         # forward
         with record_function(f"## forward {self.contexts[0].index} ##"):

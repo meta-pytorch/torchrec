@@ -375,6 +375,9 @@ class TrainPipelineSparseDistTestBase(unittest.TestCase):
 
         self.assertTrue(async_pipeline._async_optimizer_armed)
         self.assertFalse(sync_pipeline._async_optimizer_armed)
+        # With async_optimizer_defer_wait, the last step may still be running on
+        # the side stream.
+        torch.cuda.synchronize()
         async_params = dict(async_model.named_parameters())
         for name, param in sync_model.named_parameters():
             torch.testing.assert_close(async_params[name], param)
