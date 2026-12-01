@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch._C._distributed_c10d import Backend as C10dBackend
+from torch.distributed.device_mesh import BackendConfig
 from torch.distributed.remote_device import _remote_device
 from torch.distributed.tensor import DTensor
 from torchrec.distributed.embedding_types import EmbeddingComputeKernel
@@ -36,8 +38,11 @@ from torchrec.distributed.types import (
     ShardingStrategy,
     ShardMetadata,
 )
-from torchrec.modules.embedding_configs import EmbeddingBagConfig
-from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.modules.embedding_configs import EmbeddingBagConfig, EmbeddingConfig
+from torchrec.modules.embedding_modules import (
+    EmbeddingBagCollection,
+    EmbeddingCollection,
+)
 
 
 class MockModule(nn.Module):
@@ -128,6 +133,7 @@ class TestDMPCollectionConfig(unittest.TestCase):
         self.assertIsNone(config.node_group_size)
         self.assertFalse(config.use_inter_host_allreduce)
         self.assertEqual(config.sharding_strategy, ShardingStrategy.DEFAULT)
+        self.assertFalse(config.reuse_process_groups)
 
     def test_construction_with_all_args(self) -> None:
         mock_plan = MagicMock(spec=ShardingPlan)
@@ -139,6 +145,7 @@ class TestDMPCollectionConfig(unittest.TestCase):
             node_group_size=4,
             use_inter_host_allreduce=True,
             sharding_strategy=ShardingStrategy.FULLY_SHARDED,
+            reuse_process_groups=True,
         )
 
         self.assertEqual(config.module, MockModule)
@@ -146,6 +153,7 @@ class TestDMPCollectionConfig(unittest.TestCase):
         self.assertEqual(config.node_group_size, 4)
         self.assertTrue(config.use_inter_host_allreduce)
         self.assertEqual(config.sharding_strategy, ShardingStrategy.FULLY_SHARDED)
+        self.assertTrue(config.reuse_process_groups)
 
     def test_repr_excludes_plan(self) -> None:
         mock_plan = MagicMock(spec=ShardingPlan)
@@ -866,6 +874,233 @@ class TestDMPCollectionCPUConstruction(MultiProcessTestBase):
         self._run_multi_process_test(
             callable=_test_cpu_sharded_table_sync,
             world_size=2,
+        )
+
+
+class _MixedTableModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ebc = EmbeddingBagCollection(
+            tables=[
+                EmbeddingBagConfig(
+                    name="ebc_table_0",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["f0"],
+                )
+            ],
+            device=torch.device("meta"),
+        )
+        self.ec = EmbeddingCollection(
+            tables=[
+                EmbeddingConfig(
+                    name="ec_table_0",
+                    embedding_dim=4,
+                    num_embeddings=8,
+                    feature_names=["f1"],
+                )
+            ],
+            device=torch.device("meta"),
+        )
+
+
+def _test_cpu_pg_reuse(
+    rank: int,
+    world_size: int,
+    default_sharding_group_size: int,
+    submodule_sharding_group_size: int,
+    default_inter_host: bool,
+    submodule_inter_host: bool,
+    default_override_kind: str,
+    submodule_override_kind: str,
+    expect_pg_reuse: bool,
+    reuse_process_groups: bool = True,
+    verify_sync: bool = False,
+) -> None:
+    def _make_override(kind: str) -> tuple[BackendConfig, ...] | None:
+        if kind == "none":
+            return None
+        if kind == "gloo_str":
+            return (("gloo", None), ("gloo", None))
+        if kind == "gloo_options":
+            return (("gloo", C10dBackend.Options("gloo")), ("gloo", None))
+        raise ValueError(f"Unknown override kind: {kind}")
+
+    with MultiProcessContext(rank=rank, world_size=world_size, backend="gloo") as ctx:
+        assert ctx.pg is not None
+        model = _MixedTableModel()
+        ebc_plan = ShardingPlan(
+            {
+                "ebc": construct_module_sharding_plan(
+                    model.ebc,
+                    {
+                        "ebc_table_0": table_wise(
+                            rank=0, compute_kernel=EmbeddingComputeKernel.FUSED.value
+                        )
+                    },
+                    local_size=default_sharding_group_size,
+                    world_size=default_sharding_group_size,
+                    device_type="cpu",
+                )
+            }
+        )
+        ec_plan = ShardingPlan(
+            {
+                "ec": construct_module_sharding_plan(
+                    model.ec,
+                    {
+                        "ec_table_0": table_wise(
+                            rank=0, compute_kernel=EmbeddingComputeKernel.FUSED.value
+                        )
+                    },
+                    local_size=submodule_sharding_group_size,
+                    world_size=submodule_sharding_group_size,
+                    device_type="cpu",
+                )
+            }
+        )
+        sub_cfg = DMPCollectionConfig(
+            module=EmbeddingCollection,
+            plan=ec_plan,
+            sharding_group_size=submodule_sharding_group_size,
+            use_inter_host_allreduce=submodule_inter_host,
+            sharding_strategy=ShardingStrategy.DEFAULT,
+            device_mesh_backend_override=_make_override(submodule_override_kind),
+            reuse_process_groups=reuse_process_groups,
+        )
+        dmp = DMPCollection(
+            module=model,
+            device=torch.device("cpu"),
+            plan=ebc_plan,
+            world_size=world_size,
+            sharding_group_size=default_sharding_group_size,
+            global_pg=ctx.pg,
+            use_inter_host_allreduce=default_inter_host,
+            submodule_configs=[sub_cfg],
+            device_mesh_backend_override=_make_override(default_override_kind),
+            init_data_parallel=False,
+        )
+
+        default_ctx = dmp._default_ctx
+        sub_ctx = dmp._submodule_ctxs[0]
+
+        if expect_pg_reuse:
+            assert sub_ctx.sharding_pg is default_ctx.sharding_pg
+            assert sub_ctx.replica_pg is default_ctx.replica_pg
+            assert sub_ctx.device_mesh is default_ctx.device_mesh
+        else:
+            assert sub_ctx.sharding_pg is not default_ctx.sharding_pg
+            assert sub_ctx.replica_pg is not default_ctx.replica_pg
+            assert sub_ctx.device_mesh is not default_ctx.device_mesh
+
+        if verify_sync:
+            state = dmp.state_dict()
+            mesh = default_ctx.device_mesh.mesh
+            replica_col = torch.where(mesh == rank)[1][0]
+            replica_ranks = mesh[:, replica_col].tolist()
+            expected = sum(float(r + 1) for r in replica_ranks) / len(replica_ranks)
+            for key in (
+                "ebc.embedding_bags.ebc_table_0.weight",
+                "ec.embeddings.ec_table_0.weight",
+            ):
+                local_shards = state[key].to_local().local_shards()
+                for shard in local_shards:
+                    shard.fill_(float(rank + 1))
+            dmp.sync()
+            for key in (
+                "ebc.embedding_bags.ebc_table_0.weight",
+                "ec.embeddings.ec_table_0.weight",
+            ):
+                for shard in state[key].to_local().local_shards():
+                    assert torch.allclose(
+                        shard, torch.full_like(shard, expected)
+                    ), f"{key} rank {rank}: expected {expected}, got {shard}"
+
+
+class TestDMPCollectionProcessGroupReuse(MultiProcessTestBase):
+    """Tests opt-in process-group reuse across DMPCollection contexts with matching
+    topology and backend overrides."""
+
+    WORLD_SIZE = 4
+
+    def test_distinct_pg_by_default_when_reuse_not_opted_in(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_cpu_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            default_sharding_group_size=2,
+            submodule_sharding_group_size=2,
+            default_inter_host=False,
+            submodule_inter_host=False,
+            default_override_kind="none",
+            submodule_override_kind="none",
+            expect_pg_reuse=False,
+            reuse_process_groups=False,
+        )
+
+    def test_reuses_pg_and_syncs_when_topology_matches(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_cpu_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            default_sharding_group_size=2,
+            submodule_sharding_group_size=2,
+            default_inter_host=False,
+            submodule_inter_host=False,
+            default_override_kind="none",
+            submodule_override_kind="none",
+            expect_pg_reuse=True,
+            verify_sync=True,
+        )
+
+    def test_reuses_pg_when_backend_override_matches(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_cpu_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            default_sharding_group_size=2,
+            submodule_sharding_group_size=2,
+            default_inter_host=False,
+            submodule_inter_host=False,
+            default_override_kind="gloo_str",
+            submodule_override_kind="gloo_str",
+            expect_pg_reuse=True,
+        )
+
+    def test_distinct_pg_when_sharding_group_size_differs(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_cpu_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            default_sharding_group_size=2,
+            submodule_sharding_group_size=4,
+            default_inter_host=False,
+            submodule_inter_host=False,
+            default_override_kind="none",
+            submodule_override_kind="none",
+            expect_pg_reuse=False,
+        )
+
+    def test_distinct_pg_when_inter_host_allreduce_differs(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_cpu_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            default_sharding_group_size=2,
+            submodule_sharding_group_size=2,
+            default_inter_host=False,
+            submodule_inter_host=True,
+            default_override_kind="none",
+            submodule_override_kind="none",
+            expect_pg_reuse=False,
+        )
+
+    def test_distinct_pg_when_backend_override_differs(self) -> None:
+        self._run_multi_process_test(
+            callable=_test_cpu_pg_reuse,
+            world_size=self.WORLD_SIZE,
+            default_sharding_group_size=2,
+            submodule_sharding_group_size=2,
+            default_inter_host=False,
+            submodule_inter_host=False,
+            default_override_kind="none",
+            submodule_override_kind="gloo_options",
+            expect_pg_reuse=False,
         )
 
 

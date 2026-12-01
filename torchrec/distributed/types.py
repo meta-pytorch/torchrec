@@ -1039,6 +1039,11 @@ class DMPCollectionConfig:
         use_inter_host_allreduce: Whether to use inter-host allreduce for sync.
         sharding_strategy: The sharding strategy to use.
         device_mesh_backend_override: Backend override for the device mesh.
+        reuse_process_groups: Whether this submodule context may reuse the
+            ``(device_mesh, sharding_pg, replica_pg)`` of an earlier context
+            with matching ``(sharding_group_size, use_inter_host_allreduce,
+            device_mesh_backend_override)``. Default is ``False`` (dedicated
+            process groups).
     """
 
     module: Type[nn.Module]
@@ -1048,6 +1053,7 @@ class DMPCollectionConfig:
     use_inter_host_allreduce: bool
     sharding_strategy: ShardingStrategy
     device_mesh_backend_override: Optional[Tuple[BackendConfig, ...]]
+    reuse_process_groups: bool
 
     def __init__(
         self,
@@ -1058,6 +1064,7 @@ class DMPCollectionConfig:
         use_inter_host_allreduce: bool = False,
         sharding_strategy: ShardingStrategy = ShardingStrategy.DEFAULT,
         device_mesh_backend_override: Optional[Tuple[BackendConfig, ...]] = None,
+        reuse_process_groups: bool = False,
     ) -> None:
         self.module = module
         self.plan = plan
@@ -1066,6 +1073,7 @@ class DMPCollectionConfig:
         self.use_inter_host_allreduce = use_inter_host_allreduce
         self.sharding_strategy = sharding_strategy
         self.device_mesh_backend_override = device_mesh_backend_override
+        self.reuse_process_groups = reuse_process_groups
 
         if self.module is not None and isinstance(self.module, ShardedModule):
             raise ValueError(
@@ -1079,7 +1087,8 @@ class DMPCollectionConfig:
             f"node_group_size={self.node_group_size}, "
             f"use_inter_host_allreduce={self.use_inter_host_allreduce}, "
             f"sharding_strategy={self.sharding_strategy}, "
-            f"device_mesh_backend_override={self.device_mesh_backend_override})"
+            f"device_mesh_backend_override={self.device_mesh_backend_override}, "
+            f"reuse_process_groups={self.reuse_process_groups})"
         )
 
     def __eq__(self, other: object) -> bool:
@@ -1093,6 +1102,7 @@ class DMPCollectionConfig:
             and self.use_inter_host_allreduce == other.use_inter_host_allreduce
             and self.sharding_strategy == other.sharding_strategy
             and self.device_mesh_backend_override == other.device_mesh_backend_override
+            and self.reuse_process_groups == other.reuse_process_groups
         )
 
 
@@ -1121,6 +1131,7 @@ class DMPCollectionContext(DMPCollectionConfig):
         use_inter_host_allreduce: bool = False,
         sharding_strategy: ShardingStrategy = ShardingStrategy.DEFAULT,
         device_mesh_backend_override: Optional[Tuple[BackendConfig, ...]] = None,
+        reuse_process_groups: bool = False,
         modules_to_sync: Optional[List[Tuple[nn.Module, nn.Module]]] = None,
         sharded_module: Optional[nn.Module] = None,
         device_mesh: Optional["DeviceMesh"] = None,
@@ -1140,6 +1151,7 @@ class DMPCollectionContext(DMPCollectionConfig):
             use_inter_host_allreduce=use_inter_host_allreduce,
             sharding_strategy=sharding_strategy,
             device_mesh_backend_override=device_mesh_backend_override,
+            reuse_process_groups=reuse_process_groups,
         )
         self.modules_to_sync: List[Tuple[nn.Module, nn.Module]] = (
             modules_to_sync if modules_to_sync is not None else []

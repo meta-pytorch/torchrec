@@ -1372,6 +1372,7 @@ class DMPCollection(DistributedModelParallel):
             use_inter_host_allreduce=use_inter_host_allreduce,
             sharding_strategy=sharding_strategy,
             device_mesh_backend_override=device_mesh_backend_override,
+            reuse_process_groups=True,
         )
 
         self._submodule_ctxs: List[DMPCollectionContext] = []
@@ -1385,6 +1386,7 @@ class DMPCollection(DistributedModelParallel):
                         use_inter_host_allreduce=submodule_config.use_inter_host_allreduce,
                         sharding_strategy=submodule_config.sharding_strategy,
                         device_mesh_backend_override=submodule_config.device_mesh_backend_override,
+                        reuse_process_groups=submodule_config.reuse_process_groups,
                     )
                 )
 
@@ -1392,23 +1394,18 @@ class DMPCollection(DistributedModelParallel):
             self._default_ctx
         ] + self._submodule_ctxs
 
-        # create process groups and remap sharding plans per module context
+        pg_cache: List[
+            Tuple[
+                Tuple[int, bool, Optional[Tuple[BackendConfig, ...]]],
+                Tuple[DeviceMesh, dist.ProcessGroup, dist.ProcessGroup],
+            ]
+        ] = []
         for ctx in self._ctxs:
             (
-                device_mesh,
-                sharding_pg,
-                replica_pg,
-            ) = self._create_process_groups(
-                global_rank=self._global_rank,
-                world_size=world_size,
-                local_size=ctx.sharding_group_size,
-                use_inter_host_allreduce=ctx.use_inter_host_allreduce,
-                device_mesh_backend_override=ctx.device_mesh_backend_override,
-            )
-
-            ctx.device_mesh = device_mesh
-            ctx.sharding_pg = sharding_pg
-            ctx.replica_pg = replica_pg
+                ctx.device_mesh,
+                ctx.sharding_pg,
+                ctx.replica_pg,
+            ) = self._resolve_process_groups(ctx, world_size, pg_cache)
 
             step = world_size // ctx.sharding_group_size
             self._remap_sharding_plan(
@@ -1853,6 +1850,45 @@ class DMPCollection(DistributedModelParallel):
         logger.info(
             f"[TorchRec 2D Parallel] Registered reduce-scatter awaitable hook on submodule: {rs_awaitable_hook_module}"
         )
+
+    def _resolve_process_groups(
+        self,
+        ctx: DMPCollectionContext,
+        world_size: int,
+        pg_cache: List[
+            Tuple[
+                Tuple[int, bool, Optional[Tuple[BackendConfig, ...]]],
+                Tuple[DeviceMesh, dist.ProcessGroup, dist.ProcessGroup],
+            ]
+        ],
+    ) -> Tuple[DeviceMesh, dist.ProcessGroup, dist.ProcessGroup]:
+        if not ctx.reuse_process_groups:
+            return self._create_process_groups(
+                global_rank=self._global_rank,
+                world_size=world_size,
+                local_size=ctx.sharding_group_size,
+                use_inter_host_allreduce=ctx.use_inter_host_allreduce,
+                device_mesh_backend_override=ctx.device_mesh_backend_override,
+            )
+
+        key = (
+            ctx.sharding_group_size,
+            ctx.use_inter_host_allreduce,
+            ctx.device_mesh_backend_override,
+        )
+        for cached_key, pgs in pg_cache:
+            if cached_key == key:
+                return pgs
+
+        pgs = self._create_process_groups(
+            global_rank=self._global_rank,
+            world_size=world_size,
+            local_size=ctx.sharding_group_size,
+            use_inter_host_allreduce=ctx.use_inter_host_allreduce,
+            device_mesh_backend_override=ctx.device_mesh_backend_override,
+        )
+        pg_cache.append((key, pgs))
+        return pgs
 
     def _create_process_groups(
         self,
