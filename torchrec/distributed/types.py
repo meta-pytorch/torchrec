@@ -1044,6 +1044,12 @@ class DMPCollectionConfig:
             with matching ``(sharding_group_size, use_inter_host_allreduce,
             device_mesh_backend_override)``. Default is ``False`` (dedicated
             process groups).
+        excluded_from_sync: If True, this context is skipped during periodic parameter sync
+            (DMPCollection.sync). Used for submodules that reconcile replica weights by other
+            means and must not be periodically all-reduced. The caller is then responsible
+            for keeping the replicas consistent, e.g. for checkpoints that assume replicated
+            shards match. Not supported with ``ShardingStrategy.FULLY_SHARDED``, which
+            averages weights across replicas every batch outside of sync. Default False.
     """
 
     module: Type[nn.Module]
@@ -1054,6 +1060,7 @@ class DMPCollectionConfig:
     sharding_strategy: ShardingStrategy
     device_mesh_backend_override: Optional[Tuple[BackendConfig, ...]]
     reuse_process_groups: bool
+    excluded_from_sync: bool
 
     def __init__(
         self,
@@ -1065,6 +1072,7 @@ class DMPCollectionConfig:
         sharding_strategy: ShardingStrategy = ShardingStrategy.DEFAULT,
         device_mesh_backend_override: Optional[Tuple[BackendConfig, ...]] = None,
         reuse_process_groups: bool = False,
+        excluded_from_sync: bool = False,
     ) -> None:
         self.module = module
         self.plan = plan
@@ -1074,10 +1082,19 @@ class DMPCollectionConfig:
         self.sharding_strategy = sharding_strategy
         self.device_mesh_backend_override = device_mesh_backend_override
         self.reuse_process_groups = reuse_process_groups
+        self.excluded_from_sync = excluded_from_sync
 
         if self.module is not None and isinstance(self.module, ShardedModule):
             raise ValueError(
                 f"ShardedModule should not be passed into DMPCollectionConfig: got {type(self.module)}"
+            )
+        if (
+            self.excluded_from_sync
+            and self.sharding_strategy == ShardingStrategy.FULLY_SHARDED
+        ):
+            raise ValueError(
+                "excluded_from_sync=True is not supported with ShardingStrategy.FULLY_SHARDED: "
+                "fully sharded contexts average weights across replicas every batch"
             )
 
     def __repr__(self) -> str:
@@ -1088,7 +1105,8 @@ class DMPCollectionConfig:
             f"use_inter_host_allreduce={self.use_inter_host_allreduce}, "
             f"sharding_strategy={self.sharding_strategy}, "
             f"device_mesh_backend_override={self.device_mesh_backend_override}, "
-            f"reuse_process_groups={self.reuse_process_groups})"
+            f"reuse_process_groups={self.reuse_process_groups}, "
+            f"excluded_from_sync={self.excluded_from_sync})"
         )
 
     def __eq__(self, other: object) -> bool:
@@ -1103,6 +1121,7 @@ class DMPCollectionConfig:
             and self.sharding_strategy == other.sharding_strategy
             and self.device_mesh_backend_override == other.device_mesh_backend_override
             and self.reuse_process_groups == other.reuse_process_groups
+            and self.excluded_from_sync == other.excluded_from_sync
         )
 
 
@@ -1132,6 +1151,7 @@ class DMPCollectionContext(DMPCollectionConfig):
         sharding_strategy: ShardingStrategy = ShardingStrategy.DEFAULT,
         device_mesh_backend_override: Optional[Tuple[BackendConfig, ...]] = None,
         reuse_process_groups: bool = False,
+        excluded_from_sync: bool = False,
         modules_to_sync: Optional[List[Tuple[nn.Module, nn.Module]]] = None,
         sharded_module: Optional[nn.Module] = None,
         device_mesh: Optional["DeviceMesh"] = None,
@@ -1152,6 +1172,7 @@ class DMPCollectionContext(DMPCollectionConfig):
             sharding_strategy=sharding_strategy,
             device_mesh_backend_override=device_mesh_backend_override,
             reuse_process_groups=reuse_process_groups,
+            excluded_from_sync=excluded_from_sync,
         )
         self.modules_to_sync: List[Tuple[nn.Module, nn.Module]] = (
             modules_to_sync if modules_to_sync is not None else []
