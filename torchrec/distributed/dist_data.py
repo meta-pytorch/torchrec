@@ -1093,7 +1093,7 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
             for awaitable in self._awaitables:
                 awaitable.wait()
 
-        return type(self._input).dist_init(
+        kjt = type(self._input).dist_init(
             keys=self._keys,
             tensors=self._output_tensors,
             variable_stride_per_key=self._input.variable_stride_per_key(),
@@ -1102,6 +1102,14 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
             stride_per_rank=self._stride_per_rank,
             stagger=self._stagger,
         )
+
+        if not is_torchdynamo_compiling():
+            # Each dist.Work also holds its output tensor, so both lists must be
+            # dropped to free the received buffers. dist_init's sync() has
+            # already blocked on the current stream past its last read of them.
+            self._output_tensors = []
+            self._awaitables = []
+        return kjt
 
 
 class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
