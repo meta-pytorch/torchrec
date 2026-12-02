@@ -1387,6 +1387,7 @@ class DMPCollection(DistributedModelParallel):
                         sharding_strategy=submodule_config.sharding_strategy,
                         device_mesh_backend_override=submodule_config.device_mesh_backend_override,
                         reuse_process_groups=submodule_config.reuse_process_groups,
+                        excluded_from_sync=submodule_config.excluded_from_sync,
                     )
                 )
 
@@ -1554,6 +1555,11 @@ class DMPCollection(DistributedModelParallel):
         """
         # We sync per context to use the right all reduce process group.
         for ctx in self._ctxs:
+            # Contexts flagged excluded_from_sync reconcile their replica weights by other
+            # means (e.g. every batch) and must not be periodically all-reduced here.
+            if ctx.excluded_from_sync:
+                continue
+
             if len(ctx.hash_zch_modules) > 0:
                 # Do syncing of managed collision modules.
                 self._sync_mcc_modules(ctx, include_optimizer_state)
@@ -2103,9 +2109,22 @@ class DMPCollection(DistributedModelParallel):
 
         This is called once after _group_sharded_modules() to avoid rebuilding
         these mappings on every sync() call. The cached mappings are stored
-        in each context for use during sync operations.
+        in each context for use during sync operations. Contexts flagged
+        excluded_from_sync never sync, so they are skipped; they must not hold
+        managed-collision tables, whose hash identities need periodic sync.
         """
         for context in contexts:
+            if context.excluded_from_sync:
+                for emb_kernel, _ in context.modules_to_sync:
+                    if isinstance(
+                        emb_kernel, BaseShardedManagedCollisionEmbeddingCollection
+                    ):
+                        raise ValueError(
+                            "excluded_from_sync=True is not supported for modules with "
+                            "managed-collision tables: their hash identities need "
+                            "periodic replica sync"
+                        )
+                continue
             weights_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = defaultdict(list)
             optimizer_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = defaultdict(
                 list
