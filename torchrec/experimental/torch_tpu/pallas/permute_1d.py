@@ -53,7 +53,7 @@ def permute_1d_sparse_data_jax(
 
 
 @functools.partial(jax.jit, static_argnames=["permuted_lengths_sum"])
-def permute_1d_sparse_data_sc(
+def permute_1d_sparse_data_sc(  # noqa: C901
     permute: jax.Array,
     lengths: jax.Array,
     indices: jax.Array,
@@ -77,18 +77,17 @@ def permute_1d_sparse_data_sc(
         Tuple[jax.Array, jax.Array]: permuted segment lengths and concatenated
             values.
 
-    TODO: Consider pingponging the offset calculation between subcores
-    TODO: Consider doing aligned DMA access rather than indirect DMA for faster gathers
     """
     if weights is not None:
         raise NotImplementedError("Permuting weights is not added yet")
     if permuted_lengths_sum is None:
         raise ValueError("Pallas requires a static permuted_lengths_sum")
 
+    # TODO: Test support for int64, or look into adding overflow condition outside.
+    lengths = lengths.astype(jnp.int32)
     if permuted_lengths_sum == 0:
         return lengths[permute], jnp.empty((0,), dtype=indices.dtype)
 
-    # Typical sparse-core subcore information
     sc = pltpu.get_tpu_info().sparse_core  # pyrefly: ignore [missing-attribute]
     mesh = plsc.VectorSubcoreMesh(
         core_axis_name="c",
@@ -98,136 +97,194 @@ def permute_1d_sparse_data_sc(
     )
     num_subcores = sc.num_cores * sc.num_subcores
     NL = 16
-    ID_TILE = 16
-
-    # Get the offsets for the input and outputs
-    # TODO: Check if this is done on sparse-core and latency from it
+    # dma_granule_size_bytes is the size of one SparseCore DMA transfer, e.g. 64
+    ALIGN = max(NL, sc.dma_granule_size_bytes // indices.dtype.itemsize)
+    average_length = (permuted_lengths_sum + permute.size - 1) // permute.size
+    # 1024 is the chosen cap
+    ID_TILE = min(1024, max(ALIGN, 1 << (average_length - 1).bit_length()))
     permuted_lengths = lengths[permute]
     input_offsets = associative_scan.complete_cumsum_jax(lengths)
     output_offsets = associative_scan.complete_cumsum_jax(permuted_lengths)
-
-    # Get Output Sizes
-    numb_bags: int = permute.size
-    numb_perm_inds = permuted_lengths_sum
-
-    # Parallelism strategy: assign each output_offset to a subcore
-    # Assign each indices to a lane
+    # Each metadata row occupies one 64-byte DMA granule.
+    metadata = jnp.stack(
+        (input_offsets[permute], permuted_lengths, output_offsets[:-1]), axis=1
+    )
+    metadata = jnp.pad(metadata, ((0, 0), (0, NL - 3))).reshape(-1)
+    # Remainder reads can span a full tile plus the alignment granule.
+    indices = jnp.pad(indices, (0, (-indices.size) % ALIGN + ID_TILE + ALIGN))
+    numb_bags = permute.size
     n_blocks = (numb_bags + num_subcores - 1) // num_subcores
 
-    # Make the offsets match the size of the tile
-    permute = jnp.repeat(permute, NL)
-    input_offsets = jnp.repeat(input_offsets, NL)
-    output_offsets = jnp.repeat(output_offsets, NL)
-
-    # Pad indices to be a multiple of `NL`` size
-    pad_right = (-indices.size) % NL + ID_TILE
-    indices = jnp.pad(indices, (0, pad_right), constant_values=-1)
-
     @pl.kernel(  # pyrefly: ignore [missing-attribute]
-        out_type=jax.ShapeDtypeStruct((numb_perm_inds,), indices.dtype),
+        out_type=jax.ShapeDtypeStruct((permuted_lengths_sum,), indices.dtype),
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
             use_tc_tiling_on_sc=False,  # pyrefly: ignore [unexpected-keyword]
             needs_layout_passes=False,  # pyrefly: ignore [unexpected-keyword]
         ),
         scratch_types=[
-            pltpu.VMEM((NL,), permute.dtype),
-            pltpu.VMEM((NL,), indices.dtype),
-            pltpu.VMEM((NL,), input_offsets.dtype),
-            pltpu.VMEM((NL,), output_offsets.dtype),
+            pltpu.VMEM((NL,), jnp.int32),
+            pltpu.VMEM((2, ID_TILE + ALIGN), indices.dtype),
+            pltpu.VMEM((NL,), jnp.int32),
+            pltpu.SemaphoreType.DMA((2,)),
         ],
         name="permute_1d_sparse_data_sc",
         mesh=mesh,
     )
     def _kernel(
-        permuted_hbm,
-        indices_hbm,
-        input_offsets_hbm,
-        output_offsets_hbm,
-        permuted_indices_out,
-        permuted_vmem,
-        indices_vmem,
-        input_offsets_vmem,
-        output_offsets_vmem,
+        metadata_hbm, values_hbm, output_hbm, meta, buffer, pointers, semaphore
     ):
-
         @functools.partial(pltpu.emit_pipeline, grid=(n_blocks,))
         def _inner():
-            # Grab the global subcore ID across all sparse cores.
-            core_index = jax.lax.axis_index("c")
-            subcore_in_core = jax.lax.axis_index("s")
-            subcore_id = core_index * sc.num_subcores + subcore_in_core
-            # Grab the tile and feature/batch_tile assigned to this subcore.
-            permute_id = pl.program_id(0) * num_subcores + subcore_id
+            subcore_id = jax.lax.axis_index("c") * sc.num_subcores + jax.lax.axis_index(
+                "s"
+            )
+            segment = pl.program_id(0) * num_subcores + subcore_id
 
-            @pl.when(permute_id < numb_bags)
-            def _valid_permute_id():
-                permute_id_tile = pl.multiple_of(permute_id * NL, NL)
-
+            @pl.when(segment < numb_bags)
+            def _segment():
                 pltpu.sync_copy(
-                    permuted_hbm.at[pl.ds(permute_id_tile, NL)],
-                    permuted_vmem,
+                    metadata_hbm.at[pl.ds(pl.multiple_of(segment * NL, NL), NL)], meta
                 )
-                output_id = permuted_vmem[...][0]
-                output_id_tile = pl.multiple_of(output_id * NL, NL)
-
-                # Grab the inputs positions
-                pltpu.sync_copy(
-                    input_offsets_hbm.at[pl.ds(output_id_tile, NL)],
-                    input_offsets_vmem,
+                metadata_values = meta[...]
+                input_start, size, output_start = (
+                    metadata_values[0],
+                    metadata_values[1],
+                    metadata_values[2],
                 )
-                input_start_id = input_offsets_vmem[...][0]
-                output_id_tile2 = pl.multiple_of((output_id + 1) * NL, NL)
-                pltpu.sync_copy(
-                    input_offsets_hbm.at[pl.ds(output_id_tile2, NL)],
-                    input_offsets_vmem,
-                )
-                input_end_id = input_offsets_vmem[...][0]
+                lanes = jnp.arange(NL, dtype=jnp.int32)
+                prefix = jnp.minimum((-output_start) % ALIGN, size)
+                remaining = size - prefix
+                full_chunks = remaining // ID_TILE
 
-                # Grab the outputs positions
-                pltpu.sync_copy(
-                    output_offsets_hbm.at[pl.ds(permute_id_tile, NL)],
-                    output_offsets_vmem,
-                )
-                output_start_id = output_offsets_vmem[...][0]
+                def edge(local_start, count):
+                    # Copies count values from one segment's input to its output
+                    # local_start is offset within the segment
+                    # count is how many values to copy
+                    @pl.loop(0, (count + NL - 1) // NL)
+                    def _edge_block(block):
+                        # Grab which indices to grab
+                        local = block * NL + lanes
+                        pointers[...] = jnp.where(
+                            local < count, input_start + local_start + local, -1
+                        )
+                        # Copy the indices required from HBM to VMEM
+                        pltpu.sync_copy(
+                            values_hbm.at[plsc.Indices(pointers, ignored_value=-1)],
+                            buffer.at[0, pl.ds(0, NL)],
+                        )
+                        # Calculate the indices for output segment, rest get -1
+                        pointers[...] = jnp.where(
+                            local < count, output_start + local_start + local, -1
+                        )
 
-                # Grab `ID_TILE` number of indices to transfer
-                numb_indices = input_end_id - input_start_id
-                numb_chunks = (numb_indices + ID_TILE - 1) // ID_TILE
+                        # Copy the indices to hte output
+                        pltpu.sync_copy(
+                            buffer.at[0, pl.ds(0, NL)],
+                            output_hbm.at[plsc.Indices(pointers, ignored_value=-1)],
+                        )
 
-                @pl.loop(0, numb_chunks)
-                def _permute_indices(i):
-                    lanes = jnp.arange(ID_TILE)
-                    local_ind = lanes + i * ID_TILE
-                    valid = local_ind < numb_indices
+                edge(0, prefix)
+                source_start = input_start + prefix
+                aligned_source = (source_start // ALIGN) * ALIGN
+                head = source_start - aligned_source
 
-                    output_offsets_vmem[...] = jnp.where(
-                        valid,
-                        input_start_id + local_ind,
-                        -1,
-                    )
-                    pltpu.sync_copy(
-                        indices_hbm.at[
-                            plsc.Indices(output_offsets_vmem, ignored_value=-1)
+                def transfer(chunk, slot):
+                    return pltpu.make_async_copy(
+                        values_hbm.at[
+                            pl.ds(
+                                pl.multiple_of(aligned_source + chunk * ID_TILE, ALIGN),
+                                ID_TILE + ALIGN,
+                            )
                         ],
-                        indices_vmem,
+                        buffer.at[slot],
+                        semaphore.at[slot],
                     )
 
-                    output_offsets_vmem[...] = jnp.where(
-                        valid,
-                        output_start_id + local_ind,
-                        -1,
-                    )
-                    pltpu.sync_copy(
-                        indices_vmem,
-                        permuted_indices_out.at[
-                            plsc.Indices(output_offsets_vmem, ignored_value=-1)
-                        ],
-                    )
+                @pl.when(full_chunks > 0)
+                def _copy_bulk_tiles():
+                    transfer(0, 0).start()
+
+                    @pl.loop(0, full_chunks)
+                    def _process_tile(i_tile):
+                        pingpong_id = i_tile % 2
+                        next_pingpong_id = (i_tile + 1) % 2
+
+                        @pl.when(i_tile + 1 < full_chunks)
+                        def _prefetch_next_tile():
+                            transfer(i_tile + 1, next_pingpong_id).start()
+
+                        transfer(i_tile, pingpong_id).wait()
+
+                        # Shifting down in place preserves subsequent source granules.
+                        @pl.when(head != 0)
+                        def _shift_full():
+                            for block in range(ID_TILE // NL):
+                                buffer[pingpong_id, pl.ds(block * NL, NL)] = (
+                                    plsc.load_gather(
+                                        buffer.at[pingpong_id],
+                                        (head + block * NL + lanes,),
+                                    )
+                                )
+
+                        pltpu.sync_copy(
+                            buffer.at[pingpong_id, pl.ds(0, ID_TILE)],
+                            output_hbm.at[
+                                pl.ds(
+                                    pl.multiple_of(
+                                        output_start + prefix + i_tile * ID_TILE, ALIGN
+                                    ),
+                                    ID_TILE,
+                                )
+                            ],
+                        )
+
+                tail_count = remaining % ID_TILE
+                tail_start = prefix + full_chunks * ID_TILE
+
+                # Runs at the end of each output segment
+                @pl.when(tail_count >= ALIGN)
+                def _copy_tail_end():
+                    transfer(full_chunks, 0).start()
+                    transfer(full_chunks, 0).wait()
+
+                    @pl.when(head != 0)
+                    def _shift_tail():
+                        @pl.loop(0, ((tail_count // ALIGN) * ALIGN) // NL)
+                        def _shift(block):
+                            offset = block * NL
+                            buffer[0, pl.ds(pl.multiple_of(offset, NL), NL)] = (
+                                plsc.load_gather(buffer.at[0], (head + offset + lanes,))
+                            )
+
+                    for exponent in range(
+                        ID_TILE.bit_length() - 2, ALIGN.bit_length() - 2, -1
+                    ):
+                        block_size = 1 << exponent
+
+                        @pl.when((tail_count // block_size) % 2 == 1)
+                        def _copy_word(block_size=block_size):
+                            offset = (tail_count // (2 * block_size)) * (2 * block_size)
+                            pltpu.sync_copy(
+                                buffer.at[
+                                    0, pl.ds(pl.multiple_of(offset, NL), block_size)
+                                ],
+                                output_hbm.at[
+                                    pl.ds(
+                                        pl.multiple_of(
+                                            output_start + tail_start + offset, ALIGN
+                                        ),
+                                        block_size,
+                                    )
+                                ],
+                            )
+
+                tail_words = (tail_count // ALIGN) * ALIGN
+                edge(tail_start + tail_words, tail_count % ALIGN)
 
         _inner()
 
-    return permuted_lengths, _kernel(permute, indices, input_offsets, output_offsets)
+    return permuted_lengths, _kernel(metadata, indices)
 
 
 @jax.jit
