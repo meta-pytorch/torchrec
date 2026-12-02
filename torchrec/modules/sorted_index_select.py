@@ -44,6 +44,7 @@ _BUF_NARROW = 64
 _BUF_WIDE = 32
 _NUM_WARPS = 1
 _NUM_STAGES = 2
+_GATHER_CHUNK_ELEMS = 1 << 27  # elements per chunk of a casting gather (512 MB fp32)
 
 
 @triton.jit
@@ -117,12 +118,18 @@ def _chunk_size(n: int) -> int:
     return min(max(chunk, _CHUNK_MIN), _CHUNK_MAX)
 
 
-def _sorted_segment_reduce_backward(grad_out, reverse_indices, num_rows):
+def _sorted_segment_reduce_backward(
+    grad_out, reverse_indices, num_rows, force_sorted=False, result_dtype=None
+):
     """grad wrt embeddings for out = embeddings.index_select(0, reverse_indices).
-    Fully on-device: no host scalar reads, no unique_consecutive/bincount/.item()."""
+    Fully on-device: no host scalar reads, no unique_consecutive/bincount/.item().
+    force_sorted skips the native fallback, which accumulates in grad_out's dtype.
+    The result is result_dtype (default grad_out's dtype)."""
     grad_out = grad_out.contiguous()
     _, D = grad_out.shape
     dev = grad_out.device
+    if result_dtype is None:
+        result_dtype = grad_out.dtype
 
     # Duplication-aware route. The chunk path only pays off when many gradient rows
     # collide into few destination rows (hot-row atomic contention). For the concat
@@ -132,9 +139,10 @@ def _sorted_segment_reduce_backward(grad_out, reverse_indices, num_rows):
     # native, where the sort overhead makes the chunk path a LOSS. So when dup is low
     # (dest is at least half the index count) fall straight back to native index_add.
     N = reverse_indices.numel()
-    if num_rows * 2 >= N:
-        out = torch.zeros(num_rows, D, dtype=grad_out.dtype, device=dev)
-        out.index_add_(0, reverse_indices, grad_out)
+    # The sorted reduce is a Triton kernel: off-GPU the native one runs regardless.
+    if not grad_out.is_cuda or (num_rows * 2 >= N and not force_sorted):
+        out = torch.zeros(num_rows, D, dtype=result_dtype, device=dev)
+        out.index_add_(0, reverse_indices, grad_out.to(result_dtype))
         return out
 
     # Radix sort cost scales with key width; row ids fit in fewer bits than int64.
@@ -183,30 +191,66 @@ def _sorted_segment_reduce_backward(grad_out, reverse_indices, num_rows):
         num_warps=_NUM_WARPS,
         num_stages=_NUM_STAGES,
     )
-    return out.to(grad_out.dtype)
+    return out.to(result_dtype)
+
+
+def _gather_cast(embeddings, reverse_indices, output_dtype):
+    """embeddings.index_select(0, reverse_indices).to(output_dtype), in row chunks so
+    the full-size gather never exists in embeddings' dtype."""
+    n, d = reverse_indices.numel(), embeddings.shape[1]
+    out = torch.empty(n, d, dtype=output_dtype, device=embeddings.device)
+    step = max(1, _GATHER_CHUNK_ELEMS // max(d, 1))
+    for start in range(0, n, step):
+        out[start : start + step] = embeddings.index_select(
+            0, reverse_indices[start : start + step]
+        )
+    return out
 
 
 class _SortedIndexSelect(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, embeddings, reverse_indices):
+    def forward(ctx, embeddings, reverse_indices, force_sorted, output_dtype):
         ctx.save_for_backward(reverse_indices)
         ctx.num_rows = embeddings.shape[0]
-        return embeddings.index_select(0, reverse_indices)
+        ctx.force_sorted = force_sorted
+        ctx.embeddings_dtype = embeddings.dtype
+        if output_dtype is None or output_dtype == embeddings.dtype:
+            return embeddings.index_select(0, reverse_indices)
+        return _gather_cast(embeddings, reverse_indices, output_dtype)
 
     @staticmethod
     # pyrefly: ignore[bad-override]
     def backward(ctx, grad_out):
         (reverse_indices,) = ctx.saved_tensors
         grad_emb = _sorted_segment_reduce_backward(
-            grad_out, reverse_indices, ctx.num_rows
+            grad_out,
+            reverse_indices,
+            ctx.num_rows,
+            ctx.force_sorted,
+            ctx.embeddings_dtype,
         )
-        return grad_emb, None
+        return grad_emb, None, None, None
 
 
-def sorted_index_select(embeddings, reverse_indices):
+def sorted_index_select(
+    embeddings, reverse_indices, force_sorted=False, output_dtype=None
+):
     """Drop-in for ``embeddings.index_select(0, reverse_indices)`` with a fast,
-    fp32, sync-free sorted (chunk-split) backward. Training only."""
-    return _SortedIndexSelect.apply(embeddings, reverse_indices)
+    fp32, sync-free sorted (chunk-split) backward. Training only.
+
+    When the indices barely repeat (``num_rows * 2 >= N``) the backward falls back
+    to the native ``index_add``, which accumulates in the gradient's dtype;
+    ``force_sorted`` keeps the sorted reduce, which accumulates in fp32, for callers
+    with low-precision gradients and rows that still repeat many times.
+
+    ``output_dtype`` casts the gathered rows (in chunks, so no full-size copy in
+    ``embeddings``' dtype exists); the backward then reads the gradient in that
+    dtype and returns ``embeddings``' dtype. Only the sorted reduce reads it in
+    place; the native fallback (CPU, or few repeats without ``force_sorted``) first
+    casts the whole gradient to ``embeddings``' dtype."""
+    return _SortedIndexSelect.apply(
+        embeddings, reverse_indices, force_sorted, output_dtype
+    )
 
 
 def maybe_sorted_index_select(embeddings, indices, use_sorted: bool):
