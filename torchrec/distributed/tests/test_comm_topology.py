@@ -39,18 +39,22 @@ class LocalTopologyTest(unittest.TestCase):
 
     def test_torchrun_inside_slurm(self) -> None:
         env = {
-            "SLURM_STEP_TASKS_PER_NODE": "1(x2)",
             "SLURM_LOCALID": "0",
             "LOCAL_WORLD_SIZE": "4",
             "LOCAL_RANK": "3",
         }
-        with patch.dict(os.environ, env, clear=True):
-            self.assertEqual(get_local_size(8), 4)
-            self.assertEqual(get_local_rank(8), 3)
+        for layout in ("1(x2)", "2(x4)", "4(x2)"):
+            env["SLURM_STEP_TASKS_PER_NODE"] = layout
+            with self.subTest(layout=layout), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(get_local_size(8), 4)
+                self.assertEqual(get_local_rank(8), 3)
 
-    def test_nonuniform_slurm_step_uses_existing_fallback(self) -> None:
-        with patch.dict(os.environ, {"SLURM_STEP_TASKS_PER_NODE": "2,4"}, clear=True):
-            self.assertEqual(get_local_size(6), 6)
+    def test_slurm_step_outside_worker_topology(self) -> None:
+        for layout, world_size in (("2,4", 6), ("1(x2)", 8)):
+            env = {"SLURM_STEP_TASKS_PER_NODE": layout, "SLURM_LOCALID": "0"}
+            with self.subTest(layout=layout), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(get_local_size(world_size), world_size)
+                self.assertEqual(get_local_rank(world_size, rank=2), 2)
 
     def test_override_applies_to_model_topology_without_changing_environment(
         self,
