@@ -8,6 +8,7 @@
 
 import logging
 import os
+import re
 from contextlib import contextmanager
 from typing import cast, Iterator, List, Optional, Tuple
 
@@ -145,11 +146,17 @@ def get_local_size(world_size: Optional[int] = None) -> int:
                 "OMPI_COMM_WORLD_LOCAL_SIZE",
                 "MV2_COMM_WORLD_LOCAL_SIZE",
             ],
-            8,
         )
     )
 
-    if local_size == -1 or world_size % local_size != 0:
+    if local_size == -1:
+        # Slurm writes a uniform step as "4" or "4(x2)" (four tasks per node).
+        # Mixed layouts such as "4,2" have no single local size.
+        layout = os.environ.get("SLURM_STEP_TASKS_PER_NODE", "")
+        match = re.fullmatch(r"([1-9][0-9]*)(?:\(x[1-9][0-9]*\))?", layout)
+        local_size = int(match[1]) if match else 8
+
+    if world_size % local_size != 0:
         logging.warning(
             "Could not determine LOCAL_WORLD_SIZE from environment, falling back to WORLD_SIZE."
         )
@@ -180,6 +187,7 @@ def get_local_rank(world_size: Optional[int] = None, rank: Optional[int] = None)
                 "MPI_LOCALRANKID",
                 "OMPI_COMM_WORLD_LOCAL_RANK",
                 "MV2_COMM_WORLD_LOCAL_RANK",
+                "SLURM_LOCALID",
             ],
             -1,
         )
