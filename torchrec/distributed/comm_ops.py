@@ -543,6 +543,18 @@ class All2AllSingle(Comm):
         """
         ...
 
+    def prepare_input_for_communication(
+        self, input_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        """Copy an input into storage allocated by this communicator."""
+        registered_input = self.allocate(
+            input_tensor.shape,
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
+        registered_input.copy_(input_tensor)
+        return registered_input
+
 
 class DefaultAllocMixin:
     """
@@ -558,6 +570,12 @@ class DefaultAllocMixin:
     ) -> torch.Tensor:
         """Allocate tensor using torch.empty with standard CUDA caching allocator."""
         return torch.empty(size, dtype=dtype, device=device)
+
+    def prepare_input_for_communication(
+        self, input_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        """Reuse standard-allocator storage after normalizing its layout."""
+        return input_tensor.contiguous()
 
 
 class DefaultAll2AllSingle(DefaultAllocMixin, All2AllSingle):
@@ -1649,13 +1667,11 @@ class All2All_Pooled_Req(Function):
             device=sharded_input_embeddings.device,
         )
 
-        sharded_input_embeddings_registered = all_to_all_single_comm.allocate(
-            sharded_input_embeddings.shape,
-            dtype=sharded_input_embeddings.dtype,
-            device=sharded_input_embeddings.device,
+        sharded_input_embeddings_registered = (
+            all_to_all_single_comm.prepare_input_for_communication(
+                sharded_input_embeddings
+            )
         )
-
-        sharded_input_embeddings_registered.copy_(sharded_input_embeddings)
 
         with record_function("## All2All_Pooled_fwd ##"):
             req = all_to_all_single_comm(
@@ -1949,13 +1965,11 @@ class Variable_Batch_All2All_Pooled_Req(Function):
             device=sharded_input_embeddings.device,
         )
 
-        sharded_input_embeddings_registered = all_to_all_single_comm.allocate(
-            sharded_input_embeddings.shape,
-            dtype=sharded_input_embeddings.dtype,
-            device=sharded_input_embeddings.device,
+        sharded_input_embeddings_registered = (
+            all_to_all_single_comm.prepare_input_for_communication(
+                sharded_input_embeddings
+            )
         )
-
-        sharded_input_embeddings_registered.copy_(sharded_input_embeddings)
 
         with record_function("## Variable_Batch_All2All_Pooled_fwd ##"):
             req = all_to_all_single_comm(

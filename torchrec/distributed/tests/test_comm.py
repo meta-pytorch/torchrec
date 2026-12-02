@@ -97,6 +97,44 @@ def _assert_close(actual, expected) -> None:
         raise ValueError(f"Unsupported type {type(expected)}")
 
 
+class All2AllSingleInputPreparationTest(unittest.TestCase):
+    def test_default_backend_reuses_contiguous_input(self) -> None:
+        communicator = comm_ops.DefaultAll2AllSingle()
+        input_tensor = torch.randn(4, 8)
+
+        prepared = communicator.prepare_input_for_communication(input_tensor)
+
+        self.assertIs(prepared, input_tensor)
+
+    def test_default_backend_normalizes_noncontiguous_input(self) -> None:
+        communicator = comm_ops.DefaultAll2AllSingle()
+        input_tensor = torch.randn(4, 8).transpose(0, 1)
+
+        prepared = communicator.prepare_input_for_communication(input_tensor)
+
+        self.assertTrue(prepared.is_contiguous())
+        self.assertIsNot(prepared, input_tensor)
+        torch.testing.assert_close(prepared, input_tensor)
+
+    def test_custom_allocator_path_retains_allocate_and_copy(self) -> None:
+        communicator = MagicMock(spec=comm_ops.All2AllSingle)
+        input_tensor = torch.randn(4, 8)
+        allocated = torch.empty_like(input_tensor)
+        communicator.allocate.return_value = allocated
+
+        prepared = comm_ops.All2AllSingle.prepare_input_for_communication(
+            communicator, input_tensor
+        )
+
+        communicator.allocate.assert_called_once_with(
+            input_tensor.shape,
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
+        self.assertIs(prepared, allocated)
+        torch.testing.assert_close(prepared, input_tensor)
+
+
 def _test_async_sync_compile(
     fn,
     input_tensor: Union[torch.Tensor, List[torch.Tensor]],

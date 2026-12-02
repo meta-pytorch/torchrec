@@ -941,7 +941,7 @@ class GroupedPooledEmbeddingsLookup(
                 dtype == first_dtype
             ), f"Mismatch output_dtype: {dtype} != {first_dtype}"
 
-        return torch.float32 if first_dtype == SparseType.FP32 else torch.float16
+        return first_dtype.as_dtype()
 
     def _create_vbe_output_and_offsets(
         self, vbe_splits: List[List[int]], device: torch.device
