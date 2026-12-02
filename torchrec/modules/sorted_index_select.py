@@ -174,8 +174,10 @@ def _sorted_segment_reduce_backward(
 
     out = torch.zeros(num_rows, D, dtype=torch.float32, device=dev)
     # Static host-known upper bound on total work items: sum(ceil(c_i/CHUNK))
-    # <= num_rows + N/CHUNK. Excess programs early-exit in the kernel.
-    g_max = num_rows + N // chunk + 1
+    # <= (rows with any index) + N/CHUNK <= min(num_rows, N) + N/CHUNK. Excess
+    # programs early-exit in the kernel; with N << num_rows the bound keeps the
+    # grid near N instead of num_rows.
+    g_max = min(num_rows, N) + N // chunk + 1
     block_d = triton.next_power_of_2(D)
     _seg_chunk[(g_max,)](
         grad_out,
