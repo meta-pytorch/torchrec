@@ -45,6 +45,7 @@ from torchrec.distributed.embedding_types import (
     EmbeddingComputeKernel,
     GroupedEmbeddingConfig,
     InputDistOutputs,
+    output_dtensor_for_table,
     ShardedEmbeddingTable,
 )
 from torchrec.distributed.logging_handlers import EventLoggingHandler, TorchrecComponent
@@ -217,7 +218,13 @@ class BaseRwEmbeddingSharding(EmbeddingSharding[C, F, T, W]):
             )
 
             dtensor_metadata = None
-            if self._env.output_dtensor:
+            if output_dtensor_for_table(
+                self._env.output_dtensor,
+                self._is_2D_parallel,
+                info.param_sharding.compute_kernel,
+                info.param_sharding.sharding_type,
+                info.embedding_config.name,
+            ):
                 placements = (
                     (Replicate(), Shard(0)) if self._is_2D_parallel else (Shard(0),)
                 )

@@ -48,6 +48,7 @@ from torchrec.distributed.embedding_types import (
     DPLookupAwaitable,
     EmbeddingComputeKernel,
     KJTList,
+    output_dtensor_for_table,
     ShardedEmbeddingModule,
     ShardingType,
 )
@@ -1079,6 +1080,7 @@ class ShardedEmbeddingCollection(
                 # whenever state_dict is called
                 # reference: ƒbgs _gen_named_parameters_by_table_ssd_pmt
                 self.embeddings[table_name].register_parameter("weight", tbe_slice)
+        sharded_tensor_fallback_tables: List[str] = []
         for table_name in self._model_parallel_name_to_local_shards.keys():
             local_shards = self._model_parallel_name_to_local_shards[table_name]
             shards_wrapper_map = self._model_parallel_name_to_shards_wrapper[table_name]
@@ -1099,9 +1101,17 @@ class ShardedEmbeddingCollection(
                         EmptyFusedOptimizer()
                     ]
 
-            if self._output_dtensor:
-                assert _model_parallel_name_to_compute_kernel[table_name] not in {
-                    EmbeddingComputeKernel.KEY_VALUE.value,
+            compute_kernel = _model_parallel_name_to_compute_kernel[table_name]
+            # must agree with the sharding's dtensor_metadata decision, which
+            # determines whether lookup.state_dict() above yields DTensor or ST
+            if output_dtensor_for_table(
+                self._output_dtensor,
+                isinstance(self._env, ShardingEnv2D),
+                compute_kernel,
+                none_throws(self.module_sharding_plan[table_name]).sharding_type,
+                table_name,
+            ):
+                assert compute_kernel not in {
                     EmbeddingComputeKernel.SSD_VIRTUAL_TABLE.value,
                     EmbeddingComputeKernel.DRAM_VIRTUAL_TABLE.value,
                     EmbeddingComputeKernel.DRAM_SSD_VIRTUAL_TABLE.value,
@@ -1148,6 +1158,8 @@ class ShardedEmbeddingCollection(
                         )
                     )
             else:
+                if self._output_dtensor:
+                    sharded_tensor_fallback_tables.append(table_name)
                 # created ShardedTensors once in init, use in post_state_dict_hook
                 # note: at this point kvstore backed tensors don't own valid snapshots, so no read
                 # access is allowed on them.
@@ -1182,6 +1194,16 @@ class ShardedEmbeddingCollection(
                         ),
                     )
                 )
+
+        if sharded_tensor_fallback_tables:
+            logger.warning(
+                f"ShardingEnv2D requests DTensor state, but row_wise KEY_VALUE "
+                f"tables {sharded_tensor_fallback_tables} use ShardedTensor over the "
+                "sharding process group. DMPCollection.sync() does not sync "
+                "KEY_VALUE tables across replicas; their DMPCollection context "
+                "must set excluded_from_sync=True and keep replicas consistent "
+                "by other means."
+            )
 
         def extract_sharded_kvtensors(
             module: ShardedEmbeddingCollection,
