@@ -9,8 +9,8 @@
 
 import types
 import unittest
-from typing import Any, cast, List, Tuple
-from unittest.mock import patch
+from typing import Any, cast, List, Tuple, TypeVar
+from unittest.mock import call, create_autospec, MagicMock, patch
 
 import torch
 from fbgemm_gpu.split_embedding_configs import EmbOptimType, SparseType
@@ -20,7 +20,9 @@ from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     EmbeddingLocation,
     SplitTableBatchedEmbeddingBagsCodegen,
 )
-from fbgemm_gpu.tbe.ssd.ssd_config import KVZCHTBEConfig
+from fbgemm_gpu.tbe.ssd import ssd_config, SSDTableBatchedEmbeddingBags
+from fbgemm_gpu.tbe.ssd.ssd_config import BackendType, KVZCHParams, KVZCHTBEConfig
+from torch import nn
 from torch.distributed._shard.metadata import ShardMetadata
 from torch.distributed._shard.sharded_tensor import ShardedTensorMetadata
 from torch.distributed._shard.sharded_tensor.metadata import TensorProperties
@@ -29,10 +31,16 @@ from torchrec.distributed.batched_embedding_kernel import (
     _gen_named_parameters_by_table_dense,
     _gen_named_parameters_by_table_fused,
     _get_grid_shard_cw_count,
+    _populate_zero_collision_tbe_params,
     _resolve_eviction_check_interval_batch,
     BatchedTPUEmbeddingBag,
     EmbeddingFusedOptimizer,
     KeyValueEmbeddingFusedOptimizer,
+    ZeroCollisionEmbeddingCache,
+    ZeroCollisionEmbeddingEnrichmentCache,
+    ZeroCollisionKeyValueEmbedding,
+    ZeroCollisionKeyValueEmbeddingBag,
+    ZeroCollisionKeyValueEmbeddingFusedOptimizer,
 )
 from torchrec.distributed.embedding_types import (
     EmbeddingComputeKernel,
@@ -44,7 +52,12 @@ from torchrec.experimental.torch_tpu.modules.embedding_modules import (
     PallasTableBatchedEmbeddingBags,
     PooledLookupKernel,
 )
-from torchrec.modules.embedding_configs import DataType, PoolingType
+from torchrec.modules.embedding_configs import (
+    DataType,
+    PoolingType,
+    TimestampBasedEvictionPolicy,
+)
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 
 def _grid_shards(
@@ -486,3 +499,284 @@ class EvictionCoordinationKwargsTest(unittest.TestCase):
             _eviction_coordination_kwargs(old_config, ("eviction_trigger_mode",)),
             {"eviction_free_mem_check_interval_batch": 1000},
         )
+
+
+_KERNEL_LOGGER = "torchrec.distributed.batched_embedding_kernel"
+
+
+class ZeroCollisionTbeParamsTest(unittest.TestCase):
+    """KVZCHTBEConfig fields reach the KVZCHParams of a virtual table's TBE."""
+
+    @staticmethod
+    def _kv_zch_params(
+        kvzch_tbe_config: KVZCHTBEConfig,
+        embedding_cache_mode: bool = True,
+        backend_type: BackendType = BackendType.DRAM,
+    ) -> KVZCHParams:
+        compute_kernel = EmbeddingComputeKernel.DRAM_VIRTUAL_TABLE
+        table = ShardedEmbeddingTable(
+            name="table_0",
+            data_type=DataType.FP16,
+            pooling=PoolingType.NONE,
+            is_weighted=False,
+            has_feature_processor=False,
+            compute_kernel=compute_kernel,
+            embedding_dim=16,
+            local_cols=16,
+            num_embeddings=100,
+            feature_names=["feature_0"],
+            use_virtual_table=True,
+            virtual_table_eviction_policy=TimestampBasedEvictionPolicy(
+                eviction_ttl_mins=60
+            ),
+        )
+        config = GroupedEmbeddingConfig(
+            data_type=DataType.FP16,
+            pooling=PoolingType.NONE,
+            is_weighted=False,
+            has_feature_processor=False,
+            compute_kernel=compute_kernel,
+            embedding_tables=[table],
+        )
+        tbe_params: dict[str, Any] = {
+            "kvzch_tbe_config": kvzch_tbe_config,
+            "l2_cache_size": 1,
+        }
+        _populate_zero_collision_tbe_params(
+            tbe_params,
+            [(0, 100, 100)],
+            config,
+            backend_type,
+            embedding_cache_mode=embedding_cache_mode,
+        )
+        return tbe_params["kv_zch_params"]
+
+    def _assert_left_out(self, config: KVZCHTBEConfig, field: str) -> None:
+        """The TBEs that fbgemm rejects `field` on, of tables that share the
+        config, take none of it and say so: one not in cache mode, and a cache
+        of another backend than DRAM."""
+        for embedding_cache_mode, backend_type in (
+            (False, BackendType.DRAM),
+            (True, BackendType.DRAM_SSD),
+        ):
+            with self.subTest(
+                embedding_cache_mode=embedding_cache_mode, backend_type=backend_type
+            ):
+                with self.assertLogs(_KERNEL_LOGGER, level="WARNING") as logs:
+                    params = self._kv_zch_params(
+                        config, embedding_cache_mode, backend_type
+                    )
+                self.assertFalse(getattr(params, field))
+                self.assertIn(field, "\n".join(logs.output))
+
+    @unittest.skipIf(
+        "row_storage_policy" not in KVZCHTBEConfig._fields,
+        "fbgemm_gpu predates KVZCHTBEConfig.row_storage_policy",
+    )
+    def test_row_storage_policy_is_passed(self) -> None:
+        policy = ssd_config.RowStoragePolicy(serving_qdq_bit_rate=4)
+        config = KVZCHTBEConfig(row_storage_policy=policy)
+        params = self._kv_zch_params(config)
+        self.assertIs(params.row_storage_policy, policy)
+        params.validate()
+        self._assert_left_out(config, "row_storage_policy")
+
+    @unittest.skipIf(
+        "externally_written" not in KVZCHTBEConfig._fields,
+        "fbgemm_gpu predates KVZCHTBEConfig.externally_written",
+    )
+    def test_externally_written_is_passed(self) -> None:
+        config = KVZCHTBEConfig(externally_written=True)
+        params = self._kv_zch_params(config)
+        self.assertTrue(params.externally_written)
+        params.validate()
+        self._assert_left_out(config, "externally_written")
+
+    def test_unset_cache_mode_fields_omit_their_kwargs(self) -> None:
+        # Omitted rather than passed as their defaults, so that the KVZCHParams
+        # of an fbgemm_gpu predating them still builds.
+        for embedding_cache_mode in (True, False):
+            with patch(
+                "torchrec.distributed.batched_embedding_kernel.KVZCHParams",
+                autospec=True,
+                side_effect=KVZCHParams,
+            ) as kv_zch_params, self.assertNoLogs(_KERNEL_LOGGER, level="WARNING"):
+                self._kv_zch_params(KVZCHTBEConfig(), embedding_cache_mode)
+            kwargs = kv_zch_params.call_args.kwargs
+            self.assertNotIn("row_storage_policy", kwargs)
+            self.assertNotIn("externally_written", kwargs)
+
+
+_ZchKernel = TypeVar(
+    "_ZchKernel",
+    bound=ZeroCollisionKeyValueEmbedding | ZeroCollisionKeyValueEmbeddingBag,
+)
+
+
+class ZeroCollisionKeyValueEmbeddingSplitWeightsTest(unittest.TestCase):
+    """The zero collision kernels drop the split weights that checkpoints export
+    before each lookup and cache update, and on request."""
+
+    @staticmethod
+    def _kernel(kernel_type: type[_ZchKernel]) -> tuple[_ZchKernel, MagicMock]:
+        """A kernel built without its __init__, which needs an SSD TBE: its TBE
+        and optimizer are autospecced mocks that record their calls, in order,
+        in the mock returned with it."""
+        kernel = kernel_type.__new__(kernel_type)
+        nn.Module.__init__(kernel)
+        calls = MagicMock()
+        calls.attach_mock(
+            create_autospec(
+                ZeroCollisionKeyValueEmbeddingFusedOptimizer, instance=True
+            ),
+            "optim",
+        )
+        calls.attach_mock(
+            create_autospec(SSDTableBatchedEmbeddingBags, instance=True), "emb_module"
+        )
+        kernel._split_weights_res = ([], [], [], None)
+        kernel._optim = calls.optim
+        kernel._emb_module = calls.emb_module
+        # Read by the bag kernel's forward only.
+        kernel._raw_id_tracker_wrapper = None
+        kernel._embedding_table_index_type = torch.int64
+        # The table width, read by the enrichment cache's update() only.
+        kernel._local_cols = [16]
+        return kernel, calls
+
+    def _assert_invalidated_before(
+        self,
+        kernel: ZeroCollisionKeyValueEmbedding | ZeroCollisionKeyValueEmbeddingBag,
+        calls: MagicMock,
+        *tbe_calls: str,
+    ) -> None:
+        """The kernel dropped its split weights and the ids that its optimizer and
+        TBE keep, then made the named calls of its TBE. The calls of the TBE's
+        ssd_db, which update_rows() checks first, are left out."""
+        self.assertIsNone(kernel._split_weights_res)
+        invalidation = [
+            call.optim.set_sharded_embedding_weight_ids(
+                sharded_embedding_weight_ids=None
+            )
+        ]
+        # Not called on the TBE of an older fbgemm_gpu, which lacks it.
+        if hasattr(calls.emb_module, "drop_last_split_ids"):
+            invalidation.append(call.emb_module.drop_last_split_ids())
+        recorded = [
+            recorded_call
+            for recorded_call in calls.mock_calls
+            if not recorded_call[0].startswith("emb_module.ssd_db.")
+        ]
+        self.assertEqual(recorded[: len(invalidation)], invalidation)
+        self.assertEqual(
+            [name for name, _, _ in recorded[len(invalidation) :]], list(tbe_calls)
+        )
+
+    def test_invalidate_split_weights_drops_what_checkpoints_export(self) -> None:
+        embedding, embedding_calls = self._kernel(ZeroCollisionKeyValueEmbedding)
+        embedding.invalidate_split_weights()
+        self._assert_invalidated_before(embedding, embedding_calls)
+        bag, bag_calls = self._kernel(ZeroCollisionKeyValueEmbeddingBag)
+        bag.invalidate_split_weights()
+        self._assert_invalidated_before(bag, bag_calls)
+
+    def test_invalidate_split_weights_with_an_older_fbgemm_gpu(self) -> None:
+        """Whose TBE lacks drop_last_split_ids."""
+        for kernel_type in (
+            ZeroCollisionKeyValueEmbedding,
+            ZeroCollisionKeyValueEmbeddingBag,
+        ):
+            with self.subTest(kernel_type=kernel_type.__name__):
+                kernel, calls = self._kernel(kernel_type)
+                del calls.emb_module.drop_last_split_ids
+                self.assertFalse(hasattr(calls.emb_module, "drop_last_split_ids"))
+                kernel.invalidate_split_weights()
+                self._assert_invalidated_before(kernel, calls)
+
+    def test_invalidate_split_weights_can_keep_the_last_split_ids(self) -> None:
+        """Only the kernel's cached split goes: the optimizer and the TBE keep the
+        ids they hold."""
+        for kernel_type in (
+            ZeroCollisionKeyValueEmbedding,
+            ZeroCollisionKeyValueEmbeddingBag,
+        ):
+            with self.subTest(kernel_type=kernel_type.__name__):
+                kernel, calls = self._kernel(kernel_type)
+                kernel.invalidate_split_weights(keep_last_split_ids=True)
+                self.assertIsNone(kernel._split_weights_res)
+                self.assertEqual(calls.mock_calls, [])
+
+    def test_forward_invalidates_the_split_weights_before_the_lookup(self) -> None:
+        features = KeyedJaggedTensor.from_offsets_sync(
+            keys=["feature_0", "feature_1"],
+            values=torch.tensor([7, 2, 9]),
+            offsets=torch.tensor([0, 2, 3]),
+        )
+        embedding, embedding_calls = self._kernel(ZeroCollisionKeyValueEmbedding)
+        embedding.forward(features)
+        self._assert_invalidated_before(embedding, embedding_calls, "emb_module")
+        bag, bag_calls = self._kernel(ZeroCollisionKeyValueEmbeddingBag)
+        bag.forward(features)
+        self._assert_invalidated_before(bag, bag_calls, "emb_module")
+
+    def test_cache_updates_invalidate_the_split_weights_before_the_write(
+        self,
+    ) -> None:
+        values = torch.tensor([7, 2, 9])
+        offsets = torch.tensor([0, 3])
+        # Rows for a direct write, and a weight per id for an enrichment query.
+        cache, cache_calls = self._kernel(ZeroCollisionEmbeddingCache)
+        cache.update(
+            KeyedJaggedTensor.from_offsets_sync(
+                keys=["feature_0"],
+                values=values,
+                offsets=offsets,
+                weights=torch.ones(3, 16),
+            )
+        )
+        self._assert_invalidated_before(
+            cache, cache_calls, "emb_module.direct_write_embedding"
+        )
+        enrichment, enrichment_calls = self._kernel(
+            ZeroCollisionEmbeddingEnrichmentCache
+        )
+        enrichment.update(
+            KeyedJaggedTensor.from_offsets_sync(
+                keys=["feature_0"],
+                values=values,
+                offsets=offsets,
+                weights=torch.ones(3),
+            )
+        )
+        self._assert_invalidated_before(
+            enrichment, enrichment_calls, "emb_module.enrichment_query_id"
+        )
+
+    @unittest.skipIf(
+        not hasattr(SSDTableBatchedEmbeddingBags, "enrichment_write_rows"),
+        "fbgemm_gpu predates SSDTableBatchedEmbeddingBags.enrichment_write_rows",
+    )
+    def test_row_writes_invalidate_the_split_weights_before_the_write(self) -> None:
+        # Rows as wide as the table, which update() hands to update_rows().
+        features = KeyedJaggedTensor.from_offsets_sync(
+            keys=["feature_0"],
+            values=torch.tensor([7, 2, 9]),
+            offsets=torch.tensor([0, 3]),
+            weights=torch.ones(3, 16),
+        )
+        for write in (
+            ZeroCollisionEmbeddingEnrichmentCache.update,
+            ZeroCollisionEmbeddingEnrichmentCache.update_rows,
+        ):
+            with self.subTest(write=write.__name__):
+                enrichment, calls = self._kernel(ZeroCollisionEmbeddingEnrichmentCache)
+                ssd_db = create_autospec(torch.ScriptObject, instance=True)
+                ssd_db._has_method.return_value = True
+                calls.emb_module.ssd_db = ssd_db
+                write(enrichment, features)
+                ssd_db._has_method.assert_called_once_with(
+                    "set_embedding_cache_rows_cuda"
+                )
+                self._assert_invalidated_before(
+                    enrichment, calls, "emb_module.enrichment_write_rows"
+                )
