@@ -223,6 +223,11 @@ class PooledPaddingLayoutTest(unittest.TestCase):
 
         exchange = MagicMock(spec=comm_ops.All2AllSingle)
         exchange.allocate.side_effect = torch.empty
+        exchange.prepare_input_for_communication.side_effect = (
+            lambda input_tensor: comm_ops.All2AllSingle.prepare_input_for_communication(
+                exchange, input_tensor
+            )
+        )
         exchange.side_effect = (
             lambda output_tensor, input_tensor, **kwargs: copy_exchange(
                 output_tensor, input_tensor, **kwargs
