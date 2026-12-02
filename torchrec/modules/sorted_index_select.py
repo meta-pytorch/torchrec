@@ -66,11 +66,14 @@ def _seg_chunk(
     off_ptr,  # [num_rows + 1] segment offsets in the sorted array
     nchoff_ptr,  # [num_rows + 1] cumsum of chunks-per-row; nchoff[num_rows] = total
     out_ptr,  # [num_rows, D] fp32
+    hoff_ptr,  # ATOMIC_FREE: [num_rows + 1] first partial of each hot row in part
+    part_ptr,  # ATOMIC_FREE: [hot work items, D] fp32 partial sums, by row then chunk
     num_rows,
     D,
     CHUNK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BUF: tl.constexpr,
+    ATOMIC_FREE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     total = tl.load(nchoff_ptr + num_rows)  # device read, NOT host
@@ -119,10 +122,61 @@ def _seg_chunk(
     if nch_row == 1:
         tl.store(oo, acc, mask=mask)  # short row: single writer, no atomic
     else:
-        # hot row: few bounded atomics, parallel. Relaxed: nothing here is ordered
-        # around them, and the default acq_rel brackets each with an L2 writeback
-        # and invalidate on MI300-class GPUs (one L2 per XCC).
-        tl.atomic_add(oo, acc, mask=mask, sem="relaxed")
+        if ATOMIC_FREE:
+            # hot row: this chunk's partial goes to its own slot; _hot_rows_sum adds
+            # the slots up, so no atomics and a fixed summation order.
+            hp = (tl.load(hoff_ptr + row) + chunk).to(tl.int64)
+            tl.store(part_ptr + hp * D + col, acc, mask=mask)
+        else:
+            # hot row: few bounded atomics, parallel. Relaxed: nothing here is ordered
+            # around them, and the default acq_rel brackets each with an L2 writeback
+            # and invalidate on MI300-class GPUs (one L2 per XCC).
+            tl.atomic_add(oo, acc, mask=mask, sem="relaxed")
+
+
+@triton.jit
+def _hot_rows_sum(
+    part_ptr,  # [hot work items, D] fp32 partial sums written by _seg_chunk
+    hoff_ptr,  # [num_rows + 1] first partial of each row; hoff[r + 1] - hoff[r] = its count
+    hcnt_ptr,  # [num_rows + 1] hot rows before each row; hcnt[num_rows] = hot rows
+    out_ptr,  # [num_rows, D] fp32
+    num_rows,
+    D,
+    BLOCK_D: tl.constexpr,
+    BUF: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= tl.load(hcnt_ptr + num_rows):
+        return
+    # The pid-th hot row: the largest r with hcnt[r] <= pid.
+    lo = 0
+    hi = num_rows
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if tl.load(hcnt_ptr + mid) <= pid:
+            lo = mid
+        else:
+            hi = mid
+    row = lo
+    base = tl.load(hoff_ptr + row)
+    n = tl.load(hoff_ptr + row + 1) - base
+    col = tl.arange(0, BLOCK_D)
+    mask = col < D
+    bo = tl.arange(0, BUF)
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    i = 0
+    while i < n:
+        slot = (base + i + bo).to(tl.int64)
+        acc += tl.sum(
+            tl.load(
+                part_ptr + slot[:, None] * D + col[None, :],
+                mask=(i + bo < n)[:, None] & mask[None, :],
+                other=0.0,
+            ),
+            axis=0,
+        )
+        i += BUF
+    tl.store(out_ptr + tl.cast(row, tl.int64) * D + col, acc, mask=mask)
 
 
 def _chunk_size(n: int) -> int:
@@ -134,12 +188,20 @@ def _chunk_size(n: int) -> int:
 
 
 def _sorted_segment_reduce_backward(
-    grad_out, reverse_indices, num_rows, force_sorted=False, result_dtype=None
+    grad_out,
+    reverse_indices,
+    num_rows,
+    force_sorted=False,
+    result_dtype=None,
+    atomic_free=False,
 ):
     """grad wrt embeddings for out = embeddings.index_select(0, reverse_indices).
     Fully on-device: no host scalar reads, no unique_consecutive/bincount/.item().
     force_sorted skips the native fallback, which accumulates in grad_out's dtype.
-    The result is result_dtype (default grad_out's dtype)."""
+    atomic_free also skips it, and has hot rows' chunks write partial sums that a
+    second kernel adds up instead of accumulating them with atomics: no atomics in
+    the reduce kernels (the sort and scans keep their own), and the same bits on
+    every run. The result is result_dtype (default grad_out's dtype)."""
     grad_out = grad_out.contiguous()
     _, D = grad_out.shape
     dev = grad_out.device
@@ -155,7 +217,9 @@ def _sorted_segment_reduce_backward(
     # (dest is at least half the index count) fall straight back to native index_add.
     N = reverse_indices.numel()
     # The sorted reduce is a Triton kernel: off-GPU the native one runs regardless.
-    if not grad_out.is_cuda or (num_rows * 2 >= N and not force_sorted):
+    if not grad_out.is_cuda or (
+        num_rows * 2 >= N and not (force_sorted or atomic_free)
+    ):
         _stage("bwd_native", N)
         out = torch.zeros(num_rows, D, dtype=result_dtype, device=dev)
         out.index_add_(0, reverse_indices, grad_out.to(result_dtype))
@@ -194,27 +258,54 @@ def _sorted_segment_reduce_backward(
 
     _stage("bwd_zero", N)
     out = torch.zeros(num_rows, D, dtype=torch.float32, device=dev)
-    _stage("bwd_seg_chunk", N)
     # Static host-known upper bound on total work items: sum(ceil(c_i/CHUNK))
     # <= (rows with any index) + N/CHUNK <= min(num_rows, N) + N/CHUNK. Excess
     # programs early-exit in the kernel; with N << num_rows the bound keeps the
     # grid near N instead of num_rows.
     g_max = min(num_rows, N) + N // chunk + 1
     block_d = triton.next_power_of_2(D)
+    buf = _BUF_NARROW if block_d <= 32 else _BUF_WIDE
+    hoff = hcnt = part = out  # read only when atomic_free
+    if atomic_free:
+        _stage("bwd_hot_meta", N)
+        hot = nch > 1
+        hoff = torch.cat([nch.new_zeros(1), (nch * hot).cumsum(0)])
+        hcnt = torch.cat([nch.new_zeros(1), hot.cumsum(0)])
+        # A hot row holds more than chunk indices, so there are at most N // chunk of
+        # them and at most 2 * (N // chunk) + 1 hot work items: host-known bounds.
+        part = torch.empty(2 * (N // chunk) + 1, D, dtype=torch.float32, device=dev)
+    _stage("bwd_seg_chunk", N)
     _seg_chunk[(g_max,)](
         grad_out,
         perm,
         off,
         nchoff,
         out,
+        hoff,
+        part,
         num_rows,
         D,
         CHUNK=chunk,
         BLOCK_D=block_d,
-        BUF=_BUF_NARROW if block_d <= 32 else _BUF_WIDE,
+        BUF=buf,
+        ATOMIC_FREE=atomic_free,
         num_warps=_NUM_WARPS,
         num_stages=_NUM_STAGES,
     )
+    if atomic_free:
+        _stage("bwd_hot_sum", N)
+        _hot_rows_sum[(N // chunk + 1,)](
+            part,
+            hoff,
+            hcnt,
+            out,
+            num_rows,
+            D,
+            BLOCK_D=block_d,
+            BUF=buf,
+            num_warps=_NUM_WARPS,
+            num_stages=_NUM_STAGES,
+        )
     _stage("bwd_cast", N)
     out = out.to(result_dtype)
     _stage("bwd_done", N)
@@ -236,10 +327,13 @@ def _gather_cast(embeddings, reverse_indices, output_dtype):
 
 class _SortedIndexSelect(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, embeddings, reverse_indices, force_sorted, output_dtype):
+    def forward(
+        ctx, embeddings, reverse_indices, force_sorted, output_dtype, atomic_free
+    ):
         ctx.save_for_backward(reverse_indices)
         ctx.num_rows = embeddings.shape[0]
         ctx.force_sorted = force_sorted
+        ctx.atomic_free = atomic_free
         ctx.embeddings_dtype = embeddings.dtype
         _stage("fwd", reverse_indices.numel())
         if output_dtype is None or output_dtype == embeddings.dtype:
@@ -259,12 +353,17 @@ class _SortedIndexSelect(torch.autograd.Function):
             ctx.num_rows,
             ctx.force_sorted,
             ctx.embeddings_dtype,
+            ctx.atomic_free,
         )
-        return grad_emb, None, None, None
+        return grad_emb, None, None, None, None
 
 
 def sorted_index_select(
-    embeddings, reverse_indices, force_sorted=False, output_dtype=None
+    embeddings,
+    reverse_indices,
+    force_sorted=False,
+    output_dtype=None,
+    atomic_free=False,
 ):
     """Drop-in for ``embeddings.index_select(0, reverse_indices)`` with a fast,
     fp32, sync-free sorted (chunk-split) backward. Training only.
@@ -278,9 +377,13 @@ def sorted_index_select(
     ``embeddings``' dtype exists); the backward then reads the gradient in that
     dtype and returns ``embeddings``' dtype. Only the sorted reduce reads it in
     place; the native fallback (CPU, or few repeats without ``force_sorted``) first
-    casts the whole gradient to ``embeddings``' dtype."""
+    casts the whole gradient to ``embeddings``' dtype.
+
+    ``atomic_free`` (GPU) always takes the sorted reduce and sums hot rows' chunks in
+    a second kernel instead of with atomics: no atomics in the reduce kernels,
+    deterministic sums."""
     return _SortedIndexSelect.apply(
-        embeddings, reverse_indices, force_sorted, output_dtype
+        embeddings, reverse_indices, force_sorted, output_dtype, atomic_free
     )
 
 
