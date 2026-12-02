@@ -1134,6 +1134,34 @@ def _populate_zero_collision_tbe_params(
         load_ckpt_without_opt = True
 
     enrichment_policy = kvzch_tbe_config.enrichment_policy if kvzch_tbe_config else None
+    # Only the cache-mode TBEs of the DRAM backend take
+    # KVZCHTBEConfig.row_storage_policy and externally_written (fbgemm rejects
+    # them elsewhere), though every virtual table's TBE gets the config: one
+    # shared by several cache-mode tables sets them for each, while a table's
+    # own KeyValueParams.kvzch_tbe_config scopes them to it. Both are read with
+    # getattr, as an older fbgemm_gpu's KVZCHTBEConfig lacks them, and passed
+    # only when set, as its KVZCHParams rejects the kwargs.
+    cache_mode_kwargs: dict[str, Any] = {}
+    row_storage_policy = getattr(kvzch_tbe_config, "row_storage_policy", None)
+    if row_storage_policy is not None:
+        cache_mode_kwargs["row_storage_policy"] = row_storage_policy
+    if getattr(kvzch_tbe_config, "externally_written", False):
+        cache_mode_kwargs["externally_written"] = True
+    if cache_mode_kwargs:
+        table_names = [table.name for table in config.embedding_tables]
+        if embedding_cache_mode_ and backend_type == BackendType.DRAM:
+            logger.info(f"The TBE of {table_names=} takes {cache_mode_kwargs}")
+        else:
+            # Expected for the other tables of a shared config, but a table
+            # meant to take them would keep rows at the TBE's weights
+            # precision, and the TBE's flushes would write its L1 rows back.
+            logger.warning(
+                f"The TBE of {table_names=} ({embedding_cache_mode_=}, "
+                f"{backend_type=}) leaves out {sorted(cache_mode_kwargs)} of its "
+                "KVZCHTBEConfig, which only an embedding cache of the DRAM "
+                "backend takes"
+            )
+            cache_mode_kwargs = {}
 
     tbe_params["kv_zch_params"] = KVZCHParams(
         bucket_offsets=bucket_offsets,
@@ -1142,7 +1170,6 @@ def _populate_zero_collision_tbe_params(
         backend_return_whole_row=(
             backend_type in (BackendType.DRAM, BackendType.DRAM_SSD)
         ),
-        # pyrefly: ignore[bad-argument-type]
         eviction_policy=eviction_policy,
         embedding_cache_mode=embedding_cache_mode_,
         load_ckpt_without_opt=load_ckpt_without_opt,
@@ -1150,6 +1177,7 @@ def _populate_zero_collision_tbe_params(
         optimizer_state_dtypes_for_st=optimizer_state_dtypes_for_st,
         enrichment_policy=enrichment_policy,
         feature_score_collection_enabled=fs_eviction_enabled,
+        **cache_mode_kwargs,
     )
 
 
@@ -1373,7 +1401,6 @@ class KeyValueEmbeddingFusedOptimizer(FusedOptimizer):
                     state[weight][f"{table_config.name}.{cur_state_key}"] = (
                         self.get_sharded_optim_state(
                             cur_state_idx + 1,
-                            # pyrefly: ignore [bad-argument-type]
                             cur_state_key,
                             shard_params,
                             table_config,
@@ -2016,7 +2043,6 @@ class EmbeddingFusedOptimizer(FusedOptimizer):
                         table_config.local_rows == optimizer_state_value.size(0)
                         or optimizer_state_value.nelement() == 1  # single value state
                     )
-                # pyrefly: ignore
                 optimizer_states_keys_by_table[table_config.name] = list(
                     optimizer_states.keys()
                 )
@@ -2218,7 +2244,6 @@ class EmbeddingFusedOptimizer(FusedOptimizer):
                         cur_state_key = optimizer_state_keys[cur_state_idx]
 
                     state[weight][f"{table_config.name}.{cur_state_key}"] = (
-                        # pyrefly: ignore [bad-argument-type]
                         get_sharded_optim_state(cur_state_idx + 1, cur_state_key)
                     )
 
@@ -2432,7 +2457,7 @@ class BaseBatchedEmbedding(BaseEmbedding, Generic[SplitWeightType]):
                 torch.float8_e4m3fn,
                 torch.float8_e5m2,
             ]:
-                # pyrefly: ignore [missing-attribute, no-matching-overload]
+                # pyrefly: ignore [missing-attribute]
                 tmp_param = torch.zeros(param.shape, device=param.device)
                 tmp_param.uniform_(weight_init_min, weight_init_max).to(
                     # pyrefly: ignore [missing-attribute]
@@ -2740,6 +2765,15 @@ class KeyValueEmbedding(BaseBatchedEmbedding[torch.Tensor], FusedOptimizerModule
         return self.emb_module.split_embedding_weights(no_snapshot)
 
 
+def _drop_last_split_ids(emb_module: SSDTableBatchedEmbeddingBags) -> None:
+    """Has the TBE's next export scan the table rather than reuse the ids kept
+    from a raw-row checkpoint, as after its forward. An older fbgemm_gpu lacks
+    the call, as it lacks the externally written tables, whose writes no
+    forward need follow."""
+    if hasattr(emb_module, "drop_last_split_ids"):
+        emb_module.drop_last_split_ids()
+
+
 class ZeroCollisionKeyValueEmbedding(
     BaseBatchedEmbedding[torch.Tensor], FusedOptimizerModule
 ):
@@ -2805,7 +2839,6 @@ class ZeroCollisionKeyValueEmbedding(
             feature_table_map=self._feature_table_map,
             ssd_cache_location=SSDEmbeddingLocation(embedding_location.value),
             pooling_mode=SSDPoolingMode.NONE,
-            # pyrefly: ignore[bad-argument-type]
             backend_type=backend_type,
             pg=pg,
             device=device,
@@ -3074,10 +3107,26 @@ class ZeroCollisionKeyValueEmbedding(
     ]:
         return self.emb_module.split_embedding_weights(no_snapshot, should_flush)
 
+    def invalidate_split_weights(self, *, keep_last_split_ids: bool = False) -> None:
+        """Drops the split weights and ids that checkpoints and publishes export,
+        and the ids that the TBE keeps from a raw-row checkpoint, so that the next
+        export reads the table anew: forward and the cache kernels' updates call
+        it, and a writer outside the kernel calls it once its writes may have
+        changed the rows, before the next export. An export keeps what it read
+        until the next call, so it must wait for the writes in flight.
+        keep_last_split_ids drops only the kernel's cached split, keeping the ids
+        that the optimizer and the TBE hold from the last export:
+        reuse_last_split_ids() then has the next split reuse the TBE's, e.g. a
+        publish's after a raw-row checkpoint save."""
+        self._split_weights_res = None
+        if keep_last_split_ids:
+            return
+        self._optim.set_sharded_embedding_weight_ids(sharded_embedding_weight_ids=None)
+        _drop_last_split_ids(self.emb_module)
+
     def forward(self, features: KeyedJaggedTensor) -> torch.Tensor:
         # reset split weights during training
-        self._split_weights_res = None
-        self._optim.set_sharded_embedding_weight_ids(sharded_embedding_weight_ids=None)
+        self.invalidate_split_weights()
 
         return self.emb_module(
             indices=features.values().long(),
@@ -3111,6 +3160,7 @@ class ZeroCollisionEmbeddingCache(ZeroCollisionKeyValueEmbedding):
         """
         Update the embedding table with the new embeddings.
         """
+        self.invalidate_split_weights()
         self.emb_module.direct_write_embedding(
             embeddings.values(), embeddings.offsets(), embeddings.weights()
         )
@@ -3380,6 +3430,7 @@ class ZeroCollisionEmbeddingEnrichmentCache(ZeroCollisionKeyValueEmbedding):
         ):
             self.update_rows(embeddings)
             return
+        self.invalidate_split_weights()
         self.emb_module.enrichment_query_id(
             embeddings.values(), embeddings.offsets(), embeddings.weights()
         )
@@ -3395,6 +3446,7 @@ class ZeroCollisionEmbeddingEnrichmentCache(ZeroCollisionKeyValueEmbedding):
                 "KVZCH row writes need an fbgemm_gpu build with "
                 "set_embedding_cache_rows_cuda; rebuild light_cli"
             )
+        self.invalidate_split_weights()
         self.emb_module.enrichment_write_rows(
             embeddings.values(), embeddings.offsets(), embeddings.weights()
         )
@@ -3481,7 +3533,6 @@ class BatchedFusedEmbedding(BaseBatchedEmbedding[torch.Tensor], FusedOptimizerMo
         self.init_parameters()
 
     @property
-    # pyrefly: ignore [bad-override]
     def _param_per_table(self) -> Dict[str, TableBatchedEmbeddingSlice]:
         return dict(
             _gen_named_parameters_by_table_fused(
@@ -3900,7 +3951,7 @@ class BaseBatchedEmbeddingBag(BaseEmbedding, Generic[SplitWeightType]):
                 torch.float8_e4m3fn,
                 torch.float8_e5m2,
             ]:
-                # pyrefly: ignore [missing-attribute, no-matching-overload]
+                # pyrefly: ignore [missing-attribute]
                 tmp_param = torch.zeros(param.shape, device=param.device)
                 tmp_param.uniform_(weight_init_min, weight_init_max).to(
                     # pyrefly: ignore [missing-attribute]
@@ -4275,7 +4326,6 @@ class ZeroCollisionKeyValueEmbeddingBag(
             feature_table_map=self._feature_table_map,
             ssd_cache_location=SSDEmbeddingLocation(embedding_location.value),
             pooling_mode=SSDPoolingMode(self._pooling.value),
-            # pyrefly: ignore[bad-argument-type]
             backend_type=backend_type,
             pg=pg,
             device=device,
@@ -4544,6 +4594,22 @@ class ZeroCollisionKeyValueEmbeddingBag(
     ]:
         return self.emb_module.split_embedding_weights(no_snapshot, should_flush)
 
+    def invalidate_split_weights(self, *, keep_last_split_ids: bool = False) -> None:
+        """Drops the split weights and ids that checkpoints and publishes export,
+        and the ids that the TBE keeps from a raw-row checkpoint, so that the next
+        export reads the table anew: forward calls it, and a writer outside the
+        kernel calls it once its writes may have changed the rows, before the
+        next export. An export keeps what it read until the next call, so it
+        must wait for the writes in flight. keep_last_split_ids drops only the
+        kernel's cached split, keeping the ids that the optimizer and the TBE
+        hold from the last export: reuse_last_split_ids() then has the next split
+        reuse the TBE's, e.g. a publish's after a raw-row checkpoint save."""
+        self._split_weights_res = None
+        if keep_last_split_ids:
+            return
+        self._optim.set_sharded_embedding_weight_ids(sharded_embedding_weight_ids=None)
+        _drop_last_split_ids(self.emb_module)
+
     def forward(
         self,
         features: KeyedJaggedTensor,
@@ -4551,8 +4617,7 @@ class ZeroCollisionKeyValueEmbeddingBag(
         vbe_output_offsets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # reset split weights during training
-        self._split_weights_res = None
-        self._optim.set_sharded_embedding_weight_ids(sharded_embedding_weight_ids=None)
+        self.invalidate_split_weights()
 
         forward_args: Dict[str, Any] = {}
         identities_and_metadata = self._get_hash_zch_identities_and_metadata(features)
@@ -4703,7 +4768,6 @@ class BatchedFusedEmbeddingBag(
         self.init_parameters()
 
     @property
-    # pyrefly: ignore [bad-override]
     def _param_per_table(self) -> Dict[str, TableBatchedEmbeddingSlice]:
         return dict(
             _gen_named_parameters_by_table_fused(
@@ -4911,7 +4975,6 @@ class TritonBatchedFusedEmbeddingBag(
         self.init_parameters()
 
     @property
-    # pyrefly: ignore [bad-override]
     def _param_per_table(self) -> Dict[str, TableBatchedEmbeddingSlice]:
         # For Triton TBE, combine multiple shards of the same table (e.g. CW)
         # into a single TableBatchedEmbeddingSlice to match fused TBE behavior.
