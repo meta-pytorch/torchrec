@@ -30,6 +30,8 @@ Design (chunk-split, sync-free):
   early-exit. Each program binary-searches nchoff to find its row. No .item().
 """
 
+from typing import Callable, Optional
+
 import torch
 import triton  # @manual
 import triton.language as tl  # @manual
@@ -45,6 +47,16 @@ _BUF_WIDE = 32
 _NUM_WARPS = 1
 _NUM_STAGES = 2
 _GATHER_CHUNK_ELEMS = 1 << 27  # elements per chunk of a casting gather (512 MB fp32)
+
+# Set by a caller diagnosing GPU hangs: called with a stage name before each stage's
+# kernels are queued (outside torch.compile). None, the default, does nothing.
+stage_hook: Optional[Callable[[str], None]] = None
+
+
+def _stage(name: str, n: int) -> None:
+    # is_compiling first, so a compiled caller never reads (or guards on) the hook.
+    if not torch.compiler.is_compiling() and stage_hook is not None:
+        stage_hook(f"sis_{name} n={n}")
 
 
 @triton.jit
@@ -141,12 +153,15 @@ def _sorted_segment_reduce_backward(
     N = reverse_indices.numel()
     # The sorted reduce is a Triton kernel: off-GPU the native one runs regardless.
     if not grad_out.is_cuda or (num_rows * 2 >= N and not force_sorted):
+        _stage("bwd_native", N)
         out = torch.zeros(num_rows, D, dtype=result_dtype, device=dev)
         out.index_add_(0, reverse_indices, grad_out.to(result_dtype))
+        _stage("bwd_done", N)
         return out
 
     # Radix sort cost scales with key width; row ids fit in fewer bits than int64.
     # num_rows is a host int, so picking the key dtype adds no device sync.
+    _stage("bwd_sort", N)
     if num_rows <= torch.iinfo(torch.int16).max:
         key_dtype = torch.int16
     elif num_rows <= torch.iinfo(torch.int32).max:
@@ -154,6 +169,7 @@ def _sorted_segment_reduce_backward(
     else:
         key_dtype = reverse_indices.dtype
     sorted_idx, perm = torch.sort(reverse_indices.to(key_dtype))
+    _stage("bwd_searchsorted", N)
     # _seg_chunk reads grad_out rows through perm, so the [N, D] gradient is never
     # materialized in sorted order (that would be a full extra read + write of it).
     # Offsets straight from the SORTED indices: off[r] = #(idx < r). This is
@@ -167,12 +183,15 @@ def _sorted_segment_reduce_backward(
     off = torch.searchsorted(
         sorted_idx, torch.arange(num_rows + 1, device=dev, dtype=key_dtype)
     ).to(torch.int64)
+    _stage("bwd_cumsum", N)
     counts = off[1:] - off[:-1]
     chunk = _chunk_size(N)
     nch = (counts + chunk - 1) // chunk  # chunks per row
     nchoff = torch.cat([nch.new_zeros(1), nch.cumsum(0)])  # nchoff[-1] = total items
 
+    _stage("bwd_zero", N)
     out = torch.zeros(num_rows, D, dtype=torch.float32, device=dev)
+    _stage("bwd_seg_chunk", N)
     # Static host-known upper bound on total work items: sum(ceil(c_i/CHUNK))
     # <= (rows with any index) + N/CHUNK <= min(num_rows, N) + N/CHUNK. Excess
     # programs early-exit in the kernel; with N << num_rows the bound keeps the
@@ -193,7 +212,10 @@ def _sorted_segment_reduce_backward(
         num_warps=_NUM_WARPS,
         num_stages=_NUM_STAGES,
     )
-    return out.to(result_dtype)
+    _stage("bwd_cast", N)
+    out = out.to(result_dtype)
+    _stage("bwd_done", N)
+    return out
 
 
 def _gather_cast(embeddings, reverse_indices, output_dtype):
@@ -216,9 +238,13 @@ class _SortedIndexSelect(torch.autograd.Function):
         ctx.num_rows = embeddings.shape[0]
         ctx.force_sorted = force_sorted
         ctx.embeddings_dtype = embeddings.dtype
+        _stage("fwd", reverse_indices.numel())
         if output_dtype is None or output_dtype == embeddings.dtype:
-            return embeddings.index_select(0, reverse_indices)
-        return _gather_cast(embeddings, reverse_indices, output_dtype)
+            out = embeddings.index_select(0, reverse_indices)
+        else:
+            out = _gather_cast(embeddings, reverse_indices, output_dtype)
+        _stage("fwd_done", reverse_indices.numel())
+        return out
 
     @staticmethod
     # pyrefly: ignore[bad-override]

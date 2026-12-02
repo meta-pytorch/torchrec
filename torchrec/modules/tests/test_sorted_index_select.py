@@ -157,3 +157,33 @@ class SortedIndexSelectBackwardTest(unittest.TestCase):
         torch.testing.assert_close(
             sorted_index_select(emb, idx), emb.index_select(0, idx), rtol=0, atol=0
         )
+
+    def test_stage_hook_names_each_stage_in_queue_order(self) -> None:
+        def stages(device: str, compiling: bool = False) -> list[str]:
+            names: list[str] = []
+            # 3,000 indices into 1,000 rows: enough repeats for the sorted reduce.
+            idx = torch.full((3_000,), 7, device=device)
+            emb = torch.zeros(1_000, 8, device=device, requires_grad=True)
+            with (
+                patch.object(sorted_index_select_module, "stage_hook", names.append),
+                patch.object(torch.compiler, "is_compiling", return_value=compiling),
+            ):
+                sorted_index_select(emb, idx).sum().backward()
+            return [name.removesuffix(" n=3000") for name in names]
+
+        fwd = ["sis_fwd", "sis_fwd_done"]
+        self.assertEqual(
+            stages("cuda"),
+            fwd
+            + [
+                "sis_bwd_sort",
+                "sis_bwd_searchsorted",
+                "sis_bwd_cumsum",
+                "sis_bwd_zero",
+                "sis_bwd_seg_chunk",
+                "sis_bwd_cast",
+                "sis_bwd_done",
+            ],
+        )
+        self.assertEqual(stages("cpu"), fwd + ["sis_bwd_native", "sis_bwd_done"])
+        self.assertEqual(stages("cpu", compiling=True), [])
