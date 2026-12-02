@@ -404,12 +404,16 @@ class KVZCHVirtualTableUnwrapTest(unittest.TestCase):
                 embedding_tables=[table],
             )
 
-        ordinary = qek.QuantBatchedEmbedding(
-            config(False), device=torch.device("cpu"), shard_index=0
-        )
-        declared = qek.QuantBatchedEmbedding(
-            config(True), device=torch.device("cpu"), shard_index=0
-        )
+        with patch.dict(
+            vars(torch.classes.fbgemm),
+            {"DramKVEmbeddingInferenceWrapper": MagicMock()},
+        ):
+            ordinary = qek.QuantBatchedEmbedding(
+                config(False), device=torch.device("cpu"), shard_index=0
+            )
+            declared = qek.QuantBatchedEmbedding(
+                config(True), device=torch.device("cpu"), shard_index=0
+            )
         self.assertIs(type(ordinary.emb_module), qek.KVEmbeddingInference)
         self.assertIs(type(declared.emb_module), KVZCHGPUBucketWiseEmbeddingInference)
         with self.assertRaisesRegex(
