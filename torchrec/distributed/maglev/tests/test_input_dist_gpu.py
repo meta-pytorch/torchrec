@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+import unittest
+from dataclasses import dataclass
+from unittest.mock import Mock, patch
+
+import torch
+import torch.distributed as dist
+from torchrec.distributed.maglev.input_dist import (
+    flatten_to_tensors,
+    input_data_dist,
+    input_size_dist,
+)
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
+from torchrec.test_utils.gpu import require_cuda_devices
+
+_DENSE_DIM: int = 4
+_NUM_FEATURES: int = 2
+
+
+@dataclass
+class _Batch:
+    dense: torch.Tensor
+    features: KeyedJaggedTensor
+    label: torch.Tensor
+    extras: list[torch.Tensor]
+    meta: dict[str, torch.Tensor]
+    ids: torch.Tensor
+    tag: str
+
+
+def _make_kjt(src: int, dst: int, batch_size: int) -> KeyedJaggedTensor:
+    g = torch.Generator().manual_seed(1009 * src + dst + 1)
+    lengths = torch.randint(
+        0, 3, (_NUM_FEATURES * batch_size,), generator=g, dtype=torch.int64
+    )
+    values = torch.randint(
+        0, 100, (int(lengths.sum()),), generator=g, dtype=torch.int64
+    )
+    return KeyedJaggedTensor(keys=["f1", "f2"], values=values, lengths=lengths)
+
+
+def _make_carrier(src: int, dst: int) -> _Batch:
+    batch_size = 1 + src + dst
+    dense = torch.full((batch_size, _DENSE_DIM), float(10 * src + dst))
+    label = torch.arange(batch_size, dtype=torch.float32) + src
+    extras = [
+        torch.full((batch_size,), float(src)),
+        torch.full((batch_size + 1,), float(dst)),
+    ]
+    meta = {"m": torch.full((batch_size, 2), float(src - dst))}
+    ids = (torch.arange(batch_size * 3, dtype=torch.int32) + (10 * src + dst)).reshape(
+        batch_size, 3
+    )
+    return _Batch(
+        dense=dense,
+        features=_make_kjt(src, dst, batch_size),
+        label=label,
+        extras=extras,
+        meta=meta,
+        ids=ids,
+        tag="batch",
+    )
+
+
+class InputDistInProcessTest(unittest.TestCase):
+    """Single-rank coverage for size exchange and CUDA data distribution."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        require_cuda_devices(1)
+        dist.init_process_group(
+            backend="gloo", rank=0, world_size=1, store=dist.HashStore()
+        )
+        self.addCleanup(dist.destroy_process_group)
+
+    def test_input_size_dist_copies_into_fused_gpu_buffers(self) -> None:
+        pg = dist.group.WORLD
+        assert pg is not None
+        device = torch.device("cuda")
+        memcpy_stream = torch.cuda.Stream(device=device)
+        send = [_make_carrier(src=0, dst=0)]
+        example = _make_carrier(src=0, dst=0)
+        source_tensors = flatten_to_tensors(send[0])
+
+        (
+            in_bufs,
+            in_splits_by_bucket,
+            size_awaitable,
+            example_flat,
+            bucket_dtypes,
+            copy_done_event,
+        ) = input_size_dist(send, example, pg, device, memcpy_stream)
+        recv_sizes, recv_kjt_metadata = size_awaitable.wait()
+        copy_done_event.synchronize()
+
+        self.assertEqual(recv_sizes[0], [tensor.shape[0] for tensor in source_tensors])
+        self.assertEqual(
+            recv_kjt_metadata[0],
+            [
+                *send[0].features.stride_per_key(),
+                *send[0].features.length_per_key(),
+            ],
+        )
+        self.assertEqual(len(example_flat), len(source_tensors))
+        expected_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+        for tensor in source_tensors:
+            expected_by_dtype.setdefault(tensor.dtype, []).append(tensor.reshape(-1))
+        self.assertEqual(len(in_bufs), len(expected_by_dtype))
+        self.assertCountEqual(bucket_dtypes, expected_by_dtype)
+        for in_buf, in_splits, parts in zip(
+            in_bufs,
+            in_splits_by_bucket,
+            [expected_by_dtype[dtype] for dtype in bucket_dtypes],
+        ):
+            self.assertEqual(in_buf.device.type, "cuda")
+            self.assertEqual(in_splits, [sum(part.numel() for part in parts)])
+            torch.testing.assert_close(in_buf.cpu(), torch.cat(parts))
+
+    @patch("torchrec.distributed.maglev.input_dist.dist.all_to_all_single")
+    def test_input_data_dist_uses_pp_stream(self, all_to_all_single: Mock) -> None:
+        pg = dist.group.WORLD
+        assert pg is not None
+        device = torch.device("cuda")
+        pp_data_dist_stream = torch.cuda.Stream(device=device)
+        source = _make_carrier(src=0, dst=0)
+        source_tensors = flatten_to_tensors(source)
+        tensors_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+        for tensor in source_tensors:
+            tensors_by_dtype.setdefault(tensor.dtype, []).append(tensor.reshape(-1))
+        in_bufs = [torch.cat(parts).to(device) for parts in tensors_by_dtype.values()]
+        in_splits_by_bucket = [[in_buf.numel()] for in_buf in in_bufs]
+        recv_sizes = [[tensor.shape[0] for tensor in source_tensors]]
+
+        copy_done_event = torch.cuda.Event()
+        copy_done_event.record(torch.cuda.current_stream(device))
+
+        def _all_to_all(
+            out_buf: torch.Tensor,
+            in_buf: torch.Tensor,
+            out_splits: list[int],
+            in_splits: list[int],
+            group: dist.ProcessGroup,
+            async_op: bool,
+        ) -> None:
+            self.assertFalse(async_op)
+            self.assertEqual(torch.cuda.current_stream(device), pp_data_dist_stream)
+            self.assertEqual(out_splits, in_splits)
+            out_buf.copy_(in_buf)
+
+        all_to_all_single.side_effect = _all_to_all
+
+        (received,) = input_data_dist(
+            in_bufs,
+            in_splits_by_bucket,
+            recv_sizes,
+            source,
+            source_tensors,
+            list(tensors_by_dtype),
+            pg,
+            pp_data_dist_stream=pp_data_dist_stream,
+            copy_done_event=copy_done_event,
+        ).wait()
+
+        for expected, actual in zip(source_tensors, flatten_to_tensors(received)):
+            torch.testing.assert_close(actual.cpu(), expected)
+        self.assertEqual(
+            received.features.length_per_key_or_none(),
+            source.features.length_per_key(),
+        )
