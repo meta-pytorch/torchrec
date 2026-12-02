@@ -79,6 +79,28 @@ class SortedIndexSelectBackwardTest(unittest.TestCase):
         self.assertEqual(got.dtype, torch.bfloat16)
         torch.testing.assert_close(got, ref.to(torch.bfloat16), rtol=0, atol=0)
 
+    def test_force_sorted_with_far_fewer_indices_than_rows(self) -> None:
+        # N << num_rows (a small group gathering from a large buffer), with a hot row
+        # spanning several chunks, all-distinct rows, and an empty gather: the launch is
+        # sized from N, not num_rows, and must still cover every work item.
+        g = torch.Generator(device="cuda").manual_seed(6)
+        for n, hot in ((4_000, 0.75), (4_000, 0.0), (0, 0.0)):
+            with self.subTest(n=n, hot=hot):
+                idx = torch.randint(0, 300_000, (n,), device="cuda", generator=g)
+                idx[torch.rand(n, device="cuda", generator=g) < hot] = 7
+                emb = torch.zeros(300_000, 16, device="cuda", requires_grad=True)
+                out = sorted_index_select(
+                    emb, idx, force_sorted=True, output_dtype=torch.bfloat16
+                )
+                grad = torch.randn(n, 16, device="cuda", generator=g).bfloat16()
+                (got,) = torch.autograd.grad(out, emb, grad)
+                ref = torch.zeros(300_000, 16, dtype=torch.float64, device="cuda")
+                ref.index_add_(0, idx, grad.double())
+                scale = ref.abs().max().clamp(min=1.0)
+                torch.testing.assert_close(
+                    got.double() / scale, ref / scale, rtol=0, atol=1e-5
+                )
+
     def test_output_dtype_forward_is_the_gather_then_cast(self) -> None:
         g = torch.Generator(device="cuda").manual_seed(5)
         emb = torch.randn(1_000, 64, device="cuda", generator=g)
