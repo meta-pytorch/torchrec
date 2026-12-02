@@ -34,7 +34,12 @@ Out = object
 
 
 class TrainPipelinePEC(TrainPipelineSparseDist[In, Out]):
-    """Compute-ahead training pipeline for models with PEC EmbeddingCollections."""
+    """Compute-ahead training pipeline for models with PEC EmbeddingCollections.
+
+    Set ``pipeline_postproc`` to pipeline supported postprocessing modules that
+    produce inputs to sharded embeddings. Set ``enable_inplace_copy_batch`` to
+    use the base pipeline's in-place device transfer for compatible batches.
+    """
 
     # pyrefly: ignore [bad-override]
     _pipelined_forward_type = PECPipelinedForward
@@ -49,6 +54,8 @@ class TrainPipelinePEC(TrainPipelineSparseDist[In, Out]):
         custom_model_fwd: Optional[
             Callable[[Optional[In]], Tuple[torch.Tensor, Out]]
         ] = None,
+        pipeline_postproc: bool = False,
+        enable_inplace_copy_batch: bool = False,
     ) -> None:
         super().__init__(
             model=model,
@@ -58,6 +65,8 @@ class TrainPipelinePEC(TrainPipelineSparseDist[In, Out]):
             apply_jit=apply_jit,
             context_type=PECTrainPipelineContext,
             custom_model_fwd=custom_model_fwd,
+            pipeline_postproc=pipeline_postproc,
+            enable_inplace_copy_batch=enable_inplace_copy_batch,
         )
         self._pec_modules: Dict[str, ShardedPECEmbeddingCollection] = {}
         # Reusable events ordering data-dist-stream work before the main-stream

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import unittest
+from dataclasses import replace
 from typing import cast, List, Optional, Tuple
 
 import torch
@@ -47,7 +48,32 @@ from torchrec.distributed.types import ModuleSharder, ShardingEnv, ShardingPlan
 from torchrec.modules.embedding_configs import EmbeddingBagConfig, EmbeddingConfig
 from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizerWrapper
 from torchrec.optim.warmup import WarmupOptimizer, WarmupPolicy, WarmupStage
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 from torchrec.test_utils import skip_if_asan_class
+
+
+class _ReverseSparseFeatures(nn.Module):
+    def forward(self, batch: ModelInput) -> ModelInput:
+        features = batch.idlist_features
+        assert isinstance(features, KeyedJaggedTensor)
+        order = list(reversed(range(len(features.keys()))))
+        return replace(batch, idlist_features=features.permute(order))
+
+
+class _PECWithPostproc(TestPECMixedEmbeddingSparseArch):
+    def __init__(
+        self,
+        tables: List[EmbeddingBagConfig] | List[EmbeddingConfig],
+        dense_device: torch.device,
+        sparse_device: torch.device | None = None,
+    ) -> None:
+        super().__init__(
+            tables=tables, dense_device=dense_device, sparse_device=sparse_device
+        )
+        self.postproc = _ReverseSparseFeatures()
+
+    def sparse_forward(self, input: ModelInput) -> torch.Tensor:
+        return super().sparse_forward(self.postproc(input))
 
 
 def _create_warmup_optimizer(
@@ -87,6 +113,8 @@ def _test_pec_pipeline_numerical(
     qcomms_config: QCommsConfig | None = None,
     use_custom_ec_sharder: bool = False,
     use_warmup: bool = False,
+    enable_inplace_copy_batch: bool = False,
+    pipeline_postproc: bool = False,
 ) -> None:
     """Compares PEC pipeline output with a non-pipelined forward.
 
@@ -108,13 +136,16 @@ def _test_pec_pipeline_numerical(
 
         # Meta-device arch for sharding; a real-device copy holds the ground-truth
         # weights copied into both sharded models.
-        sparse_arch = TestPECMixedEmbeddingSparseArch(
+        arch_type = (
+            _PECWithPostproc if pipeline_postproc else TestPECMixedEmbeddingSparseArch
+        )
+        sparse_arch = arch_type(
             # pyrefly: ignore [bad-argument-type]
             tables=all_tables,
             dense_device=ctx.device,
             sparse_device=torch.device("meta"),
         )
-        reference_arch = TestPECMixedEmbeddingSparseArch(
+        reference_arch = arch_type(
             # pyrefly: ignore [bad-argument-type]
             tables=all_tables,
             dense_device=ctx.device,
@@ -195,8 +226,9 @@ def _test_pec_pipeline_numerical(
         )
         copy_state_dict(sharded_arch_pipeline.state_dict(), reference_arch.state_dict())
 
-        batches = [d[1][ctx.rank].to(ctx.device) for d in data]
-        dataloader = iter(batches)
+        local_batches = [rank_batches[ctx.rank] for _, rank_batches in data]
+        batches = [batch.to(ctx.device) for batch in local_batches]
+        dataloader = iter(local_batches if enable_inplace_copy_batch else batches)
 
         # Citrine C2: foreach=True for multi-tensor optimizer execution. Both
         # optimizers use the same setting so the numerical comparison below
@@ -222,7 +254,10 @@ def _test_pec_pipeline_numerical(
             sharded_arch_pipeline,
             optimizer_pipeline,
             ctx.device,
+            pipeline_postproc=pipeline_postproc,
+            enable_inplace_copy_batch=enable_inplace_copy_batch,
         )
+        assert pipeline._enable_inplace_copy_batch == enable_inplace_copy_batch
 
         # The warmup case drains all batches, including the final deferred update.
         test_batches = batches if use_warmup else batches[:-2]
@@ -312,6 +347,8 @@ class TrainPipelinePECTest(MultiProcessTestBase):
                 True,
             ),
             ("warmup", None, False, True),
+            ("inplace_copy_batch", None, False, False, True),
+            ("postproc", None, False, False, False, True),
         ]
     )
     def test_pipeline_numerical(
@@ -320,6 +357,8 @@ class TrainPipelinePECTest(MultiProcessTestBase):
         qcomms_config: QCommsConfig | None,
         use_custom_ec_sharder: bool = False,
         use_warmup: bool = False,
+        enable_inplace_copy_batch: bool = False,
+        pipeline_postproc: bool = False,
     ) -> None:
         """Verifies PEC pipeline predictions match the non-pipelined forward."""
         WORLD_SIZE = 2
@@ -376,4 +415,6 @@ class TrainPipelinePECTest(MultiProcessTestBase):
             qcomms_config=qcomms_config,
             use_custom_ec_sharder=use_custom_ec_sharder,
             use_warmup=use_warmup,
+            enable_inplace_copy_batch=enable_inplace_copy_batch,
+            pipeline_postproc=pipeline_postproc,
         )
