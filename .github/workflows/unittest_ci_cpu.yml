@@ -174,6 +174,8 @@ jobs:
           env LD_PRELOAD="$env_prefix/lib/libstdc++.so.6" \
           python -m pytest torchrec -v -s -W ignore::pytest.PytestCollectionWarning --continue-on-collection-errors \
         --ignore-glob=**/test_utils/ \
+        --ignore=torchrec/metrics/tests/test_deferrable_metrics_gpu.py \
+        --ignore=torchrec/modules/tests/test_mc_modules_gpu.py \
         --durations=50 \
         -k "not _disabled_in_oss_compatibility"
 concurrency:

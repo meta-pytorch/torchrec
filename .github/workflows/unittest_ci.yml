@@ -210,6 +210,8 @@ jobs:
         echo "numpy succeeded"
         conda run -n build_binary \
           pip install pytest
+        conda run --no-capture-output -n build_binary \
+          python -m pytest torchrec/metrics/tests/test_deferrable_metrics_gpu.py -v -s
         conda run -n build_binary \
           python -m pytest torchrec -v -s \
           -W ignore::pytest.PytestCollectionWarning \
