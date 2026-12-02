@@ -12,7 +12,10 @@ from unittest.mock import patch
 
 import torch
 import torchrec.modules.sorted_index_select as sorted_index_select_module
+import triton
 from torchrec.modules.sorted_index_select import sorted_index_select
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 
 def _grads(
@@ -28,6 +31,37 @@ def _grads(
     ref = torch.zeros(num_rows, d, dtype=torch.float64, device="cuda")
     ref.index_add_(0, idx, w.double())
     return got.double(), ref
+
+
+class SegChunkIsaTest(unittest.TestCase):
+    def test_hot_row_atomics_have_no_l2_writeback_or_invalidate_on_gfx950(
+        self,
+    ) -> None:
+        signature = {
+            "g_ptr": "*bf16",
+            "perm_ptr": "*i64",
+            "off_ptr": "*i64",
+            "nchoff_ptr": "*i64",
+            "out_ptr": "*fp32",
+            "num_rows": "i32",
+            "D": "i32",
+            "CHUNK": "constexpr",
+            "BLOCK_D": "constexpr",
+            "BUF": "constexpr",
+        }
+        source = ASTSource(
+            fn=sorted_index_select_module._seg_chunk,
+            signature=signature,
+            constexprs={"CHUNK": 512, "BLOCK_D": 128, "BUF": 16},
+        )
+        asm = triton.compile(
+            source,
+            target=GPUTarget("hip", "gfx950", 64),
+            options={"num_warps": 1, "num_stages": 2},
+        ).asm["amdgcn"]
+        self.assertIn("atomic_add_f32", asm)
+        self.assertNotIn("buffer_wbl2", asm)
+        self.assertNotIn("buffer_inv", asm)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
