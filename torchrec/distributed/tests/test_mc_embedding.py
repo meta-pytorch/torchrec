@@ -844,9 +844,8 @@ class ShardedMCEmbeddingCollectionParallelTest(MultiProcessTestBase):
             backend=backend,
         )
 
-    @unittest.skip("Temporarily disabled")
     @unittest.skipIf(
-        torch.cuda.device_count() <= 2,
+        torch.cuda.device_count() <= 1,
         "Not enough GPUs, this test requires at least two GPUs",
     )
     @given(backend=st.sampled_from(["nccl"]))
