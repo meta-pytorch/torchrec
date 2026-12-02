@@ -119,7 +119,10 @@ def _seg_chunk(
     if nch_row == 1:
         tl.store(oo, acc, mask=mask)  # short row: single writer, no atomic
     else:
-        tl.atomic_add(oo, acc, mask=mask)  # hot row: few bounded atomics, parallel
+        # hot row: few bounded atomics, parallel. Relaxed: nothing here is ordered
+        # around them, and the default acq_rel brackets each with an L2 writeback
+        # and invalidate on MI300-class GPUs (one L2 per XCC).
+        tl.atomic_add(oo, acc, mask=mask, sem="relaxed")
 
 
 def _chunk_size(n: int) -> int:
