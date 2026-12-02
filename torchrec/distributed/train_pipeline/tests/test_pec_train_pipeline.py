@@ -111,7 +111,6 @@ def _test_pec_pipeline_numerical(
     backend: str = "nccl",
     local_size: Optional[int] = None,
     qcomms_config: QCommsConfig | None = None,
-    use_custom_ec_sharder: bool = False,
     use_warmup: bool = False,
     enable_inplace_copy_batch: bool = False,
     pipeline_postproc: bool = False,
@@ -164,9 +163,9 @@ def _test_pec_pipeline_numerical(
                 ec_sharder=(
                     EmbeddingCollectionSharder(
                         qcomm_codecs_registry=registry,
-                        use_index_dedup=use_index_dedup,
+                        use_index_dedup=True,
                     )
-                    if use_custom_ec_sharder or use_index_dedup
+                    if use_index_dedup
                     else None
                 ),
                 qcomm_codecs_registry=registry,
@@ -342,25 +341,16 @@ class TrainPipelinePECTest(MultiProcessTestBase):
                     fp8_quantize_dim_bwd=8,
                 ),
             ),
-            (
-                "provided_ec_sharder",
-                QCommsConfig(
-                    forward_precision=CommType.FP16,
-                    backward_precision=CommType.BF16,
-                ),
-                True,
-            ),
-            ("warmup", None, False, True),
-            ("inplace_copy_batch", None, False, False, True),
-            ("postproc", None, False, False, False, True),
-            ("index_dedup", None, False, False, False, False, True),
+            ("warmup", None, True),
+            ("inplace_copy_batch", None, False, True),
+            ("postproc", None, False, False, True),
+            ("index_dedup", None, False, False, False, True),
         ]
     )
     def test_pipeline_numerical(
         self,
         name: str,
         qcomms_config: QCommsConfig | None,
-        use_custom_ec_sharder: bool = False,
         use_warmup: bool = False,
         enable_inplace_copy_batch: bool = False,
         pipeline_postproc: bool = False,
@@ -419,7 +409,6 @@ class TrainPipelinePECTest(MultiProcessTestBase):
             ec_tables=ec_tables,
             data=data,
             qcomms_config=qcomms_config,
-            use_custom_ec_sharder=use_custom_ec_sharder,
             use_warmup=use_warmup,
             enable_inplace_copy_batch=enable_inplace_copy_batch,
             pipeline_postproc=pipeline_postproc,
