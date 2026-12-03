@@ -414,7 +414,6 @@ def _run_round_trip(
         ), f"Expected cold read to return zeros; got nonzero sum {cold_sum}"
 
         write_kjt = _build_write_kjt(hashed_ids, unhashed_ids, ctx.device)
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(write_kjt)
         torch.cuda.synchronize()
 
@@ -502,7 +501,6 @@ def _run_direct_backend_prefetch_round_trip(
             ctx.device,
             unhashed_ids_by_feature,
         )
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(write_kjt)
         torch.cuda.synchronize()
         filled_rows = _wait_for_multi_feature_cache_fill(
@@ -699,7 +697,6 @@ def _run_owner_local_cache_cross_stream_writes(
         for read_kjt, write_kjt, unhashed in zip(
             read_kjts, write_kjts, unhashed_batches
         ):
-            # pyrefly: ignore[missing-attribute]
             sharded_model.write(write_kjt)
             torch.cuda.synchronize()
             rows = _wait_for_cache_fill(sharded_model, read_kjt, len(unhashed))
@@ -716,14 +713,12 @@ def _run_owner_local_cache_cross_stream_writes(
         # stream. There is intentionally no per-write synchronization: each
         # update consumes the prior query's IDs while the next query can reuse
         # allocator storage on the enrichment stream.
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(write_kjts[0])
         update_stream = torch.cuda.Stream(device=ctx.device)
         update_stream.wait_stream(torch.cuda.current_stream())
         update_done = torch.cuda.Event()
         with torch.cuda.stream(update_stream):
             for write_kjt in write_kjts[1:]:
-                # pyrefly: ignore[missing-attribute]
                 sharded_model.write(write_kjt)
             update_done.record()
         update_done.synchronize()
@@ -794,7 +789,6 @@ def _run_owner_local_cache_cross_stream_collision(
             [replacement_key], [replacement_unhashed_id], ctx.device
         )
         # Prime one pending write-fill for the colliding replacement key.
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(replacement_write_kjt)
         torch.cuda.synchronize()
         _wait_for_cache_fill(sharded_model, replacement_read_kjt, 1)
@@ -827,7 +821,6 @@ def _run_owner_local_cache_cross_stream_collision(
             # This consumes the pending replacement fill on a stream distinct
             # from the prefetch. There is intentionally no synchronization in
             # between; TBE cache events provide the required ordering.
-            # pyrefly: ignore[missing-attribute]
             sharded_model.write(replacement_write_kjt)
             update_done = torch.cuda.Event()
             update_done.record()
@@ -864,7 +857,6 @@ def _run_owner_local_cache_cross_stream_collision(
         mirror_update_done = torch.cuda.Event()
         with torch.cuda.stream(update_stream):
             torch.cuda._sleep(200_000_000)
-            # pyrefly: ignore[missing-attribute]
             sharded_model.write(replacement_write_kjt)
             mirror_update_done.record()
         with torch.cuda.stream(prefetch_stream):
@@ -978,7 +970,6 @@ def _run_owner_local_cache_exclusive_round_trip(
             [_expected_fake_row(uid, EMBEDDING_DIM) for uid in unhashed_ids]
         )
 
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(_build_write_kjt(hashed_ids, unhashed_ids, ctx.device))
         torch.cuda.synchronize()
         _wait_for_cache_fill(sharded_model, read_kjt, len(hashed_ids))
@@ -988,7 +979,6 @@ def _run_owner_local_cache_exclusive_round_trip(
         hits, queries = _owner_local_cache(sharded_model).last_hit_counts()
         # A second write cadence runs the write-side cache fill over ids that
         # are already in HBM.
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(_build_write_kjt(hashed_ids, unhashed_ids, ctx.device))
         torch.cuda.synchronize()
         tbe.ssd_db.exclusive_hbm_wait()
@@ -1086,7 +1076,6 @@ def _run_serving_qdq_round_trip(
         hashed_ids = [101, 202, 303, 404]
         unhashed_ids = [1, 2, 3, 7]
         read_kjt = _build_input_kjt(hashed_ids, ctx.device)
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(_build_write_kjt(hashed_ids, unhashed_ids, ctx.device))
         torch.cuda.synchronize()
 
@@ -1159,7 +1148,6 @@ def _run_owner_local_cache_row_write(
         laser_expected = torch.stack(
             [_expected_fake_row(uid, EMBEDDING_DIM) for uid in laser_unhashed_ids]
         )
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(
             _build_write_kjt(laser_hashed_ids, laser_unhashed_ids, ctx.device)
         )
@@ -1200,7 +1188,6 @@ def _run_owner_local_cache_row_write(
                 ),
             ]
         )
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(_build_row_write_kjt(write_ids, write_rows, ctx.device))
         torch.cuda.synchronize()
 
@@ -1222,7 +1209,6 @@ def _run_owner_local_cache_row_write(
         # cache, and a Laser write still fills new IDs.
         more_hashed_ids = [606, 707]
         more_unhashed_ids = [6060, 7070]
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(
             _build_write_kjt(more_hashed_ids, more_unhashed_ids, ctx.device)
         )
@@ -1275,7 +1261,6 @@ def _run_reduced_lookup_equivalence(
         unique_hashed_ids = [101, 202, 303, 404]
         unique_unhashed_ids = [1010, 2020, 3030, 4040]
         unique_kjt = _build_input_kjt(unique_hashed_ids, ctx.device)
-        # pyrefly: ignore[missing-attribute]
         sharded_model.write(
             _build_write_kjt(unique_hashed_ids, unique_unhashed_ids, ctx.device)
         )
@@ -1627,6 +1612,63 @@ class DirectPrefetchWrapperTest(unittest.TestCase):
 
 def _host_stats(held: int, active: int) -> dict[str, int]:
     return {"allocated_bytes.current": held, "active_bytes.current": active}
+
+
+class TestPinnedTrimAndHostMemLoggerHooks(unittest.TestCase):
+    def test_trim_hook_counts_calls_toward_a_trim_only_with_the_env_set(self) -> None:
+        from torchrec.distributed import batched_embedding_kernel as kernel
+
+        for min_idle_gb, trims in (("0", 0), ("1", 1)):
+            with (
+                self.subTest(min_idle_gb=min_idle_gb),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "TORCHREC_KVZCH_PINNED_TRIM_MIN_IDLE_GB": min_idle_gb,
+                        "TORCHREC_KVZCH_PINNED_TRIM_EVERY_N_CALLS": "2",
+                        "TORCHREC_KVZCH_PINNED_TRIM_MIN_INTERVAL_SECS": "0",
+                    },
+                ),
+                mock.patch.object(kernel, "_pinned_trimmer_initialized", False),
+                mock.patch.object(kernel, "_pinned_trimmer", None),
+                mock.patch.object(
+                    torch.cuda,
+                    "host_memory_stats",
+                    autospec=True,
+                    return_value=_host_stats(3 << 30, 1 << 30),
+                ),
+                mock.patch.object(torch._C, "_host_emptyCache", create=True) as empty,
+            ):
+                # The second call is the one the trimmer checks.
+                kernel.maybe_trim_pinned_host_cache()
+                empty.assert_not_called()
+                kernel.maybe_trim_pinned_host_cache()
+            self.assertEqual(empty.call_count, trims)
+
+    def test_logger_hook_starts_one_thread_on_local_rank_0_with_the_env_set(
+        self,
+    ) -> None:
+        from torchrec.distributed import batched_embedding_kernel as kernel
+
+        for interval_s, local_rank, threads in (
+            ("60", 0, 1),
+            ("60", 1, 0),
+            ("0", 0, 0),
+        ):
+            with (
+                self.subTest(interval_s=interval_s, local_rank=local_rank),
+                mock.patch.dict(
+                    os.environ, {"TORCHREC_KVZCH_HOST_MEM_LOG_SECS": interval_s}
+                ),
+                mock.patch.object(kernel, "_host_mem_logger_started", False),
+                mock.patch.object(
+                    kernel, "get_local_rank", autospec=True, return_value=local_rank
+                ),
+                mock.patch.object(kernel.threading, "Thread") as thread,
+            ):
+                kernel.maybe_start_host_mem_logger()
+                kernel.maybe_start_host_mem_logger()
+            self.assertEqual(thread.call_count, threads)
 
 
 class TestPinnedHostCacheTrimmer(unittest.TestCase):
