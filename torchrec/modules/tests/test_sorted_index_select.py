@@ -5,8 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
+import itertools
 import re
 import unittest
 from unittest.mock import patch
@@ -32,6 +31,14 @@ def _grads(
     ref = torch.zeros(num_rows, d, dtype=torch.float64, device="cuda")
     ref.index_add_(0, idx, w.double())
     return got.double(), ref
+
+
+def _atomic_free_grad(
+    emb: torch.Tensor, idx: torch.Tensor, grad: torch.Tensor
+) -> torch.Tensor:
+    out = sorted_index_select(emb, idx, output_dtype=grad.dtype, atomic_free=True)
+    (got,) = torch.autograd.grad(out, emb, grad)
+    return got
 
 
 def _gfx950_asm(
@@ -67,7 +74,9 @@ class SegChunkIsaTest(unittest.TestCase):
             "BUF": "constexpr",
             "ATOMIC_FREE": "constexpr",
         }
-        constexprs = {"CHUNK": 512, "BLOCK_D": 128, "BUF": 16}
+        # The BUF the reduce launches 128-wide rows with.
+        buf = sorted_index_select_module._BUF_WIDE
+        constexprs = {"CHUNK": 512, "BLOCK_D": 128, "BUF": buf}
         relaxed = _gfx950_asm(
             sorted_index_select_module._seg_chunk,
             signature,
@@ -90,7 +99,7 @@ class SegChunkIsaTest(unittest.TestCase):
                 "BLOCK_D": "constexpr",
                 "BUF": "constexpr",
             },
-            {"BLOCK_D": 128, "BUF": 16},
+            {"BLOCK_D": 128, "BUF": buf},
         )
         self.assertIn("atomic_add_f32", relaxed)
         self.assertIsNone(_ATOMIC_OP.search(atomic_free))
@@ -311,3 +320,59 @@ class SortedIndexSelectBackwardTest(unittest.TestCase):
                     scale = ref.abs().amax(dim=1, keepdim=True).clamp(min=1.0)
                     err = ((a.double() - ref).abs() / scale).max().item()
                     self.assertLess(err, 1e-5)
+
+    def _check_atomic_free_chunk(self, chunk: int) -> None:
+        # Gathers of 2**21 or more indices take chunks of 1,024 to 8,192 entries.
+        # Pinning _chunk_size's bounds gives small gathers those chunks, through the
+        # same scratch and grid sizing and the same kernels. Rows at chunk - 1, chunk,
+        # chunk + 1 and 2 * chunk + 1 indices: short rows just under and at a full
+        # chunk, then hot rows of two and three partials. 16 and 96 wide: 64 and 32
+        # BUF lanes.
+        g = torch.Generator(device="cuda").manual_seed(9)
+        counts = (chunk - 1, chunk, chunk + 1, 2 * chunk + 1)
+        boundary = torch.cat(
+            [
+                torch.full((c,), 2 * k, device="cuda", dtype=torch.long)
+                for k, c in enumerate(counts)
+            ]
+        )
+        order = torch.randperm(boundary.numel(), device="cuda", generator=g)
+        cases = (
+            (2 * len(counts), boundary[order]),
+            # Every row at chunk + 1 indices: 2 work items each, 16 of the 17 scratch
+            # slots.
+            (8, torch.arange(8, device="cuda").repeat_interleave(chunk + 1)),
+            # One row, hot: four partials.
+            (1, torch.zeros(3 * chunk + 5, device="cuda", dtype=torch.long)),
+            (300, torch.empty(0, device="cuda", dtype=torch.long)),
+        )
+        for (num_rows, idx), d in itertools.product(cases, (16, 96)):
+            n = idx.numel()
+            with (
+                self.subTest(num_rows=num_rows, n=n, d=d),
+                patch.multiple(
+                    sorted_index_select_module, _CHUNK_MIN=chunk, _CHUNK_MAX=chunk
+                ),
+            ):
+                emb = torch.zeros(num_rows, d, device="cuda", requires_grad=True)
+                ones = torch.ones(n, d, device="cuda", dtype=torch.bfloat16)
+                got = _atomic_free_grad(emb, idx, ones)
+                want = torch.bincount(idx, minlength=num_rows).float()
+                self.assertTrue(torch.equal(got, want[:, None].expand_as(got)))
+                grad = torch.randn(n, d, device="cuda", generator=g).bfloat16()
+                a = _atomic_free_grad(emb, idx, grad)
+                b = _atomic_free_grad(emb, idx, grad)
+                # Bit for bit (an int view also tells -0.0 from 0.0).
+                self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
+                ref = torch.zeros(num_rows, d, dtype=torch.float64, device="cuda")
+                ref.index_add_(0, idx, grad.double())
+                scale = ref.abs().amax(dim=1, keepdim=True).clamp(min=1.0)
+                torch.testing.assert_close(
+                    a.double() / scale, ref / scale, rtol=0, atol=1e-5
+                )
+
+    def test_atomic_free_reduce_is_exact_at_1024_entry_chunks(self) -> None:
+        self._check_atomic_free_chunk(1_024)
+
+    def test_atomic_free_reduce_is_exact_at_8192_entry_chunks(self) -> None:
+        self._check_atomic_free_chunk(8_192)
