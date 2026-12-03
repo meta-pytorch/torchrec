@@ -126,6 +126,13 @@ def _with_headroom(nbytes: int) -> int:
     return align(nbytes + nbytes // 4)
 
 
+def _is_fake_pg(group: dist.ProcessGroup) -> bool:
+    # Same check as torchrec.distributed.comm_ops.is_fake_pg, which this target
+    # does not depend on: the fake backend on every device.
+    backend = dist.get_backend(group)
+    return all(entry.rsplit(":", 1)[-1] == "fake" for entry in backend.split(","))
+
+
 def _default_store_rendezvous(
     group: Optional[dist.ProcessGroup], instance: int
 ) -> RendezvousInfo:
@@ -133,11 +140,14 @@ def _default_store_rendezvous(
         return RendezvousInfo(rank=0, world_size=1, prefix=f"zorm_worker/{instance}")
     rank = dist.get_rank(group)
     world_size = dist.get_world_size(group)
-    group_name = dist.distributed_c10d._get_process_group_name(
-        group or dist.distributed_c10d._get_default_group()
-    )
+    pg = group or dist.distributed_c10d._get_default_group()
+    group_name = dist.distributed_c10d._get_process_group_name(pg)
     run_id = "/".join(os.environ.get(name, "0") for name in _RESTART_ENV_VARS)
     prefix = f"zorm_worker/{run_id}/{group_name}/{instance}"
+    if _is_fake_pg(pg):
+        # One process simulates the whole fake world, so it runs the only worker,
+        # whatever store the group was created with.
+        return RendezvousInfo(rank=0, world_size=1, prefix=prefix)
     store = dist.distributed_c10d._get_default_store()
     while isinstance(store, dist.PrefixStore):
         store = store.underlying_store

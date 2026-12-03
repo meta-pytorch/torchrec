@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed as dist
+from torch.testing._internal.distributed.fake_pg import FakeStore
 from torchrec.distributed.logging_utils import (
     EventType,
     is_secondary_failure,
@@ -33,6 +34,8 @@ from torchrec.metrics.cpu_offloaded_metric_ipc import (
 )
 from torchrec.metrics.cpu_offloaded_metric_module import CPUOffloadedRecMetricModule
 from torchrec.metrics.cpu_offloaded_metric_process import (
+    _default_store_rendezvous,
+    _is_fake_pg,
     _MIN_RING_SLOTS,
     _RingWriter,
     _WorkerFuture,
@@ -1477,3 +1480,54 @@ class WorkerProfilerTest(unittest.TestCase):
         profiler.close(timeout=60.0)
         self.assertFalse(profiler.active)
         self.assertEqual(len(uploaded), 1)
+
+
+class DefaultStoreRendezvousTest(unittest.TestCase):
+    def tearDown(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def test_fake_pg_runs_one_local_worker(self) -> None:
+        # A fake job simulates every rank in one process, so it runs one local
+        # worker whatever store the group was created with.
+        for store in (FakeStore(), dist.HashStore()):
+            with self.subTest(store=type(store).__name__):
+                dist.init_process_group(
+                    backend="fake", rank=3, world_size=8, store=store
+                )
+                try:
+                    info = _default_store_rendezvous(None, 0)
+                finally:
+                    dist.destroy_process_group()
+                self.assertEqual(
+                    (info.rank, info.world_size, info.tcp_host, info.file_path),
+                    (0, 1, None, None),
+                )
+
+    def test_real_pg_rendezvous_through_its_store(self) -> None:
+        with tempfile.NamedTemporaryFile() as f:
+            dist.init_process_group(
+                backend="gloo", rank=0, world_size=1, store=dist.FileStore(f.name, 1)
+            )
+            info = _default_store_rendezvous(None, 0)
+            self.assertEqual(
+                (info.rank, info.world_size, info.file_path), (0, 1, f.name)
+            )
+
+    def test_mixed_backend_rendezvous_through_its_store(self) -> None:
+        # Only a group that is fake on every device runs the single local worker.
+        for backend in ("cpu:gloo,cuda:fake", "cpu:fake,cuda:gloo"):
+            with self.subTest(backend=backend), tempfile.NamedTemporaryFile() as f:
+                dist.init_process_group(
+                    backend=backend,
+                    rank=0,
+                    world_size=1,
+                    store=dist.FileStore(f.name, 1),
+                )
+                try:
+                    is_fake = _is_fake_pg(dist.distributed_c10d._get_default_group())
+                    info = _default_store_rendezvous(None, 0)
+                finally:
+                    dist.destroy_process_group()
+                self.assertFalse(is_fake)
+                self.assertEqual((info.world_size, info.file_path), (1, f.name))
