@@ -130,8 +130,16 @@ def _env2int(env_list: List[str], default: int = -1) -> int:
 
 
 def _slurm_local_size(world_size: int) -> Optional[int]:
-    # Slurm compresses a uniform step to "4" or "4(x2)". A mixed layout
-    # has no single local size, and a parent step may have fewer tasks than ranks.
+    # A nested launcher inherits the entire step environment. Only the launcher
+    # knows whether its workers are the Slurm tasks, even when their counts match.
+    if os.environ.get("TORCHREC_USE_SLURM_TOPOLOGY") != "1":
+        return None
+    # Only the first component describes placement across nodes. The group
+    # builder partitions consecutive global ranks into equal-sized node groups.
+    distribution = os.environ.get("SLURM_DISTRIBUTION", "")
+    if not re.match(r"block(?:[,:]|$)", distribution):
+        return None
+
     layout = os.environ.get("SLURM_STEP_TASKS_PER_NODE", "")
     match = re.fullmatch(r"([1-9][0-9]*)(?:\(x([1-9][0-9]*)\))?", layout)
     if match:
@@ -207,7 +215,10 @@ def get_local_rank(world_size: Optional[int] = None, rank: Optional[int] = None)
         and "SLURM_LOCALID" in os.environ
         and _slurm_local_size(world_size) == local_size
     ):
-        my_local_rank = _env2int(["SLURM_LOCALID"])
+        try:
+            my_local_rank = _env2int(["SLURM_LOCALID"])
+        except ValueError:
+            my_local_rank = -1
 
     if my_local_rank == -1 or my_local_rank >= local_size:
         logging.warning(
