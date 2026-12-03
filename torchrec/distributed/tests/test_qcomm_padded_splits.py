@@ -123,6 +123,17 @@ class TestQCommPaddedSplits(unittest.TestCase):
             [112, 184, 0, 96],
         )
 
+    def test_mx4_uses_group_size_instead_of_row_dim(self) -> None:
+        codec = _codec(CommType.MX4)
+        context = codec.create_context()
+        context.row_dim = 16
+        with patch.dict(os.environ, _PADDING_FLAGS_ON):
+            self.assertEqual(_padded_splits(codec, context, [9]), [16])
+            self.assertEqual(_padded_splits(codec, context, [4]), [8])
+            self.assertEqual(
+                comm_ops._qcomm_split_alignment(codec, context, allow_mx4=False), 0
+            )
+
     def test_mx4_aligned_splits_are_unchanged(self) -> None:
         self.assertIsNone(self._padded(CommType.MX4, [96, 160, 0], mx4="1", fp8="0"))
 
@@ -169,7 +180,7 @@ def _identity_codec(precision: SparseType) -> MagicMock:
     codec = MagicMock()
     codec._comm_precision = precision
     codec.create_context.side_effect = lambda: SimpleNamespace(
-        row_dim=8, padded_dim_sum_per_rank=None
+        row_dim=8, mx_group_size=8, padded_dim_sum_per_rank=None
     )
     codec.encode.side_effect = lambda value, _: value
     codec.decode.side_effect = lambda value, _: value

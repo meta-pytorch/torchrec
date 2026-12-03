@@ -145,18 +145,17 @@ def _is_mx4_padding_enabled() -> bool:
 
 def _qcomm_split_alignment(codec: Any, qcomm_ctx: Any, *, allow_mx4: bool) -> int:
     """Resolve the split alignment once per collective; zero disables padding."""
+    if qcomm_ctx is None:
+        return 0
     fp8_enabled = _is_fp8_rowwise_padding_enabled()
     mx4_enabled = allow_mx4 and _is_mx4_padding_enabled()
-    if not (fp8_enabled or mx4_enabled) or qcomm_ctx is None:
-        return 0
-    row_dim = getattr(qcomm_ctx, "row_dim", -1)
-    if row_dim <= 0:
+    if not (fp8_enabled or mx4_enabled):
         return 0
     precision = getattr(codec, "_comm_precision", None)
-    if (fp8_enabled and precision == SparseType.FP8) or (
-        mx4_enabled and precision == SparseType.MX4
-    ):
-        return row_dim
+    if fp8_enabled and precision == SparseType.FP8:
+        return max(0, getattr(qcomm_ctx, "row_dim", -1))
+    if mx4_enabled and precision == SparseType.MX4:
+        return max(0, getattr(qcomm_ctx, "mx_group_size", -1))
     return 0
 
 
@@ -2042,14 +2041,25 @@ class Variable_Batch_All2All_Pooled_Wait(Function):
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
             # pyrefly: ignore[missing-attribute]
-            sharded_output_embeddings = codecs.forward.decode(
-                sharded_output_embeddings,
-                myreq.qcomm_ctx,
-            )
-            # pyrefly: ignore[missing-attribute]
-            splits = none_throws(a2ai.output_splits)
+            codec = codecs.forward
             padded_splits = myreq.padded_output_splits
+            # A placeholder cannot be stripped before the real values are decoded.
+            decode = (
+                getattr(type(codec), "_decode_without_deferral", None)
+                if padded_splits is not None
+                else None
+            )
+            if decode is None:
+                sharded_output_embeddings = codec.decode(
+                    sharded_output_embeddings, myreq.qcomm_ctx
+                )
+            else:
+                sharded_output_embeddings = decode(
+                    codec, sharded_output_embeddings, myreq.qcomm_ctx
+                )
             if padded_splits is not None:
+                # pyrefly: ignore[missing-attribute]
+                splits = none_throws(a2ai.output_splits)
                 sharded_output_embeddings = _strip_splits(
                     sharded_output_embeddings, padded_splits, splits
                 )
