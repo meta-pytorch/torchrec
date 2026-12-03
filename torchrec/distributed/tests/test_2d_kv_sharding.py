@@ -7,6 +7,7 @@
 
 # pyre-strict
 
+import inspect
 import unittest
 from typing import cast, Dict, List, Tuple
 
@@ -14,6 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from fbgemm_gpu.split_embedding_configs import EmbOptimType
+from fbgemm_gpu.tbe.ssd import SSDTableBatchedEmbeddingBags
 from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.distributed._tensor import DTensor
 from torch.distributed._tensor.placement_types import Replicate, Shard
@@ -255,11 +257,17 @@ class TestKeyValueTable2DParallel(MultiProcessTestBase):
     context must be excluded from DMPCollection.sync().
     """
 
+    def _skip_if_ssd_tbe_device_unsupported(self) -> None:
+        parameters = inspect.signature(SSDTableBatchedEmbeddingBags.__init__).parameters
+        if "device" not in parameters:
+            self.skipTest("Installed FBGEMM SSD TBE does not accept device=")
+
     @unittest.skipIf(
         torch.cuda.device_count() < 2,
         "Not enough GPUs, this test requires at least two GPUs",
     )
     def test_kv_table_2_replicas_sharding_group_1(self) -> None:
+        self._skip_if_ssd_tbe_device_unsupported()
         self._run_multi_process_test(
             callable=_test_kv_table_under_2d,
             world_size=2,
@@ -273,6 +281,7 @@ class TestKeyValueTable2DParallel(MultiProcessTestBase):
         "Not enough GPUs, this test requires at least four GPUs",
     )
     def test_kv_table_2_replicas_sharding_group_2(self) -> None:
+        self._skip_if_ssd_tbe_device_unsupported()
         self._run_multi_process_test(
             callable=_test_kv_table_under_2d,
             world_size=4,
