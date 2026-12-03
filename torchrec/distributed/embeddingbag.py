@@ -480,12 +480,6 @@ class VariableBatchEmbeddingBagCollectionAwaitable(
             if tensor is not None and tensor.device.type in ("cuda", "mtia"):
                 tensor.record_stream(stream)
 
-    def wait(self) -> KeyedTensor:
-        """Register callbacks before waiting; later lazy access uses the cached result."""
-        result = super().wait()
-        self._result = result
-        return result
-
     def _wait_impl(self) -> KeyedTensor:
         embeddings = []
         for i, w in enumerate(self._awaitables):
@@ -551,12 +545,6 @@ class EmbeddingBagCollectionAwaitable(
         for awaitable in self._awaitables:
             if isinstance(awaitable, Multistreamable):
                 awaitable.record_stream(stream)
-
-    def wait(self) -> KeyedTensor:
-        """Register callbacks before waiting; later lazy access uses the cached result."""
-        result = super().wait()
-        self._result = result
-        return result
 
     def _wait_impl(self) -> KeyedTensor:
         embeddings = []
