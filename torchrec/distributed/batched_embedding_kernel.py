@@ -3321,7 +3321,13 @@ _pinned_trimmer: Optional[_PinnedHostCacheTrimmer] = None
 _pinned_trimmer_initialized: bool = False
 
 
-def _maybe_trim_pinned_host_cache() -> None:
+def maybe_trim_pinned_host_cache() -> None:
+    """Counts a call, if TORCHREC_KVZCH_PINNED_TRIM_MIN_IDLE_GB is set, of a trimmer
+    of PyTorch's caching host allocator shared by the process: every
+    TORCHREC_KVZCH_PINNED_TRIM_EVERY_N_CALLS calls (default 100), and at most once per
+    TORCHREC_KVZCH_PINNED_TRIM_MIN_INTERVAL_SECS (default 900), it releases the idle
+    cached pinned blocks if at least that many GiB of them are idle. The KVZCH
+    enrichment cache calls it from its forward."""
     global _pinned_trimmer, _pinned_trimmer_initialized
     if float(os.environ.get(_PINNED_TRIM_MIN_IDLE_GB_ENV, "0")) <= 0:
         return
@@ -3331,13 +3337,13 @@ def _maybe_trim_pinned_host_cache() -> None:
         if _pinned_trimmer is not None:
             logger.info(
                 f"{_PINNED_TRIM_MIN_IDLE_GB_ENV} set: trimming idle cached pinned"
-                " host memory from the KVZCH enrichment cache forward"
+                " host memory"
             )
     if _pinned_trimmer is not None and not torch.compiler.is_compiling():
         _pinned_trimmer.maybe_trim()
 
 
-def _maybe_start_host_mem_logger() -> None:
+def maybe_start_host_mem_logger() -> None:
     """Log per-NUMA-node memory and /proc/vmstat reclaim/NUMA counters every
     TORCHREC_KVZCH_HOST_MEM_LOG_SECS seconds from local rank 0 (host-wide view)."""
     global _host_mem_logger_started
@@ -3372,7 +3378,7 @@ class ZeroCollisionEmbeddingEnrichmentCache(ZeroCollisionKeyValueEmbedding):
             backend_type,
             True,  # embedding_cache_mode
         )
-        _maybe_start_host_mem_logger()
+        maybe_start_host_mem_logger()
 
     @property
     def direct_backend_gather_enabled(self) -> bool:
@@ -3410,7 +3416,7 @@ class ZeroCollisionEmbeddingEnrichmentCache(ZeroCollisionKeyValueEmbedding):
         self.emb_module.reset_enrichment_cache()
 
     def forward(self, features: KeyedJaggedTensor) -> torch.Tensor:
-        _maybe_trim_pinned_host_cache()
+        maybe_trim_pinned_host_cache()
         # in the case of embedding_cache_mode, we don't need backward pass, so call forward in no_grad mode
         with torch.no_grad():
             return super().forward(features)
