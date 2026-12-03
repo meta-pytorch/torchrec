@@ -6,11 +6,13 @@
 # LICENSE file in the root directory of this source tree.
 
 
-from torchrec.distributed.test_utils.test_model_parallel import _ModelParallelBase
+from torchrec.distributed.test_utils.test_model_parallel import (
+    _ModelParallelNonGlooBase,
+)
 
 
-class ModelParallelTestNccl(_ModelParallelBase):
+class ModelParallelTestNccl(_ModelParallelNonGlooBase):
     backend = "nccl"
 
 
-del _ModelParallelBase
+del _ModelParallelNonGlooBase
