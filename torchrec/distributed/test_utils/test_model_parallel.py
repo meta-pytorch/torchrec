@@ -360,90 +360,6 @@ class _ModelParallelBase(ModelParallelTestShared):
     def setUp(self) -> None:
         super().setUp(backend=self.backend)
 
-    @unittest.skipIf(
-        torch.cuda.device_count() < 2,
-        "Not enough GPUs, this test requires at least two GPUs",
-    )
-    @given(
-        sharder_type=st.sampled_from(
-            [
-                # SharderType.EMBEDDING_BAG.value,
-                SharderType.EMBEDDING_BAG_COLLECTION.value,
-            ]
-        ),
-        kernel_type=st.sampled_from(
-            [
-                EmbeddingComputeKernel.FUSED.value,
-                EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
-                EmbeddingComputeKernel.FUSED_UVM.value,
-            ],
-        ),
-        qcomms_config=st.sampled_from(
-            [
-                None,
-                QCommsConfig(
-                    forward_precision=CommType.FP16, backward_precision=CommType.BF16
-                ),
-            ]
-        ),
-        apply_optimizer_in_backward_config=st.sampled_from(
-            [
-                None,
-                {
-                    "embedding_bags": (torch.optim.SGD, {"lr": 0.01}),
-                    "embeddings": (torch.optim.SGD, {"lr": 0.2}),
-                },
-            ]
-        ),
-        variable_batch_size=st.booleans(),
-        pooling=st.sampled_from([PoolingType.SUM, PoolingType.MEAN]),
-        data_type=st.sampled_from([DataType.FP32, DataType.FP16]),
-    )
-    @settings(verbosity=Verbosity.verbose, max_examples=6, deadline=None)
-    def test_sharding_rw(
-        self,
-        sharder_type: str,
-        kernel_type: str,
-        qcomms_config: Optional[QCommsConfig],
-        apply_optimizer_in_backward_config: Optional[
-            Dict[str, Tuple[Type[torch.optim.Optimizer], Dict[str, Any]]]
-        ],
-        variable_batch_size: bool,
-        pooling: PoolingType,
-        data_type: DataType,
-    ) -> None:
-        if self.backend == "gloo":
-            self.skipTest(
-                "Gloo reduce_scatter_base fallback not supported with async_op=True"
-            )
-
-        sharding_type = ShardingType.ROW_WISE.value
-        assume(
-            sharder_type == SharderType.EMBEDDING_BAG_COLLECTION.value
-            or not variable_batch_size
-        )
-
-        self._test_sharding(
-            sharders=[
-                cast(
-                    ModuleSharder[nn.Module],
-                    create_test_sharder(
-                        sharder_type,
-                        sharding_type,
-                        kernel_type,
-                        qcomms_config=qcomms_config,
-                        device=self.device,
-                    ),
-                ),
-            ],
-            qcomms_config=qcomms_config,
-            backend=self.backend,
-            apply_optimizer_in_backward_config=apply_optimizer_in_backward_config,
-            variable_batch_size=variable_batch_size,
-            pooling=pooling,
-            data_type=data_type,
-        )
-
     @given(
         sharder_type=st.sampled_from(
             [
@@ -708,144 +624,6 @@ class _ModelParallelBase(ModelParallelTestShared):
             qcomms_config=qcomms_config,
             apply_optimizer_in_backward_config=apply_optimizer_in_backward_config,
             variable_batch_size=variable_batch_size,
-            data_type=data_type,
-        )
-
-    @unittest.skipIf(
-        torch.cuda.device_count() < 2,
-        "Not enough GPUs, this test requires at least two GPUs",
-    )
-    @given(
-        sharder_type=st.sampled_from(
-            [
-                # SharderType.EMBEDDING_BAG.value,
-                SharderType.EMBEDDING_BAG_COLLECTION.value,
-            ]
-        ),
-        kernel_type=st.sampled_from(
-            [
-                EmbeddingComputeKernel.FUSED.value,
-                EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
-                EmbeddingComputeKernel.FUSED_UVM.value,
-            ],
-        ),
-        qcomms_config=st.sampled_from(
-            [
-                # None,
-                QCommsConfig(
-                    forward_precision=CommType.FP16,
-                    backward_precision=CommType.BF16,
-                ),
-            ]
-        ),
-        apply_optimizer_in_backward_config=st.sampled_from(
-            [
-                None,
-                {
-                    "embedding_bags": (torch.optim.SGD, {"lr": 0.01}),
-                    "embeddings": (torch.optim.SGD, {"lr": 0.2}),
-                },
-            ]
-        ),
-        variable_batch_size=st.booleans(),
-        pooling=st.sampled_from([PoolingType.SUM, PoolingType.MEAN]),
-        data_type=st.sampled_from([DataType.FP32, DataType.FP16]),
-    )
-    @settings(verbosity=Verbosity.verbose, max_examples=10, deadline=None)
-    def test_sharding_twrw(
-        self,
-        sharder_type: str,
-        kernel_type: str,
-        qcomms_config: Optional[QCommsConfig],
-        apply_optimizer_in_backward_config: Optional[
-            Dict[str, Tuple[Type[torch.optim.Optimizer], Dict[str, Any]]]
-        ],
-        variable_batch_size: bool,
-        pooling: PoolingType,
-        data_type: DataType,
-    ) -> None:
-        if self.backend == "gloo":
-            self.skipTest(
-                "Gloo reduce_scatter_base fallback not supported with async_op=True"
-            )
-
-        sharding_type = ShardingType.TABLE_ROW_WISE.value
-        assume(
-            sharder_type == SharderType.EMBEDDING_BAG_COLLECTION.value
-            or not variable_batch_size
-        )
-        self._test_sharding(
-            # pyrefly: ignore[bad-argument-type]
-            sharders=[
-                create_test_sharder(
-                    sharder_type,
-                    sharding_type,
-                    kernel_type,
-                    qcomms_config=qcomms_config,
-                    device=self.device,
-                ),
-            ],
-            backend=self.backend,
-            qcomms_config=qcomms_config,
-            apply_optimizer_in_backward_config=apply_optimizer_in_backward_config,
-            variable_batch_size=variable_batch_size,
-            pooling=pooling,
-        )
-
-    @unittest.skipIf(
-        torch.cuda.device_count() < 2,
-        "Not enough GPUs, this test requires at least two GPUs",
-    )
-    @given(
-        sharding_type=st.sampled_from(
-            [
-                ShardingType.TABLE_WISE.value,
-                ShardingType.COLUMN_WISE.value,
-                ShardingType.ROW_WISE.value,
-                ShardingType.DATA_PARALLEL.value,
-            ]
-        ),
-        global_constant_batch=st.booleans(),
-        pooling=st.sampled_from([PoolingType.SUM, PoolingType.MEAN]),
-        data_type=st.sampled_from([DataType.FP32, DataType.FP16]),
-    )
-    @settings(verbosity=Verbosity.verbose, max_examples=10, deadline=None)
-    def test_sharding_variable_batch(
-        self,
-        sharding_type: str,
-        global_constant_batch: bool,
-        pooling: PoolingType,
-        data_type: DataType,
-    ) -> None:
-        if self.backend == "gloo":
-            # error is from FBGEMM, it says CPU even if we are on GPU.
-            self.skipTest(
-                "bounds_check_indices on CPU does not support variable length (batch size)"
-            )
-        kernel = (
-            EmbeddingComputeKernel.DENSE.value
-            if sharding_type == ShardingType.DATA_PARALLEL.value
-            else EmbeddingComputeKernel.FUSED.value
-        )
-        self._test_sharding(
-            # pyrefly: ignore[bad-argument-type]
-            sharders=[
-                create_test_sharder(
-                    sharder_type=SharderType.EMBEDDING_BAG_COLLECTION.value,
-                    sharding_type=sharding_type,
-                    kernel_type=kernel,
-                    device=self.device,
-                ),
-            ],
-            backend=self.backend,
-            constraints={
-                table_name: ParameterConstraints(min_partition=4)
-                for table_name in self.table_names
-            },
-            variable_batch_per_feature=True,
-            has_weighted_tables=False,
-            global_constant_batch=global_constant_batch,
-            pooling=pooling,
             data_type=data_type,
         )
 
@@ -1161,4 +939,220 @@ class _ModelParallelBase(ModelParallelTestShared):
             indices_dtype=dtype,
             offsets_dtype=dtype,
             lengths_dtype=dtype,
+        )
+
+
+class _ModelParallelNonGlooBase(_ModelParallelBase):
+    """
+    Sharding tests that Gloo does not support: the Gloo `reduce_scatter_base`
+    fallback does not support `async_op=True`, and FBGEMM `bounds_check_indices`
+    on CPU does not support variable batch sizes. The Gloo test classes inherit
+    `_ModelParallelBase` directly so these tests are never listed for them.
+    """
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 2,
+        "Not enough GPUs, this test requires at least two GPUs",
+    )
+    @given(
+        sharder_type=st.sampled_from(
+            [
+                # SharderType.EMBEDDING_BAG.value,
+                SharderType.EMBEDDING_BAG_COLLECTION.value,
+            ]
+        ),
+        kernel_type=st.sampled_from(
+            [
+                EmbeddingComputeKernel.FUSED.value,
+                EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
+                EmbeddingComputeKernel.FUSED_UVM.value,
+            ],
+        ),
+        qcomms_config=st.sampled_from(
+            [
+                None,
+                QCommsConfig(
+                    forward_precision=CommType.FP16, backward_precision=CommType.BF16
+                ),
+            ]
+        ),
+        apply_optimizer_in_backward_config=st.sampled_from(
+            [
+                None,
+                {
+                    "embedding_bags": (torch.optim.SGD, {"lr": 0.01}),
+                    "embeddings": (torch.optim.SGD, {"lr": 0.2}),
+                },
+            ]
+        ),
+        variable_batch_size=st.booleans(),
+        pooling=st.sampled_from([PoolingType.SUM, PoolingType.MEAN]),
+        data_type=st.sampled_from([DataType.FP32, DataType.FP16]),
+    )
+    @settings(verbosity=Verbosity.verbose, max_examples=6, deadline=None)
+    def test_sharding_rw(
+        self,
+        sharder_type: str,
+        kernel_type: str,
+        qcomms_config: Optional[QCommsConfig],
+        apply_optimizer_in_backward_config: Optional[
+            Dict[str, Tuple[Type[torch.optim.Optimizer], Dict[str, Any]]]
+        ],
+        variable_batch_size: bool,
+        pooling: PoolingType,
+        data_type: DataType,
+    ) -> None:
+        sharding_type = ShardingType.ROW_WISE.value
+        assume(
+            sharder_type == SharderType.EMBEDDING_BAG_COLLECTION.value
+            or not variable_batch_size
+        )
+
+        self._test_sharding(
+            sharders=[
+                cast(
+                    ModuleSharder[nn.Module],
+                    create_test_sharder(
+                        sharder_type,
+                        sharding_type,
+                        kernel_type,
+                        qcomms_config=qcomms_config,
+                        device=self.device,
+                    ),
+                ),
+            ],
+            qcomms_config=qcomms_config,
+            backend=self.backend,
+            apply_optimizer_in_backward_config=apply_optimizer_in_backward_config,
+            variable_batch_size=variable_batch_size,
+            pooling=pooling,
+            data_type=data_type,
+        )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 2,
+        "Not enough GPUs, this test requires at least two GPUs",
+    )
+    @given(
+        sharder_type=st.sampled_from(
+            [
+                # SharderType.EMBEDDING_BAG.value,
+                SharderType.EMBEDDING_BAG_COLLECTION.value,
+            ]
+        ),
+        kernel_type=st.sampled_from(
+            [
+                EmbeddingComputeKernel.FUSED.value,
+                EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
+                EmbeddingComputeKernel.FUSED_UVM.value,
+            ],
+        ),
+        qcomms_config=st.sampled_from(
+            [
+                # None,
+                QCommsConfig(
+                    forward_precision=CommType.FP16,
+                    backward_precision=CommType.BF16,
+                ),
+            ]
+        ),
+        apply_optimizer_in_backward_config=st.sampled_from(
+            [
+                None,
+                {
+                    "embedding_bags": (torch.optim.SGD, {"lr": 0.01}),
+                    "embeddings": (torch.optim.SGD, {"lr": 0.2}),
+                },
+            ]
+        ),
+        variable_batch_size=st.booleans(),
+        pooling=st.sampled_from([PoolingType.SUM, PoolingType.MEAN]),
+        data_type=st.sampled_from([DataType.FP32, DataType.FP16]),
+    )
+    @settings(verbosity=Verbosity.verbose, max_examples=10, deadline=None)
+    def test_sharding_twrw(
+        self,
+        sharder_type: str,
+        kernel_type: str,
+        qcomms_config: Optional[QCommsConfig],
+        apply_optimizer_in_backward_config: Optional[
+            Dict[str, Tuple[Type[torch.optim.Optimizer], Dict[str, Any]]]
+        ],
+        variable_batch_size: bool,
+        pooling: PoolingType,
+        data_type: DataType,
+    ) -> None:
+        sharding_type = ShardingType.TABLE_ROW_WISE.value
+        assume(
+            sharder_type == SharderType.EMBEDDING_BAG_COLLECTION.value
+            or not variable_batch_size
+        )
+        self._test_sharding(
+            # pyrefly: ignore[bad-argument-type]
+            sharders=[
+                create_test_sharder(
+                    sharder_type,
+                    sharding_type,
+                    kernel_type,
+                    qcomms_config=qcomms_config,
+                    device=self.device,
+                ),
+            ],
+            backend=self.backend,
+            qcomms_config=qcomms_config,
+            apply_optimizer_in_backward_config=apply_optimizer_in_backward_config,
+            variable_batch_size=variable_batch_size,
+            pooling=pooling,
+        )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 2,
+        "Not enough GPUs, this test requires at least two GPUs",
+    )
+    @given(
+        sharding_type=st.sampled_from(
+            [
+                ShardingType.TABLE_WISE.value,
+                ShardingType.COLUMN_WISE.value,
+                ShardingType.ROW_WISE.value,
+                ShardingType.DATA_PARALLEL.value,
+            ]
+        ),
+        global_constant_batch=st.booleans(),
+        pooling=st.sampled_from([PoolingType.SUM, PoolingType.MEAN]),
+        data_type=st.sampled_from([DataType.FP32, DataType.FP16]),
+    )
+    @settings(verbosity=Verbosity.verbose, max_examples=10, deadline=None)
+    def test_sharding_variable_batch(
+        self,
+        sharding_type: str,
+        global_constant_batch: bool,
+        pooling: PoolingType,
+        data_type: DataType,
+    ) -> None:
+        kernel = (
+            EmbeddingComputeKernel.DENSE.value
+            if sharding_type == ShardingType.DATA_PARALLEL.value
+            else EmbeddingComputeKernel.FUSED.value
+        )
+        self._test_sharding(
+            # pyrefly: ignore[bad-argument-type]
+            sharders=[
+                create_test_sharder(
+                    sharder_type=SharderType.EMBEDDING_BAG_COLLECTION.value,
+                    sharding_type=sharding_type,
+                    kernel_type=kernel,
+                    device=self.device,
+                ),
+            ],
+            backend=self.backend,
+            constraints={
+                table_name: ParameterConstraints(min_partition=4)
+                for table_name in self.table_names
+            },
+            variable_batch_per_feature=True,
+            has_weighted_tables=False,
+            global_constant_batch=global_constant_batch,
+            pooling=pooling,
+            data_type=data_type,
         )
