@@ -749,9 +749,11 @@ class ShardedEmbeddingBagCollection(
             self._table_names.append(config.name)
             self._table_name_to_config[config.name] = config
 
+            # These lookups pool MEAN as SUM. The EBC divides by bag length later.
             if table_name_to_parameter_sharding[config.name].sharding_type in [
                 ShardingType.TABLE_ROW_WISE.value,
                 ShardingType.ROW_WISE.value,
+                ShardingType.GRID_SHARD.value,
             ]:
                 self._pooling_type_to_rs_features[config.pooling.value].extend(
                     config.feature_names
@@ -1820,8 +1822,8 @@ class ShardedEmbeddingBagCollection(
             keyed_tensor_ordering.append(self._kjt_key_indices[key])
         self._kt_key_ordering = torch.tensor(keyed_tensor_ordering, device=self._device)
 
-        # One entry per output embedding (KeyedTensor key): only RW / TWRW MEAN
-        # embeddings are pooled as SUM by the lookup and need the divisor.
+        # One entry per output embedding (KeyedTensor key): only RW / TWRW / GRID
+        # MEAN embeddings are pooled as SUM by the lookup and need the divisor.
         embedding_name_to_table: Dict[str, str] = {}
         for config, names in zip(
             self._embedding_bag_configs,
@@ -2833,8 +2835,9 @@ def _create_mean_pooling_divisor(
 ) -> torch.Tensor:
     """
     Builds the divisor that `_apply_mean_pooling` applies to the whole output
-    KeyedTensor. Only RW / TWRW MEAN embeddings are pooled as SUM by the lookup
-    and get their bag length (or summed weights); every other embedding gets 1.
+    KeyedTensor. Only RW / TWRW / GRID MEAN embeddings are pooled as SUM by the
+    lookup and get their bag length (or summed weights); every other embedding
+    gets 1.
 
     `rs_mean_embedding_mask` has one entry per output embedding, in
     `embedding_names` order, so a feature shared by tables of different sharding
@@ -2917,7 +2920,7 @@ def _apply_mean_pooling(
     keyed_tensor: KeyedTensor, divisor: torch.Tensor
 ) -> KeyedTensor:
     """
-    Apply mean pooling to pooled embeddings in RW/TWRW sharding schemes.
+    Apply mean pooling to pooled embeddings in RW/TWRW/GRID sharding schemes.
     This function is applied as a callback to the awaitable
     """
     with record_function("## ebc apply mean pooling ##"):
