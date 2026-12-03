@@ -40,6 +40,7 @@ class RecMetricEnum(RecMetricEnumBase):
     TOWER_QPS = "tower_qps"
     ACCURACY = "accuracy"
     NDCG = "ndcg"
+    SIGNED_NDCG = "signed_ndcg"
     XAUC = "xauc"
     SCALAR = "scalar"
     PRECISION = "precision"
