@@ -111,6 +111,63 @@ class EmbeddingComputeKernel(Enum):
     UNFUSED_TPU = "unfused_tpu"
 
 
+def output_dtensor_for_table(
+    output_dtensor: bool,
+    is_2d_parallel: bool,
+    compute_kernel: Union[EmbeddingComputeKernel, str],
+    sharding_type: Union[ShardingType, str],
+    table_name: str,
+) -> bool:
+    """
+    Single source of truth for whether a table's weight and optimizer state are
+    exposed as DTensor or ShardedTensor. Shardings (for ``dtensor_metadata``) and
+    ``ShardedEmbeddingCollection`` must both use it so they cannot disagree.
+
+    KEY_VALUE tables have no DTensor support. Under 2D parallelism
+    (``ShardingEnv2D``, i.e. ``DMPCollection``) ROW_WISE sharded KEY_VALUE tables
+    fall back to ShardedTensor over the sharding process group. Every other
+    KEY_VALUE combination with ``output_dtensor`` raises.
+
+    Args:
+        output_dtensor (bool): ``ShardingEnv.output_dtensor`` of the sharding env.
+        is_2d_parallel (bool): whether the sharding env is a ``ShardingEnv2D``.
+        compute_kernel (Union[EmbeddingComputeKernel, str]): the table's compute
+            kernel, as enum or its string value.
+        sharding_type (Union[ShardingType, str]): the table's sharding type, as
+            enum or its string value.
+        table_name (str): table name, used in the error message.
+
+    Returns:
+        bool: True if the table uses DTensor, False if it uses ShardedTensor.
+
+    Raises:
+        ValueError: if ``output_dtensor`` is set for a KEY_VALUE table that is
+            not ROW_WISE sharded under 2D parallelism.
+    """
+    if not output_dtensor:
+        return False
+    kernel = (
+        compute_kernel.value
+        if isinstance(compute_kernel, EmbeddingComputeKernel)
+        else compute_kernel
+    )
+    if kernel != EmbeddingComputeKernel.KEY_VALUE.value:
+        return True
+    sharding = (
+        sharding_type.value
+        if isinstance(sharding_type, ShardingType)
+        else sharding_type
+    )
+    if is_2d_parallel and sharding == ShardingType.ROW_WISE.value:
+        return False
+    raise ValueError(
+        f"KEY_VALUE table {table_name} with {sharding} sharding is not supported "
+        f"with output_dtensor (is_2d_parallel={is_2d_parallel}); only row_wise "
+        "sharding under ShardingEnv2D (DMPCollection) is supported, using "
+        "ShardedTensor"
+    )
+
+
 def compute_kernel_to_embedding_location(
     compute_kernel: EmbeddingComputeKernel,
 ) -> EmbeddingLocation:
