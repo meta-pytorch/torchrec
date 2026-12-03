@@ -27,6 +27,7 @@ from torchrec.experimental.torch_tpu.modules.embedding_modules import (
     TPUEmbeddingBagUnfused,
 )
 from torchrec.experimental.torch_tpu.pallas import ops  # noqa: F401
+from torchrec.experimental.torch_tpu.pallas.tests.test_utils import parameterized_device
 from torchrec.modules.embedding_configs import DataType, EmbeddingBagConfig, PoolingType
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
@@ -74,21 +75,6 @@ def _tables_for_pooling(pooling: PoolingType) -> List[EmbeddingBagConfig]:
         )
         for t in TABLES
     ]
-
-
-def tpu_is_available() -> bool:
-    """Whether a TPU backend is importable and has a device attached."""
-    try:
-        import torch_tpu  # pyre-ignore[21]  # noqa: F401
-    except ImportError:
-        return False
-    tpu = getattr(torch, "tpu", None)
-    if tpu is None:
-        return False
-    is_available = getattr(tpu, "is_available", None)
-    if callable(is_available):
-        return bool(is_available())
-    return bool(getattr(tpu, "available", False))
 
 
 def _register_tpu_kernels() -> None:
@@ -152,16 +138,8 @@ def _cpu_vbe_lookup(
 
 class EBCLookupTest(TestCase):
     def _setup_device(self, device: str) -> None:
-        """Skip the TPU cases off-hardware; bind the Pallas kernels on it.
-
-        The check runs here rather than in a `skipIf` decorator so that
-        `torch_tpu` is only imported when a TPU case actually executes.
-        """
-        if device != "tpu":
-            return
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
-        _register_tpu_kernels()
+        if device == "tpu":
+            _register_tpu_kernels()
 
     def test_rejects_unaligned_embedding_dim(self) -> None:
         with self.assertRaisesRegex(ValueError, "multiple of 16"):
@@ -240,7 +218,7 @@ class EBCLookupTest(TestCase):
             kernel.emb_module.momentum, torch.tensor([0.0, 4.0, 1.0, 0.0])
         )
 
-    @parameterized.expand([("cpu",), ("tpu",)])
+    @parameterized_device.expand([("cpu",), ("tpu",)])
     def test_dispatch(self, device: str) -> None:
         """`GroupedPooledEmbeddingsLookup` builds a `BatchedTPUEmbeddingBag` for UNFUSED_TPU."""
         self._setup_device(device)
@@ -419,7 +397,7 @@ class EBCLookupTest(TestCase):
             pooled.grad, rank_major_lengths.reciprocal()[:, None].expand(6, 16)
         )
 
-    @parameterized.expand(
+    @parameterized_device.expand(
         [(device, groups) for device in ("cpu", "tpu") for groups in (1, 2)]
     )
     def test_vbe_rank_major_output_and_grad(self, device: str, num_groups: int) -> None:
@@ -514,7 +492,7 @@ class EBCLookupTest(TestCase):
                     torch.ones((3, tables[table_idx].embedding_dim), device=device),
                 )
 
-    @parameterized.expand(DEVICE_KERNEL_CASES)
+    @parameterized_device.expand(DEVICE_KERNEL_CASES)
     def test_forward_matches_embedding_bag_collection(
         self, _case_name: str, device: str, pooled_lookup_kernel: PooledLookupKernel
     ) -> None:
@@ -598,7 +576,7 @@ class EBCLookupTest(TestCase):
                     msg=lambda m, p=pooling, b=batch_size: f"pooling={p} B={b}: {m}",
                 )
 
-    @parameterized.expand(DEVICE_KERNEL_CASES)
+    @parameterized_device.expand(DEVICE_KERNEL_CASES)
     def test_backward_populates_grads(
         self, _case_name: str, device: str, pooled_lookup_kernel: PooledLookupKernel
     ) -> None:

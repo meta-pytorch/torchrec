@@ -23,6 +23,7 @@ def tpu_is_available() -> bool:
     return bool(is_available()) if callable(is_available) else False
 
 
+@unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
 class AssociativeScanTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
@@ -30,8 +31,6 @@ class AssociativeScanTest(unittest.TestCase):
             dist.destroy_process_group()
 
     def test_complete_cumsum_matches_cpu(self) -> None:
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import dispatcher  # noqa: F401
 
         if not dist.is_initialized():

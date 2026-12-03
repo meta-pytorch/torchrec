@@ -11,7 +11,6 @@ import unittest
 from typing import List
 
 import torch
-from parameterized import parameterized
 from torchrec.distributed.batched_embedding_kernel import BatchedTPUEmbedding
 from torchrec.distributed.embedding_lookup import GroupedEmbeddingsLookup
 from torchrec.distributed.embedding_types import (
@@ -21,6 +20,7 @@ from torchrec.distributed.embedding_types import (
 )
 from torchrec.distributed.test_utils.test_model import ModelInput
 from torchrec.experimental.torch_tpu.pallas import ops  # noqa: F401
+from torchrec.experimental.torch_tpu.pallas.tests.test_utils import parameterized_device
 from torchrec.modules.embedding_configs import DataType, EmbeddingConfig, PoolingType
 from torchrec.modules.embedding_modules import EmbeddingCollection
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
@@ -41,21 +41,6 @@ TABLES: List[EmbeddingConfig] = [
         feature_names=["item"],
     ),
 ]
-
-
-def tpu_is_available() -> bool:
-    """Whether a TPU backend is importable and has a device attached."""
-    try:
-        import torch_tpu  # pyre-ignore[21]  # noqa: F401
-    except ImportError:
-        return False
-    tpu = getattr(torch, "tpu", None)
-    if tpu is None:
-        return False
-    is_available = getattr(tpu, "is_available", None)
-    if callable(is_available):
-        return bool(is_available())
-    return bool(getattr(tpu, "available", False))
 
 
 def _register_tpu_kernels() -> None:
@@ -99,18 +84,10 @@ def _grouped_config(
 
 class ECLookupTest(unittest.TestCase):
     def _setup_device(self, device: str) -> None:
-        """Skip the TPU cases off-hardware; bind the Pallas kernels on it.
+        if device == "tpu":
+            _register_tpu_kernels()
 
-        The check runs here rather than in a `skipIf` decorator so that
-        `torch_tpu` is only imported when a TPU case actually executes.
-        """
-        if device != "tpu":
-            return
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
-        _register_tpu_kernels()
-
-    @parameterized.expand([("cpu",), ("tpu",)])
+    @parameterized_device.expand([("cpu",), ("tpu",)])
     def test_dispatch(self, device: str) -> None:
         """`GroupedEmbeddingsLookup` builds a `BatchedTPUEmbedding` for UNFUSED_TPU."""
         self._setup_device(device)
@@ -122,7 +99,7 @@ class ECLookupTest(unittest.TestCase):
         )
         self.assertIsInstance(lookup._emb_modules[0], BatchedTPUEmbedding)
 
-    @parameterized.expand([("cpu",), ("tpu",)])
+    @parameterized_device.expand([("cpu",), ("tpu",)])
     def test_forward_matches_embedding_collection(self, device: str) -> None:
         self._setup_device(device)
         config = _grouped_config(EmbeddingComputeKernel.UNFUSED_TPU, TABLES)
@@ -160,7 +137,7 @@ class ECLookupTest(unittest.TestCase):
         self.assertEqual(expected.shape, actual.shape)
         torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
-    @parameterized.expand([("cpu",), ("tpu",)])
+    @parameterized_device.expand([("cpu",), ("tpu",)])
     def test_backward_populates_grads(self, device: str) -> None:
         """`loss.backward()` populates every table's gradient."""
         self._setup_device(device)

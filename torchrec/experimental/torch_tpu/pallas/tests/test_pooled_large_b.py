@@ -60,15 +60,9 @@ def _synchronize() -> None:
     _sync.synchronize(wait=True)
 
 
+@unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
 class PooledLargeBTest(unittest.TestCase):
     def setUp(self) -> None:
-        """Skip off-hardware; bind the Pallas kernels on it.
-
-        The check runs here rather than in a `skipIf` decorator so that `torch_tpu`
-        is only imported when a case actually executes.
-        """
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         _register_tpu_kernels()
         # The pod launcher runs one process per TensorCore; torch_tpu needs its
         # distributed runtime up before a device is usable in that mode.
