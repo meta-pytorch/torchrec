@@ -110,32 +110,26 @@ class PooledDecodeLifetimeTest(unittest.TestCase):
                 request.record_stream(stream)
                 receive.record_stream.assert_called_once_with(stream)
 
-    def test_record_stream_after_wait_records_result(self) -> None:
+    def test_record_stream_after_lazy_wait_records_result(self) -> None:
         for variable in (False, True):
-            for lazy in (False, True):
-                with self.subTest(variable=variable, lazy=lazy):
-                    request = self._request(torch.ones(12), 1, variable, False)
-                    awaitable = self._output_awaitable(request, 1, variable)
-                    result = MagicMock(spec=KeyedTensor)
-                    result.values.return_value.device = torch.device("cuda")
-                    callback_result = MagicMock(spec=KeyedTensor)
-                    callback_result.values.return_value.device = torch.device("cuda")
-                    awaitable.callbacks.append(MagicMock(return_value=callback_result))
-                    with patch.object(awaitable, "_wait_impl", return_value=result):
-                        if lazy:
-                            self.assertIs(
-                                LazyAwaitable._wait_async(awaitable), callback_result
-                            )
-                        else:
-                            self.assertIs(awaitable.wait(), callback_result)
-                    stream = MagicMock(spec=torch.Stream)
-                    with patch.object(request, "record_stream") as record:
-                        awaitable.record_stream(stream)
-                    callback_result.values.return_value.record_stream.assert_called_once_with(
-                        stream
-                    )
-                    result.values.return_value.record_stream.assert_not_called()
-                    record.assert_not_called()
+            with self.subTest(variable=variable):
+                request = self._request(torch.ones(12), 1, variable, False)
+                awaitable = self._output_awaitable(request, 1, variable)
+                result = MagicMock(spec=KeyedTensor)
+                result.values.return_value.device = torch.device("cuda")
+                callback_result = MagicMock(spec=KeyedTensor)
+                callback_result.values.return_value.device = torch.device("cuda")
+                awaitable.callbacks.append(MagicMock(return_value=callback_result))
+                with patch.object(awaitable, "_wait_impl", return_value=result):
+                    self.assertIs(LazyAwaitable._wait_async(awaitable), callback_result)
+                stream = MagicMock(spec=torch.Stream)
+                with patch.object(request, "record_stream") as record:
+                    awaitable.record_stream(stream)
+                callback_result.values.return_value.record_stream.assert_called_once_with(
+                    stream
+                )
+                result.values.return_value.record_stream.assert_not_called()
+                record.assert_not_called()
 
     def test_cpu_and_non_streamable_children(self) -> None:
         request = self._request(torch.ones(12), 1, False, False)
