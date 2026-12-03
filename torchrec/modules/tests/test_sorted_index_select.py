@@ -11,8 +11,14 @@ import unittest
 from unittest.mock import patch
 
 import torch
+
+try:
+    import triton
+except ImportError:
+    # torchrec's CPU-only GitHub CI has no Triton: skip, rather than fail collection.
+    raise unittest.SkipTest("sorted_index_select needs Triton")
+
 import torchrec.modules.sorted_index_select as sorted_index_select_module
-import triton
 from torchrec.modules.sorted_index_select import sorted_index_select
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
