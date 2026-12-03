@@ -115,6 +115,7 @@ def _test_pec_pipeline_numerical(
     use_warmup: bool = False,
     enable_inplace_copy_batch: bool = False,
     pipeline_postproc: bool = False,
+    use_index_dedup: bool = False,
 ) -> None:
     """Compares PEC pipeline output with a non-pipelined forward.
 
@@ -161,8 +162,11 @@ def _test_pec_pipeline_numerical(
             ModuleSharder[nn.Module],
             PECEmbeddingCollectionSharder(
                 ec_sharder=(
-                    EmbeddingCollectionSharder(qcomm_codecs_registry=registry)
-                    if use_custom_ec_sharder
+                    EmbeddingCollectionSharder(
+                        qcomm_codecs_registry=registry,
+                        use_index_dedup=use_index_dedup,
+                    )
+                    if use_custom_ec_sharder or use_index_dedup
                     else None
                 ),
                 qcomm_codecs_registry=registry,
@@ -349,6 +353,7 @@ class TrainPipelinePECTest(MultiProcessTestBase):
             ("warmup", None, False, True),
             ("inplace_copy_batch", None, False, False, True),
             ("postproc", None, False, False, False, True),
+            ("index_dedup", None, False, False, False, False, True),
         ]
     )
     def test_pipeline_numerical(
@@ -359,6 +364,7 @@ class TrainPipelinePECTest(MultiProcessTestBase):
         use_warmup: bool = False,
         enable_inplace_copy_batch: bool = False,
         pipeline_postproc: bool = False,
+        use_index_dedup: bool = False,
     ) -> None:
         """Verifies PEC pipeline predictions match the non-pipelined forward."""
         WORLD_SIZE = 2
@@ -417,4 +423,5 @@ class TrainPipelinePECTest(MultiProcessTestBase):
             use_warmup=use_warmup,
             enable_inplace_copy_batch=enable_inplace_copy_batch,
             pipeline_postproc=pipeline_postproc,
+            use_index_dedup=use_index_dedup,
         )

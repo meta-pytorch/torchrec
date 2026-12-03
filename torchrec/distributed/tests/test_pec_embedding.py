@@ -15,7 +15,10 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
-from torchrec.distributed.embedding import ShardedEmbeddingCollection
+from torchrec.distributed.embedding import (
+    EmbeddingCollectionSharder,
+    ShardedEmbeddingCollection,
+)
 from torchrec.distributed.embedding_types import KJTList
 from torchrec.distributed.pec_embedding import (
     BackwardPartitionContext,
@@ -790,6 +793,51 @@ CROSS_SHARD_KJT_INPUT_PER_RANK = [
     ],
 ]
 
+# Same layout as CROSS_SHARD_KJT_INPUT_PER_RANK, but every batch repeats IDs
+# within and across samples so EC index dedup collapses them before input_dist.
+DEDUP_KJT_INPUT_PER_RANK = [
+    [
+        # Rank 0 batch 0: f0 [[0,8,0],[8]], f1 [[1],[1,5,5]]
+        KeyedJaggedTensor.from_lengths_sync(
+            keys=["feature_0", "feature_1"],
+            values=torch.LongTensor([0, 8, 0, 8, 1, 1, 5, 5]),
+            lengths=torch.LongTensor([3, 1, 1, 3]),
+        ),
+        # Rank 0 batch 1 (overlaps batch 0: f0 0,8; f1 1): f0 [[0,0],[9,8]], f1 [[1,6],[6]]
+        KeyedJaggedTensor.from_lengths_sync(
+            keys=["feature_0", "feature_1"],
+            values=torch.LongTensor([0, 0, 9, 8, 1, 6, 6]),
+            lengths=torch.LongTensor([2, 2, 2, 1]),
+        ),
+        # Rank 0 batch 2 (overlaps batch 1: f0 0,9; f1 6): f0 [[9],[0,10,0]], f1 [[6,6],[2]]
+        KeyedJaggedTensor.from_lengths_sync(
+            keys=["feature_0", "feature_1"],
+            values=torch.LongTensor([9, 0, 10, 0, 6, 6, 2]),
+            lengths=torch.LongTensor([1, 3, 2, 1]),
+        ),
+    ],
+    [
+        # Rank 1 batch 0: f0 [[1,1],[10,1]], f1 [[4,2],[4]]
+        KeyedJaggedTensor.from_lengths_sync(
+            keys=["feature_0", "feature_1"],
+            values=torch.LongTensor([1, 1, 10, 1, 4, 2, 4]),
+            lengths=torch.LongTensor([2, 2, 2, 1]),
+        ),
+        # Rank 1 batch 1 (overlaps batch 0: f0 1; f1 4): f0 [[1],[11,11]], f1 [[4,4],[3]]
+        KeyedJaggedTensor.from_lengths_sync(
+            keys=["feature_0", "feature_1"],
+            values=torch.LongTensor([1, 11, 11, 4, 4, 3]),
+            lengths=torch.LongTensor([1, 2, 2, 1]),
+        ),
+        # Rank 1 batch 2 (overlaps batch 1: f0 11; f1 3): f0 [[11,7],[7]], f1 [[3],[3,0]]
+        KeyedJaggedTensor.from_lengths_sync(
+            keys=["feature_0", "feature_1"],
+            values=torch.LongTensor([11, 7, 7, 3, 3, 0]),
+            lengths=torch.LongTensor([2, 1, 1, 2]),
+        ),
+    ],
+]
+
 
 # =============================================================================
 # Multi-process tests
@@ -798,7 +846,43 @@ CROSS_SHARD_KJT_INPUT_PER_RANK = [
 
 @skip_if_asan_class
 class ShardedPECEmbeddingCollectionTest(MultiProcessTestBase):
-    """Multi-process tests for ShardedPECEmbeddingCollection."""
+    """Distributed tests for ShardedPECEmbeddingCollection."""
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires a local GPU")
+    def test_rejects_packed_jagged_output(self) -> None:
+        sharder = PECEmbeddingCollectionSharder(
+            ec_sharder=EmbeddingCollectionSharder(
+                use_index_dedup=True,
+                use_packed_jagged_tensor=True,
+            ),
+        )
+        with MultiProcessContext(rank=0, world_size=1, backend="nccl") as ctx:
+            with self.assertRaisesRegex(
+                ValueError,
+                "PECEmbeddingCollection does not support use_packed_jagged_tensor",
+            ):
+                _shard_pec(
+                    EMBEDDING_TABLES, ctx, cast(ModuleSharder[nn.Module], sharder)
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires a local GPU")
+    def test_rejects_variable_batch_input(self) -> None:
+        sharder = cast(ModuleSharder[nn.Module], PECEmbeddingCollectionSharder())
+        with MultiProcessContext(rank=0, world_size=1, backend="nccl") as ctx:
+            model = _shard_pec(EMBEDDING_TABLES, ctx, sharder)
+            sharded_pec = model._pec_ec
+            assert isinstance(sharded_pec, ShardedPECEmbeddingCollection)
+            features = KeyedJaggedTensor.from_lengths_sync(
+                keys=["feature_0", "feature_1"],
+                values=torch.tensor([0, 1, 2], device=ctx.device),
+                lengths=torch.tensor([1, 1, 1], device=ctx.device),
+                stride_per_key_per_rank=[[2], [1]],
+            )
+            with self.assertRaisesRegex(
+                ValueError,
+                r"PECEmbeddingCollection does not support variable-batch \(VBE\) inputs",
+            ):
+                sharded_pec.input_dist(sharded_pec.create_context(), features)
 
     @unittest.skipIf(torch.cuda.device_count() <= 1, "Requires two local GPUs")
     def test_scheduled_split_grad_update(self) -> None:
@@ -1051,4 +1135,34 @@ class ShardedPECEmbeddingCollectionTest(MultiProcessTestBase):
             backend="nccl",
             ref_ec=ref_ec,
             learning_rate=LEARNING_RATE,
+        )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() <= 1,
+        "Not enough GPUs, this test requires at least two GPUs",
+    )
+    def test_merge_partitioned_embeddings_index_dedup(self) -> None:
+        """Tests merged output re-expands deduped indices to every input position."""
+        WORLD_SIZE = 2
+
+        ref_ec = EmbeddingCollection(
+            tables=EMBEDDING_TABLES,
+            device=torch.device("cpu"),
+        )
+
+        self._run_multi_process_test(
+            callable=_test_pec_forward_stages,
+            world_size=WORLD_SIZE,
+            tables=EMBEDDING_TABLES,
+            kjt_input_per_rank=DEDUP_KJT_INPUT_PER_RANK,
+            sharder=PECEmbeddingCollectionSharder(
+                ec_sharder=EmbeddingCollectionSharder(use_index_dedup=True),
+            ),
+            backend="nccl",
+            ref_ec=ref_ec,
+            verify_fn=partial(
+                _verify_merged_output,
+                tables=EMBEDDING_TABLES,
+                batches_per_rank=DEDUP_KJT_INPUT_PER_RANK,
+            ),
         )
