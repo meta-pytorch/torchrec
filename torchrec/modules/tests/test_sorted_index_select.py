@@ -7,6 +7,7 @@
 
 # pyre-strict
 
+import re
 import unittest
 from unittest.mock import patch
 
@@ -33,8 +34,22 @@ def _grads(
     return got.double(), ref
 
 
+def _gfx950_asm(
+    fn: object, signature: dict[str, str], constexprs: dict[str, object]
+) -> str:
+    source = ASTSource(fn=fn, signature=signature, constexprs=constexprs)
+    return triton.compile(
+        source,
+        target=GPUTarget("hip", "gfx950", 64),
+        options={"num_warps": 1, "num_stages": 2},
+    ).asm["amdgcn"]
+
+
+_ATOMIC_OP = re.compile(r"\b(buffer|global|flat)_atomic")
+
+
 class SegChunkIsaTest(unittest.TestCase):
-    def test_hot_row_atomics_have_no_l2_writeback_or_invalidate_on_gfx950(
+    def test_hot_row_paths_have_no_l2_writeback_or_invalidate_on_gfx950(
         self,
     ) -> None:
         signature = {
@@ -43,25 +58,46 @@ class SegChunkIsaTest(unittest.TestCase):
             "off_ptr": "*i64",
             "nchoff_ptr": "*i64",
             "out_ptr": "*fp32",
+            "hoff_ptr": "*i64",
+            "part_ptr": "*fp32",
             "num_rows": "i32",
             "D": "i32",
             "CHUNK": "constexpr",
             "BLOCK_D": "constexpr",
             "BUF": "constexpr",
+            "ATOMIC_FREE": "constexpr",
         }
-        source = ASTSource(
-            fn=sorted_index_select_module._seg_chunk,
-            signature=signature,
-            constexprs={"CHUNK": 512, "BLOCK_D": 128, "BUF": 16},
+        constexprs = {"CHUNK": 512, "BLOCK_D": 128, "BUF": 16}
+        relaxed = _gfx950_asm(
+            sorted_index_select_module._seg_chunk,
+            signature,
+            {**constexprs, "ATOMIC_FREE": False},
         )
-        asm = triton.compile(
-            source,
-            target=GPUTarget("hip", "gfx950", 64),
-            options={"num_warps": 1, "num_stages": 2},
-        ).asm["amdgcn"]
-        self.assertIn("atomic_add_f32", asm)
-        self.assertNotIn("buffer_wbl2", asm)
-        self.assertNotIn("buffer_inv", asm)
+        atomic_free = _gfx950_asm(
+            sorted_index_select_module._seg_chunk,
+            signature,
+            {**constexprs, "ATOMIC_FREE": True},
+        )
+        hot_sum = _gfx950_asm(
+            sorted_index_select_module._hot_rows_sum,
+            {
+                "part_ptr": "*fp32",
+                "hoff_ptr": "*i64",
+                "hcnt_ptr": "*i64",
+                "out_ptr": "*fp32",
+                "num_rows": "i32",
+                "D": "i32",
+                "BLOCK_D": "constexpr",
+                "BUF": "constexpr",
+            },
+            {"BLOCK_D": 128, "BUF": 16},
+        )
+        self.assertIn("atomic_add_f32", relaxed)
+        self.assertIsNone(_ATOMIC_OP.search(atomic_free))
+        self.assertIsNone(_ATOMIC_OP.search(hot_sum))
+        for asm in (relaxed, atomic_free, hot_sum):
+            self.assertNotIn("buffer_wbl2", asm)
+            self.assertNotIn("buffer_inv", asm)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
@@ -193,7 +229,9 @@ class SortedIndexSelectBackwardTest(unittest.TestCase):
         )
 
     def test_stage_hook_names_each_stage_in_queue_order(self) -> None:
-        def stages(device: str, compiling: bool = False) -> list[str]:
+        def stages(
+            device: str, compiling: bool = False, atomic_free: bool = False
+        ) -> list[str]:
             names: list[str] = []
             # 3,000 indices into 1,000 rows: enough repeats for the sorted reduce.
             idx = torch.full((3_000,), 7, device=device)
@@ -202,22 +240,74 @@ class SortedIndexSelectBackwardTest(unittest.TestCase):
                 patch.object(sorted_index_select_module, "stage_hook", names.append),
                 patch.object(torch.compiler, "is_compiling", return_value=compiling),
             ):
-                sorted_index_select(emb, idx).sum().backward()
+                sorted_index_select(emb, idx, atomic_free=atomic_free).sum().backward()
             return [name.removesuffix(" n=3000") for name in names]
 
         fwd = ["sis_fwd", "sis_fwd_done"]
+        sorted_bwd = [
+            "sis_bwd_sort",
+            "sis_bwd_searchsorted",
+            "sis_bwd_cumsum",
+            "sis_bwd_zero",
+            "sis_bwd_seg_chunk",
+        ]
+        tail = ["sis_bwd_cast", "sis_bwd_done"]
+        self.assertEqual(stages("cuda"), fwd + sorted_bwd + tail)
         self.assertEqual(
-            stages("cuda"),
+            stages("cuda", atomic_free=True),
             fwd
-            + [
-                "sis_bwd_sort",
-                "sis_bwd_searchsorted",
-                "sis_bwd_cumsum",
-                "sis_bwd_zero",
-                "sis_bwd_seg_chunk",
-                "sis_bwd_cast",
-                "sis_bwd_done",
-            ],
+            + sorted_bwd[:-1]
+            + ["sis_bwd_hot_meta", "sis_bwd_seg_chunk", "sis_bwd_hot_sum"]
+            + tail,
         )
         self.assertEqual(stages("cpu"), fwd + ["sis_bwd_native", "sis_bwd_done"])
         self.assertEqual(stages("cpu", compiling=True), [])
+
+    def test_atomic_free_reduce_is_exact_deterministic_and_matches_fp64(self) -> None:
+        g = torch.Generator(device="cuda").manual_seed(8)
+        # Row 2k gets the k-th count (around the 512-entry chunk boundaries); odd rows
+        # stay empty.
+        counts = (1, 511, 512, 513, 1023, 1024, 1025, 4097)
+        boundary = torch.cat(
+            [
+                torch.full((c,), 2 * k, device="cuda", dtype=torch.long)
+                for k, c in enumerate(counts)
+            ]
+        )
+        hot = torch.randint(0, 2_000, (300_000,), device="cuda", generator=g)
+        hot[torch.rand(300_000, device="cuda", generator=g) < 0.4] = 7
+        cases = (
+            (
+                2 * len(counts),
+                boundary[torch.randperm(boundary.numel(), device="cuda")],
+            ),
+            (2_000, hot),
+            # Few repeats: atomic_free keeps the sorted reduce instead of index_add.
+            (5_000, torch.randint(0, 5_000, (6_000,), device="cuda", generator=g)),
+            (300, torch.empty(0, device="cuda", dtype=torch.long)),
+            # One row, hot.
+            (1, torch.zeros(1_500, device="cuda", dtype=torch.long)),
+            # Every row at 513 indices: 2 work items each, 200 of the 201 scratch slots.
+            (100, torch.arange(100, device="cuda").repeat_interleave(513)),
+        )
+        reduce = sorted_index_select_module._sorted_segment_reduce_backward
+        for num_rows, idx in cases:
+            for dtype in (torch.bfloat16, torch.float16, torch.float32):
+                with self.subTest(num_rows=num_rows, n=idx.numel(), dtype=dtype):
+                    n = idx.numel()
+                    ones = torch.ones(n, 96, device="cuda", dtype=dtype)
+                    got = reduce(ones, idx, num_rows, False, torch.float32, True)
+                    want = torch.bincount(idx, minlength=num_rows).float()
+                    self.assertTrue(torch.equal(got, want[:, None].expand_as(got)))
+                    grad = torch.randn(n, 96, device="cuda", generator=g).to(dtype)
+                    a = reduce(grad, idx, num_rows, False, torch.float32, True)
+                    b = reduce(grad, idx, num_rows, False, torch.float32, True)
+                    # Bit for bit (an int view also tells -0.0 from 0.0).
+                    self.assertTrue(
+                        torch.equal(a.view(torch.int32), b.view(torch.int32))
+                    )
+                    ref = torch.zeros(num_rows, 96, dtype=torch.float64, device="cuda")
+                    ref.index_add_(0, idx, grad.double())
+                    scale = ref.abs().amax(dim=1, keepdim=True).clamp(min=1.0)
+                    err = ((a.double() - ref).abs() / scale).max().item()
+                    self.assertLess(err, 1e-5)
