@@ -4462,7 +4462,7 @@ class TritonTBE(torch.autograd.Function):
                 # CLC Path is exclusive to CUDA B200+.
                 grad_accum_counter = programs_per_long_run.clone()
                 fused_weighted_kernel = _specialize_weight_ptrs(
-                    triton_tbe_backward_long_run_fused_weighted,
+                    cute_or(triton_tbe_backward_long_run_fused_weighted),
                     len(weight_ptrs),
                 )
                 fused_weighted_kernel[(long_accum_or_fused_grid_size,)](
@@ -4515,7 +4515,7 @@ class TritonTBE(torch.autograd.Function):
                 bwd_long_accum_w = (
                     _amd_bwd_long_accum_weighted
                     if _use_amd
-                    else triton_tbe_backward_long_run_grad_accum_weighted
+                    else cute_or(triton_tbe_backward_long_run_grad_accum_weighted)
                 )
                 bwd_long_accum_w[(long_accum_grid_size,)](
                     dout,
