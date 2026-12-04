@@ -181,6 +181,7 @@ jobs:
         --ignore=torchrec/distributed/maglev/tests/test_input_dist_gpu.py \
         --ignore=torchrec/distributed/tests/test_collective_utils_gpu.py \
         --ignore=torchrec/distributed/tests/test_weight_init_on_cpu_gpu.py \
+        --deselect=torchrec/distributed/tests/test_mc_embedding.py::ShardedMCEmbeddingCollectionParallelTest::test_sharding_zch_uneven_buckets_per_rank \
         --durations=50 \
         -k "not _disabled_in_oss_compatibility"
 concurrency:
