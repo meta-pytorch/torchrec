@@ -171,6 +171,74 @@ class CuteTbeBackwardTest(unittest.TestCase):
         torch.testing.assert_close(got_m, ref_m, rtol=1e-4, atol=1e-9)
         self.assertGreater((got_w != ref_w).sum().item(), 0)
 
+    def test_narrow_and_skewed_vbe_matches_triton(self):
+        # Covers G=1 (D=8), vec=4 (D=12, 20), and heavily skewed VBE batch sizes
+        # across narrow (TbeForwardNarrow) and wide (TbeForward) features.
+        for weighted in (False, True):
+            for vbe in (False, True):
+                with self.subTest(weighted=weighted, vbe=vbe):
+                    torch.manual_seed(7)
+                    dev = torch.device("cuda")
+                    Es = [4000, 40, 2000, 3000, 50]
+                    Ds = [8, 8, 12, 20, 128]
+                    ftm = [0, 1, 2, 3, 4]
+                    Ls = [1, 6, 3, 2, 10]
+                    Bs = [8192, 256, 4096, 128, 6144] if vbe else 4096
+                    req = generate_requests_for_grouped_tables(
+                        1,
+                        Bs,
+                        len(Es),
+                        max(Ls),
+                        max(Es),
+                        Ls=Ls,
+                        feature_table_map=ftm,
+                        Es=Es,
+                        weighted=weighted,
+                    )[0]
+                    outs = []
+                    for cute in (False, True):
+                        m = ttbe.TritonTableBatchedEmbeddingBags(
+                            list(zip(Es, Ds)),
+                            feature_table_map=ftm,
+                            weights_precision=torch.float16,
+                            output_dtype=torch.float32,
+                            stochastic_rounding=False,
+                            learning_rate=0.01,
+                            eps=0.1,
+                            optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+                            device=dev,
+                            fused_bounds_check=True,
+                            enable_triton_tbe_optimizations=True,
+                            cute_kernels=cute,
+                        )
+                        torch.manual_seed(11)
+                        m.weight.data.uniform_(-1.0, 1.0)
+                        out = m(
+                            req.indices.clone(),
+                            req.offsets.clone(),
+                            req.per_sample_weights,
+                            batch_size_per_feature_per_rank=req.Bs_per_feature_per_rank,
+                        )
+                        torch.manual_seed(13)
+                        out.backward(torch.randn_like(out) * 0.01)
+                        torch.cuda.synchronize()
+                        outs.append(
+                            (
+                                out.detach().clone(),
+                                m.weight.detach().clone(),
+                                m.momentum.detach().clone(),
+                            )
+                        )
+                    torch.testing.assert_close(
+                        outs[1][0], outs[0][0], rtol=1e-5, atol=1e-4
+                    )
+                    torch.testing.assert_close(
+                        outs[1][1], outs[0][1], rtol=0, atol=1e-3
+                    )
+                    torch.testing.assert_close(
+                        outs[1][2], outs[0][2], rtol=1e-4, atol=1e-9
+                    )
+
     def test_unsupported_optimizer_falls_back_to_triton(self):
         # SGD: the CuTe backward launchers hand every launch back to Triton.
         args = ([2000, 50], [256, 8], [0, 1], [8, 5], 8192)
