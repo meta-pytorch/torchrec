@@ -348,6 +348,7 @@ class DynamicProgrammingProposer(Proposer):
             self._sharding_options_by_fqn[fqn].append(sharding_option)
 
     def _reset(self) -> None:
+        self._inited = False
         self._sharding_options_by_fqn = OrderedDict()
         self._proposal_list = []
         self._current_proposal = -1
