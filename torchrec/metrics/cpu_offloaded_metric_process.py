@@ -626,7 +626,11 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
                     )
                 )
             return False
-        self._reply_handlers[message.kind](message)
+        try:
+            self._reply_handlers[message.kind](message)
+        except Exception:
+            # A dead listener would leave every later request waiting out its timeout.
+            logger.exception(f"metric worker reply handler failed for {message.kind}")
         return True
 
     def _on_ready(self, message: ReplyMessage) -> None:
