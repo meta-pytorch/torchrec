@@ -1098,6 +1098,32 @@ class TestKeyedJaggedTensor(unittest.TestCase):
         ).to(torch.device("cuda"))
         j.record_stream(torch.cuda.current_stream())
 
+    @unittest.skipIf(torch.cuda.device_count() <= 0, "CUDA is not available")
+    def test_record_stream_records_inverse_indices(self) -> None:
+        device = torch.device("cuda", torch.cuda.current_device())
+        producer = torch.cuda.Stream(device=device)
+        consumer = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(producer):
+            indices = torch.tensor([[1, 0]], device=device)
+            kjt = KeyedJaggedTensor(
+                keys=["feature"],
+                values=torch.tensor([4, 9], device=device),
+                lengths=torch.tensor([1, 1], device=device),
+                inverse_indices=(["feature"], indices),
+            )
+        consumer.wait_stream(producer)
+        original = torch.Tensor.record_stream
+        recorded: list[torch.cuda.Stream] = []
+
+        def record(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+            if tensor is indices:
+                recorded.append(stream)
+            original(tensor, stream)
+
+        with patch.object(torch.Tensor, "record_stream", record):
+            kjt.record_stream(consumer)
+        self.assertEqual(recorded, [consumer])
+
     def test_equality(self) -> None:
         values = torch.Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
         weights = torch.Tensor([1.0, 0.5, 1.5, 1.0, 0.5, 1.0, 1.0, 1.5])
