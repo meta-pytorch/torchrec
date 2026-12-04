@@ -479,6 +479,46 @@ class TestProposers(unittest.TestCase):
             num_proposals += 1
         self.assertEqual(2, num_proposals)
 
+    def test_dynamic_programming_reload_proposes_again(self) -> None:
+        # The planner can load the same proposer twice in one plan() (POST_PARTITION's
+        # PER_SHARD fallback search), so a load after an exhausted search starts over.
+        tables = [
+            EmbeddingBagConfig(
+                num_embeddings=100 * i,
+                embedding_dim=10 * i,
+                name="table_" + str(i),
+                feature_names=["feature_" + str(i)],
+            )
+            for i in range(1, 4)
+        ]
+        model = TestSparseNN(tables=tables, sparse_device=torch.device("meta"))
+        search_space = self.enumerator.enumerate(
+            module=model,
+            sharders=[
+                cast(ModuleSharder[torch.nn.Module], EmbeddingBagCollectionSharder())
+            ],
+        )
+        GB = 1024 * 1024 * 1024
+        storage_constraint = Topology(
+            world_size=2, compute_device="cuda", hbm_cap=100 * GB, ddr_cap=1000 * GB
+        )
+
+        def search() -> List[List[ShardingOption]]:
+            self.dynamic_programming_proposer.load(search_space)
+            proposals: List[List[ShardingOption]] = []
+            proposal = self.dynamic_programming_proposer.propose()
+            while proposal:
+                proposals.append(proposal)
+                self.dynamic_programming_proposer.feedback(
+                    partitionable=True, storage_constraint=storage_constraint
+                )
+                proposal = self.dynamic_programming_proposer.propose()
+            return proposals
+
+        first = search()
+        self.assertEqual(2, len(first))
+        self.assertEqual(first, search())
+
     def test_get_scalable_sharding_options(self) -> None:
         def make_so(
             name: str, clf: Optional[float], stats: Optional[CacheStatistics]
