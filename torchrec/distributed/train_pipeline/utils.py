@@ -602,6 +602,55 @@ def _pipeline_detach_model(
         setattr(parent, leaf, postproc_mod.postproc_module)
 
 
+def _find_uncalled_sharded_modules(
+    sharded_modules: Dict[str, ShardedModule],
+    graph: torch.fx.Graph,
+) -> Tuple[List[str], List[str]]:
+    """
+    Finds sharded modules that the traced forward never calls as a module.
+
+    Sharded modules nested in another sharded module, or under a module that the
+    tracer keeps as a leaf, are skipped: whether they run is decided inside that
+    module.
+
+    Args:
+        sharded_modules (Dict[str, ShardedModule]): sharded modules by fully
+            qualified name.
+        graph (torch.fx.Graph): the traced forward of the model that owns them.
+
+    Returns:
+        Tuple[List[str], List[str]]: fully qualified names of modules passed as an
+        argument to a function, which run but are not pipelined, and of modules
+        the traced forward does not reference at all.
+    """
+    called: Set[str] = set()
+    referenced_targets: Set[str] = set()
+    referenced_ids: Set[int] = set()
+    for node in graph.nodes:
+        if node.op == "call_module":
+            called.add(str(node.target))
+        elif node.op == "get_attr":
+            referenced_targets.add(str(node.target))
+        elif node.op in ("call_function", "call_method"):
+            leaves, _ = tree_flatten((node.args, node.kwargs))
+            referenced_ids.update(
+                id(leaf) for leaf in leaves if isinstance(leaf, torch.nn.Module)
+            )
+
+    hidden: List[str] = []
+    uncalled: List[str] = []
+    for fqn, module in sharded_modules.items():
+        parts = fqn.split(".")
+        ancestors = {".".join(parts[:i]) for i in range(1, len(parts))}
+        if fqn in called or ancestors & called or ancestors & sharded_modules.keys():
+            continue
+        if fqn in referenced_targets or id(module) in referenced_ids:
+            hidden.append(fqn)
+        else:
+            uncalled.append(fqn)
+    return hidden, uncalled
+
+
 def _rewrite_model(  # noqa C901
     model: torch.nn.Module,
     context: TForwardContext,
@@ -752,6 +801,30 @@ def _rewrite_model(  # noqa C901
             "Sharded modules were not pipelined: %s. "
             + "This should be fixed for pipelining to work to the full extent.",
             ", ".join(non_pipelined_sharded_modules),
+        )
+
+    hidden_sharded_modules, uncalled_sharded_modules = _find_uncalled_sharded_modules(
+        sharded_modules, graph
+    )
+    if hidden_sharded_modules:
+        logger.warning(
+            "Sharded modules are passed to a function instead of called as modules, "
+            "so they are not pipelined: %s.",
+            ", ".join(hidden_sharded_modules),
+        )
+    if uncalled_sharded_modules:
+        logger.warning(
+            "Sharded modules are never called in the traced forward: %s. They still "
+            "hold %.2f GB of parameters on this rank, are checkpointed, and get "
+            "planner placement as if they were used. Remove them if the model "
+            "does not use them.",
+            ", ".join(uncalled_sharded_modules),
+            sum(
+                p.numel() * p.element_size()
+                for fqn in uncalled_sharded_modules
+                for p in sharded_modules[fqn].parameters()
+            )
+            / 1e9,
         )
 
     log_pipeline_module_info(

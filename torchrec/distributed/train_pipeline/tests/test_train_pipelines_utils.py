@@ -119,8 +119,8 @@ def _hidden_ebc_lookup(ebc: torch.nn.Module, kjt: KeyedJaggedTensor) -> KeyedTen
     Performs an embedding lookup from inside an fx-wrapped function.
 
     fx does not trace into a wrapped function: it emits a single `call_function`
-    node that carries `ebc` as a constant argument. `_rewrite_model` only scans
-    `call_module` nodes, so a sharded module invoked this way is invisible to it.
+    node that carries `ebc` as a constant argument. `_rewrite_model` only pipelines
+    `call_module` nodes, so a sharded module invoked this way is not pipelined.
     """
     return ebc(kjt)
 
@@ -514,8 +514,8 @@ class TrainPipelineUtilsTest(TrainPipelineSparseDistTestBase):
         """A sharded module called from inside an fx-wrapped function is emitted
         as a `call_function` node holding the module as a constant argument, not
         as a `call_module` node. `_rewrite_model` only rewrites `call_module`
-        nodes, so such a module is neither pipelined nor reported as
-        non-pipelined -- it is silently skipped.
+        nodes, so such a module is not pipelined. It is not reported as
+        non-pipelined; it is reported as passed to a function.
 
         ARM A calls the EBC through an fx-wrapped function (the production bug).
         ARM B calls the exact same EBC directly with the same KJT (the fix).
@@ -553,7 +553,7 @@ class TrainPipelineUtilsTest(TrainPipelineSparseDistTestBase):
         # pyrefly: ignore[missing-attribute]
         ebc: torch.nn.Module = sharded_model.module.sparse.ebc
 
-        # ARM A: lookup hidden behind @torch.fx.wrap -- not pipelined, silently.
+        # ARM A: lookup hidden behind @torch.fx.wrap -- not pipelined.
         TestModel.call_ebc_directly = False
         with self.assertLogs(_UTILS_LOGGER_NAME, level="INFO") as arm_a_logs:
             pipelined_a, _, _, _, non_pipelined_a = _rewrite_model(
@@ -572,12 +572,17 @@ class TrainPipelineUtilsTest(TrainPipelineSparseDistTestBase):
             "EBC hidden inside an fx-wrapped function must not be pipelined",
         )
         self.assertEqual(pipelined_a, [])
-        # The bug is silent: the module shows up in neither of the two warnings
-        # that _rewrite_model emits for modules it refuses to pipeline.
+        # The module shows up in neither of the two warnings that _rewrite_model
+        # emits for modules it refuses to pipeline, only in the one for modules
+        # passed to a function.
         self.assertNotIn("sparse.ebc", non_pipelined_a)
         self.assertNotIn("will NOT be pipelined", arm_a_output)
         self.assertNotIn("Sharded modules were not pipelined", arm_a_output)
-        self.assertNotIn("sparse.ebc", arm_a_output)
+        self.assertIn(
+            "passed to a function instead of called as modules, so they are not "
+            "pipelined: sparse.ebc.",
+            arm_a_output,
+        )
 
         # ARM B: same model, same KJT, module called directly -- pipelined.
         TestModel.call_ebc_directly = True
@@ -597,6 +602,74 @@ class TrainPipelineUtilsTest(TrainPipelineSparseDistTestBase):
         self.assertIn(ebc, pipelined_b, diagnostics)
         self.assertNotIn("sparse.ebc", non_pipelined_b, diagnostics)
         self.assertIn("Module 'sparse.ebc' will be pipelined", arm_b_output)
+        self.assertNotIn("passed to a function", arm_b_output)
+
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_rewrite_model_reports_uncalled_sharded_module(self) -> None:
+        """A sharded module that the forward never calls keeps its shards and its
+        place in the sharding plan. `_rewrite_model` names it in a warning, and
+        stops naming it once the forward calls it.
+        """
+        sharding_type = ShardingType.TABLE_WISE.value
+        kernel_type = EmbeddingComputeKernel.FUSED.value
+
+        class TestModel(TestSparseNN):
+            call_weighted_ebc: bool = False
+
+            def forward(
+                self,
+                input: ModelInput,
+            ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+                # pyre-ignore[29]: `sparse` is a Module attribute, not a Tensor
+                # pyrefly: ignore[missing-attribute]
+                sparse = cast(torch.nn.Module, self.sparse)
+                ebc = cast(torch.nn.Module, sparse.ebc)
+                ebc_out = ebc(cast(KeyedJaggedTensor, input.idlist_features))
+                if (type(self)).call_weighted_ebc:
+                    weighted_ebc = cast(torch.nn.Module, sparse.weighted_ebc)
+                    weighted_ebc(cast(KeyedJaggedTensor, input.idscore_features))
+                return self.dense_forward(input, ebc_out)
+
+        model = TestModel(
+            tables=self.tables,
+            weighted_tables=self.weighted_tables,
+            dense_device=self.device,
+            sparse_device=torch.device("meta"),
+        )
+        sharded_model, _optim = self._generate_sharded_model_and_optimizer(
+            model, sharding_type, kernel_type, {}
+        )
+        uncalled_warning = (
+            "Sharded modules are never called in the traced forward: "
+            "sparse.weighted_ebc. They still hold"
+        )
+
+        TestModel.call_weighted_ebc = False
+        with self.assertLogs(_UTILS_LOGGER_NAME, level="INFO") as uncalled_logs:
+            _rewrite_model(
+                model=sharded_model,
+                batch=None,
+                context=TrainPipelineContext(),
+                dist_stream=None,
+            )
+        uncalled_output = "\n".join(uncalled_logs.output)
+        self.assertIn(uncalled_warning, uncalled_output)
+        self.assertIn("Module 'sparse.ebc' will be pipelined", uncalled_output)
+
+        TestModel.call_weighted_ebc = True
+        with self.assertLogs(_UTILS_LOGGER_NAME, level="INFO") as called_logs:
+            _rewrite_model(
+                model=sharded_model,
+                batch=None,
+                context=TrainPipelineContext(),
+                dist_stream=None,
+            )
+        called_output = "\n".join(called_logs.output)
+        self.assertNotIn("never called in the traced forward", called_output)
+        self.assertIn("Module 'sparse.weighted_ebc' will be pipelined", called_output)
 
 
 @pipeline_dataclass
