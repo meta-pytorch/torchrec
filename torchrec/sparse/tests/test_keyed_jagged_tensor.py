@@ -5,9 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
-
+import os
 import unittest
 from typing import List, Tuple
 from unittest.mock import patch
@@ -28,6 +26,135 @@ torch.fx.wrap("len")
 
 
 class TestKeyedJaggedTensor(unittest.TestCase):
+    def test_permute_cpu_device_selection(self) -> None:
+        kjt = KeyedJaggedTensor.from_lengths_sync(
+            keys=["a", "b", "c"],
+            values=torch.tensor([10, 20, 21, 30], dtype=torch.int32),
+            lengths=torch.tensor([1, 0, 2, 1], dtype=torch.int32),
+            weights=torch.arange(4, dtype=torch.float32),
+            stride_per_key_per_rank=[[2], [1], [1]],
+        )
+        for configured, expected_sizes in [
+            ("cpu", [4, 5]),
+            (" cpu , cuda ", [4, 5]),
+            ("*", [4, 5]),
+            (None, [None, None]),
+            ("", [None, None]),
+            ("cuda", [None, None]),
+            ("tpu,xpu,mtia", [None, None]),
+        ]:
+            with (
+                self.subTest(configured=configured),
+                patch("torch.tpu", None, create=True),
+                patch.dict(
+                    os.environ,
+                    {"TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES": configured or ""},
+                ),
+                patch(
+                    "torch.ops.fbgemm.permute_1D_sparse_data",
+                    wraps=torch.ops.fbgemm.permute_1D_sparse_data,
+                ) as permute_op,
+            ):
+                if configured is None:
+                    del os.environ["TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES"]
+                output = kjt.permute([1, 0, 1])
+                self.assertEqual(
+                    [call.args[4] for call in permute_op.call_args_list], expected_sizes
+                )
+                self.assertEqual(output.keys(), ["b", "a", "b"])
+                torch.testing.assert_close(
+                    output.lengths(), torch.tensor([2, 1, 0, 2], dtype=torch.int32)
+                )
+                torch.testing.assert_close(
+                    output.values(),
+                    torch.tensor([20, 21, 10, 20, 21], dtype=torch.int32),
+                )
+                torch.testing.assert_close(
+                    output.weights(), torch.tensor([1, 2, 0, 1, 2], dtype=torch.float32)
+                )
+
+    def test_dist_init_cpu_device_selection(self) -> None:
+        lengths = torch.tensor([2, 0, 1, 3, 0, 1], dtype=torch.int32)
+        values = torch.tensor([10, 11, 20, 30, 31, 32, 40], dtype=torch.int32)
+        strides = torch.tensor([2, 1, 1, 2], dtype=torch.int32)
+        weights = torch.arange(7, dtype=torch.float32)
+        recat = torch.tensor([0, 2, 1, 3], dtype=torch.int32)
+        for configured, expected_sizes in [
+            ("cpu", [6, 7]),
+            (" cpu , cuda ", [6, 7]),
+            ("*", [6, 7]),
+            (None, [None, None]),
+            ("", [None, None]),
+            ("cuda", [None, None]),
+            ("tpu,xpu,mtia", [None, None]),
+        ]:
+            with (
+                self.subTest(configured=configured),
+                patch("torch.tpu", None, create=True),
+                patch.dict(
+                    os.environ,
+                    {"TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES": configured or ""},
+                ),
+                patch(
+                    "torch.ops.fbgemm.permute_1D_sparse_data",
+                    wraps=torch.ops.fbgemm.permute_1D_sparse_data,
+                ) as permute_op,
+            ):
+                if configured is None:
+                    del os.environ["TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES"]
+                output = KeyedJaggedTensor.dist_init(
+                    keys=["a", "b"],
+                    tensors=[lengths, values, strides, weights],
+                    variable_stride_per_key=True,
+                    num_workers=2,
+                    recat=recat,
+                    stride_per_rank=None,
+                )
+                self.assertEqual(
+                    [call.args[4] for call in permute_op.call_args_list], expected_sizes
+                )
+                torch.testing.assert_close(
+                    output.lengths(),
+                    torch.tensor([2, 0, 3, 1, 0, 1], dtype=torch.int32),
+                )
+                torch.testing.assert_close(
+                    output.values(), values[[0, 1, 3, 4, 5, 2, 6]]
+                )
+                torch.testing.assert_close(
+                    output.weights(), weights[[0, 1, 3, 4, 5, 2, 6]]
+                )
+
+    def test_permute_cpu_empty_values_with_known_output_sizes(self) -> None:
+        for stride in (0, 1):
+            kjt = KeyedJaggedTensor.from_lengths_sync(
+                keys=["a", "b"],
+                values=torch.empty(0, dtype=torch.int32),
+                lengths=torch.zeros(2 * stride, dtype=torch.int32),
+                weights=torch.empty(0, dtype=torch.float32),
+                stride_per_key_per_rank=[[stride], [stride]],
+            )
+            with (
+                self.subTest(stride=stride),
+                patch.dict(
+                    os.environ, {"TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES": "cpu"}
+                ),
+                patch(
+                    "torch.ops.fbgemm.permute_1D_sparse_data",
+                    wraps=torch.ops.fbgemm.permute_1D_sparse_data,
+                ) as permute_op,
+            ):
+                output = kjt.permute([1, 0, 1])
+                self.assertEqual(
+                    [call.args[4] for call in permute_op.call_args_list],
+                    [3 * stride, 0],
+                )
+                self.assertEqual(output.keys(), ["b", "a", "b"])
+                torch.testing.assert_close(
+                    output.lengths(), torch.zeros(3 * stride, dtype=torch.int32)
+                )
+                torch.testing.assert_close(output.values(), kjt.values())
+                torch.testing.assert_close(output.weights(), kjt.weights())
+
     def test_stride_per_key_per_rank_tensor_or_none(self) -> None:
         layout = torch.tensor([[2], [4]], dtype=torch.int32)
         variable = KeyedJaggedTensor(
@@ -1631,6 +1758,23 @@ class TestKeyedJaggedTensor(unittest.TestCase):
 
 
 class TestKeyedJaggedTensorScripting(unittest.TestCase):
+    def test_scriptable_vb_permute_with_device_selection(self) -> None:
+        class MyModule(torch.nn.Module):
+            def forward(self, input: KeyedJaggedTensor) -> torch.Tensor:
+                return input.permute([1, 0, 1]).values()
+
+        kjt = KeyedJaggedTensor.from_lengths_sync(
+            keys=["a", "b", "c"],
+            values=torch.tensor([10, 20, 21, 30], dtype=torch.int32),
+            lengths=torch.tensor([1, 0, 2, 1], dtype=torch.int32),
+            stride_per_key_per_rank=[[2], [1], [1]],
+        )
+        with patch.dict(os.environ, {"TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES": "cpu"}):
+            scripted = torch.jit.script(MyModule())
+            torch.testing.assert_close(
+                scripted(kjt), torch.tensor([20, 21, 10, 20, 21], dtype=torch.int32)
+            )
+
     def test_scriptable_forward(self) -> None:
         class MyModule(torch.nn.Module):
             def forward(self, input: KeyedJaggedTensor) -> KeyedJaggedTensor:
@@ -1971,6 +2115,102 @@ class TestKeyedJaggedTensorGPU(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.device = torch.cuda.current_device()
+
+    @unittest.skipIf(torch.cuda.device_count() <= 0, "requires a GPU")
+    def test_permute_vb_supplies_selected_output_sizes(self) -> None:
+        kjt = KeyedJaggedTensor.from_lengths_sync(
+            keys=["a", "b", "c"],
+            values=torch.tensor(
+                [10, 11, 20, 21, 22, 30], dtype=torch.int32, device=self.device
+            ),
+            lengths=torch.tensor([2, 0, 3, 1], dtype=torch.int32, device=self.device),
+            weights=torch.arange(6, dtype=torch.float32, device=self.device),
+            stride_per_key_per_rank=[[2], [1], [1]],
+        )
+        expected_indices = torch.tensor(
+            [2, 3, 4, 0, 1, 2, 3, 4], dtype=torch.int64, device=self.device
+        )
+        for configured in ("cuda", "cpu", ""):
+            expected_sizes = [4, 8] if configured == "cuda" else [None, None]
+            with (
+                self.subTest(configured=configured),
+                patch.dict(
+                    os.environ, {"TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES": configured}
+                ),
+                patch(
+                    "torch.ops.fbgemm.keyed_jagged_index_select_dim1",
+                    wraps=torch.ops.fbgemm.keyed_jagged_index_select_dim1,
+                ) as permute_op,
+            ):
+                output = kjt.permute([1, 0, 1])
+                self.assertEqual(
+                    [
+                        call.kwargs["selected_lengths_sum"]
+                        for call in permute_op.call_args_list
+                    ],
+                    expected_sizes,
+                )
+                self.assertEqual(output.keys(), ["b", "a", "b"])
+                torch.testing.assert_close(
+                    output.lengths(),
+                    torch.tensor([3, 2, 0, 3], dtype=torch.int32, device=self.device),
+                )
+                torch.testing.assert_close(
+                    output.values(), kjt.values()[expected_indices]
+                )
+                torch.testing.assert_close(
+                    output.weights(), kjt.weights()[expected_indices]
+                )
+
+    @unittest.skipIf(torch.cuda.device_count() <= 0, "requires a GPU")
+    def test_dist_init_vb_supplies_output_sizes(self) -> None:
+        lengths = torch.tensor(
+            [2, 0, 1, 3, 0, 1], dtype=torch.int32, device=self.device
+        )
+        values = torch.tensor(
+            [10, 11, 20, 30, 31, 32, 40], dtype=torch.int32, device=self.device
+        )
+        strides = torch.tensor([2, 1, 1, 2], dtype=torch.int32, device=self.device)
+        weights = torch.arange(7, dtype=torch.float32, device=self.device)
+        recat = torch.tensor([0, 2, 1, 3], dtype=torch.int32, device=self.device)
+        expected_indices = torch.tensor(
+            [0, 1, 3, 4, 5, 2, 6], dtype=torch.int64, device=self.device
+        )
+        for configured in ("cuda", "cpu", ""):
+            expected_sizes = [6, 7] if configured == "cuda" else [None, None]
+            with (
+                self.subTest(configured=configured),
+                patch.dict(
+                    os.environ, {"TORCHREC_KJT_KNOWN_OUTPUT_SIZE_DEVICES": configured}
+                ),
+                patch(
+                    "torch.ops.fbgemm.keyed_jagged_index_select_dim1",
+                    wraps=torch.ops.fbgemm.keyed_jagged_index_select_dim1,
+                ) as permute_op,
+            ):
+                output = KeyedJaggedTensor.dist_init(
+                    keys=["a", "b"],
+                    tensors=[lengths, values, strides, weights],
+                    variable_stride_per_key=True,
+                    num_workers=2,
+                    recat=recat,
+                    stride_per_rank=None,
+                )
+                self.assertEqual(
+                    [
+                        call.kwargs["selected_lengths_sum"]
+                        for call in permute_op.call_args_list
+                    ],
+                    expected_sizes,
+                )
+                torch.testing.assert_close(
+                    output.lengths(),
+                    torch.tensor(
+                        [2, 0, 3, 1, 0, 1], dtype=torch.int32, device=self.device
+                    ),
+                )
+                torch.testing.assert_close(output.values(), values[expected_indices])
+                torch.testing.assert_close(output.weights(), weights[expected_indices])
 
     @unittest.skipIf(
         torch.cuda.device_count() <= 0,
