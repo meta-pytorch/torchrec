@@ -52,31 +52,38 @@ def fused_rowwise_adagrad_update(  # noqa: C901
     Args:
         grad_out: [M, D] Gradient for each bag
         indices: [N] the sorted global indices of the table
-        bag_index: [N] which bag the index is part of, used to get grad_out
-        run_offsets: Offset of each unique index
+        bag_index: [N] which bag the index in `indices` is part of, used to get grad_out
+        run_offsets: Offset of each unique index, used to find which table it's part of.
         row_output_offsets: [num_bags] start element offset in grad_out for each input bag.
         emb_tables: Full (stacked) embedding table
         emb_dim: Dimension D of embedding table
 
     Algorithm is as follows:
     1) Obtain a mapping from unique indices to which bag it is part of
-    2) For each subcore, assign a unique index to it
-    3) Gather the gradients for that unique index
-    4) Pool the gradients
-    5) Do the rowwise adagrad update
+    2) For each subcore, assign batches of unique row indices to it
+    3) Gather the gradients for those chunks of unique row indices
+    4) Pool the gradients for that chunk
+    5) Do the rowwise adagrad update for that chunk
 
     TODO: Convert most of these sync copies with async copies to overlap with compute
     TODO: Add double buffering/ping-pong algo, and also zero out temp buffers, e.g. could do batches
           or embedding tables
-    TODO: Optimize the hyper-parameters e.g. NUMB_BAGS_PER_ITERATION
+    TODO: Don't assign unique rows to each subcore but rather assign indices, this prevents
+          recompilation without any empty tails, saved around 100MB within the kernel, and drops
+          expensive nonzero operation.
     """
     # Kernel parameters
-    NUMB_BAGS_PER_ITERATION = 8
     LANE_SIZE = 16
-    lr = jnp.broadcast_to(jnp.asarray(lr, dtype=jnp.float32), (LANE_SIZE,))
-    NUMB_IDS_PROCESSED_PER_BAG = 16
+    NUMB_UNIQUE_ROWS = 32  # Gather X number of unique rows per subcore
+    IDS_PER_FETCH = 256  # How many embedding rows to fetch from `NUMB_UNIQUE_ROWS`
     TILE = 8
+    RUN_OFFSETS_CHUNK_SIZE = NUMB_UNIQUE_ROWS + LANE_SIZE
     assert emb_dim % LANE_SIZE == 0
+    assert (
+        NUMB_UNIQUE_ROWS % LANE_SIZE == 0
+    ), "Current kernel assumes NUMB_UNIQUE_ROWS is mult of lane-size"
+
+    lr = jnp.broadcast_to(jnp.asarray(lr, dtype=jnp.float32), (LANE_SIZE,))
 
     # Typical sparse-core subcore information
     sc = pltpu.get_tpu_info().sparse_core  # pyrefly: ignore [missing-attribute]
@@ -90,25 +97,27 @@ def fused_rowwise_adagrad_update(  # noqa: C901
 
     # Parallelization strategy is to assign each unique index to a sparse-core
     # Then the lanes work over embedding dimensions.
-    max_runs = run_offsets.shape[0] - 1
-    numb_chunks = (max_runs + NUMB_BAGS_PER_ITERATION - 1) // NUMB_BAGS_PER_ITERATION
-    number_of_blocks = max(1, (numb_chunks + num_subcores - 1) // num_subcores)
-    grid = (number_of_blocks, num_subcores)
-    launched_runs = number_of_blocks * num_subcores * NUMB_BAGS_PER_ITERATION
+    grid = (num_subcores,)
+
+    # Pad the variables, the idea [0, uniq_rows) is split into chunks of `NUMB_UNIQUE_ROWS`,
+    # each contigious slice is assigned to a subcore, and these contigious chunks are distributed
+    # across subcores.
     run_offsets = jnp.pad(
         run_offsets,
         (
             0,
-            launched_runs + LANE_SIZE - NUMB_BAGS_PER_ITERATION - run_offsets.shape[0],
+            RUN_OFFSETS_CHUNK_SIZE,
         ),
         mode="edge",
     )
+    # num_runs is the actual amount of uniq rows?
     num_runs_tile = jnp.full((LANE_SIZE,), num_runs, dtype=run_offsets.dtype)
     indices = jnp.pad(indices, (0, LANE_SIZE))
     if row_output_offsets is not None:
         # If VBE, rewrite the bag_ids to use the actual output offsets in rank-major order.
+        # TODO: Look into int64 once we go there
         bag_ids = (row_output_offsets[bag_ids] // emb_dim).astype(jnp.int32)
-    bag_ids = jnp.pad(bag_ids, (0, NUMB_IDS_PROCESSED_PER_BAG))
+    bag_ids = jnp.pad(bag_ids, (0, IDS_PER_FETCH))
 
     @pl.kernel(  # pyrefly: ignore [missing-attribute]
         out_type=(),
@@ -118,15 +127,21 @@ def fused_rowwise_adagrad_update(  # noqa: C901
             needs_layout_passes=False,  # pyrefly: ignore [unexpected-keyword]
         ),
         scratch_types=[
-            pltpu.VMEM((LANE_SIZE,), jnp.int32),  # indices_vmem
-            pltpu.VMEM((NUMB_IDS_PROCESSED_PER_BAG,), jnp.int32),  # bag_ids_vmem
-            pltpu.VMEM((LANE_SIZE,), jnp.int32),  # run_offsets_vmem
+            pltpu.VMEM((NUMB_UNIQUE_ROWS,), jnp.int32),  # indices_vmem
+            pltpu.VMEM((IDS_PER_FETCH,), jnp.int32),  # bag_ids_vmem
+            pltpu.VMEM((RUN_OFFSETS_CHUNK_SIZE,), jnp.int32),  # run_offsets_vmem
             pltpu.VMEM((LANE_SIZE,), jnp.int32),  # num_runs_vmem
-            pltpu.VMEM((NUMB_IDS_PROCESSED_PER_BAG, emb_dim), grad_out.dtype),
-            pltpu.VMEM((LANE_SIZE,), momentum.dtype),
-            pltpu.VMEM((LANE_SIZE, emb_dim), emb_tables.dtype),
-            pltpu.VMEM((emb_dim,), emb_tables.dtype),
-            pltpu.VMEM((LANE_SIZE,), jnp.float32),
+            pltpu.VMEM((IDS_PER_FETCH, emb_dim), grad_out.dtype),
+            pltpu.VMEM((NUMB_UNIQUE_ROWS,), momentum.dtype),
+            pltpu.VMEM((NUMB_UNIQUE_ROWS, emb_dim), emb_tables.dtype),
+            pltpu.VMEM(
+                (
+                    NUMB_UNIQUE_ROWS,
+                    emb_dim,
+                ),
+                emb_tables.dtype,
+            ),
+            pltpu.VMEM((LANE_SIZE,), lr.dtype),
         ],
         name="rowwise_adagrad_sc_bwd",
         mesh=mesh,
@@ -135,7 +150,7 @@ def fused_rowwise_adagrad_update(  # noqa: C901
         indices_hbm,
         bag_ids_hbm,
         run_offsets_hbm,
-        num_runs_hbm,
+        num_uniq_rows_hbm,
         grad_out_hbm,
         momentum_hbm,
         emb_tables_hbm,
@@ -143,154 +158,210 @@ def fused_rowwise_adagrad_update(  # noqa: C901
         indices_vmem,
         bag_ids_vmem,
         run_offsets_vmem,
-        num_runs_vmem,
+        num_uniq_rows_vmem,
         grad_out_vmem,
         momentum_vmem,
         emb_tables_vmem,
         grad_buffer_vmem,
         lr_vmem,
     ):
+        # Copy these outside of tiles
         pltpu.sync_copy(lr_hbm, lr_vmem)
+        pltpu.sync_copy(num_uniq_rows_hbm, num_uniq_rows_vmem)
 
+        # for loop over subcores
         @functools.partial(
             pltpu.emit_pipeline,
             grid=grid,
             core_axis_name=("c", "s"),
-            dimension_semantics=(pltpu.ARBITRARY, pltpu.PARALLEL),
+            dimension_semantics=(pltpu.PARALLEL,),
         )
         def _inner():
-            # Using run_offsets, get the offset associated with this run
-            chunk_id = pl.program_id(0)
-            core_id = pl.program_id(1)
-            run_id = (chunk_id * num_subcores + core_id) * NUMB_BAGS_PER_ITERATION
-            pltpu.sync_copy(num_runs_hbm, num_runs_vmem)
-            pltpu.sync_copy(
-                run_offsets_hbm.at[pl.ds(run_id, LANE_SIZE)],
-                run_offsets_vmem,
+            # Each subcore gets chunks of `NUMB_UNIQUE_ROWS`, and each subcore
+            # gets X number of chunks
+            core_id = pl.program_id(0)
+            num_uniq_rows = num_uniq_rows_vmem[...][0]
+            total_chunks = (num_uniq_rows + NUMB_UNIQUE_ROWS - 1) // NUMB_UNIQUE_ROWS
+            subcore_num_chunks = jnp.maximum(
+                0, (total_chunks - core_id + num_subcores - 1) // num_subcores
             )
 
-            valid_runs = jnp.minimum(
-                NUMB_BAGS_PER_ITERATION,
-                jnp.maximum(0, num_runs_vmem[...][0] - run_id),
-            )
+            # Loop over each chunk to process in this subcore
+            @pl.loop(0, subcore_num_chunks)
+            def _process_chunk(chunk_id):
+                # Get the starting unique index of this chunk
+                starting_id = (chunk_id * num_subcores + core_id) * NUMB_UNIQUE_ROWS
+                valid_runs = jnp.minimum(NUMB_UNIQUE_ROWS, num_uniq_rows - starting_id)
 
-            # Loop over numb bags to process in this subcore
-            @pl.loop(0, valid_runs)
-            def rowwise_adagrad_per_unique_row(unique_row_id):
-                start = plsc.load_gather(
-                    run_offsets_vmem,
-                    (jnp.full((LANE_SIZE,), unique_row_id, dtype=jnp.int32),),
-                )[0]
-                end = plsc.load_gather(
-                    run_offsets_vmem,
-                    (jnp.full((LANE_SIZE,), unique_row_id + 1, dtype=jnp.int32),),
-                )[0]
-
-                # Check validiity here for the bag_ids
-                aligned_start = pl.multiple_of((start // TILE) * TILE, TILE)
-
-                # Then using that grab the bag_ids and single index from that offset
+                # Grab `NUMB_UNIQUE_ROWS` unique rows
+                starting_id_tile = pl.multiple_of(starting_id, TILE)
                 pltpu.sync_copy(
-                    indices_hbm.at[pl.ds(aligned_start, LANE_SIZE)], indices_vmem
+                    run_offsets_hbm.at[pl.ds(starting_id_tile, RUN_OFFSETS_CHUNK_SIZE)],
+                    run_offsets_vmem,
                 )
-                row = plsc.load_gather(
+
+                # Get the start and end of this chunk of unique rows
+                chunk_start = plsc.load_gather(
+                    run_offsets_vmem,
+                    (jnp.zeros((LANE_SIZE,), dtype=jnp.int32),),
+                )[0]
+                chunk_end = plsc.load_gather(
+                    run_offsets_vmem,
+                    (jnp.full((LANE_SIZE,), valid_runs, dtype=jnp.int32),),
+                )[0]
+
+                # Gather unique row IDS for this chunk
+                lanes = jnp.arange(LANE_SIZE, dtype=indices_vmem.dtype)
+                # We can use run_offsets_vmem to get the starting indices of each unique rows
+                # indices_vmem holds the condensed embedding row IDS, one table row ID per uinque row
+                # used inside emb_tables_hbm and momentum_hbm
+                pltpu.sync_copy(
+                    indices_hbm.at[
+                        plsc.Indices(run_offsets_vmem.at[pl.ds(0, NUMB_UNIQUE_ROWS)])
+                    ],
                     indices_vmem,
-                    (jnp.full((LANE_SIZE,), start - aligned_start, dtype=jnp.int32),),
-                )[0]
-                indices_vmem[...] = jnp.where(jnp.arange(LANE_SIZE) == 0, row, -1)
-                row_indices = plsc.Indices(indices_vmem, ignored_value=-1)
-                pltpu.sync_copy(
-                    bag_ids_hbm.at[pl.ds(aligned_start, NUMB_IDS_PROCESSED_PER_BAG)],
-                    bag_ids_vmem,
                 )
-                positions = aligned_start + jnp.arange(NUMB_IDS_PROCESSED_PER_BAG)
-                valid = (positions >= start) & (positions < end)
-                bag_ids_vmem[...] = jnp.where(valid, bag_ids_vmem[...], -1)
-
-                # Pull all gradients using bag_ids
-                pltpu.sync_copy(
-                    grad_out_hbm.at[plsc.Indices(bag_ids_vmem, ignored_value=-1)],
-                    grad_out_vmem,
-                )
-                momentum_vmem[...] = jnp.zeros((LANE_SIZE,), dtype=momentum_vmem.dtype)
-                pltpu.sync_copy(momentum_hbm.at[row_indices], momentum_vmem)
-
-                # Grab the single embedding row
-                pltpu.sync_copy(emb_tables_hbm.at[row_indices], emb_tables_vmem)
-
-                # Zero out a total gradient
-                @pl.loop(0, emb_dim, step=LANE_SIZE)
-                def zero_grad(i):
-                    col = pl.ds(i, LANE_SIZE)
-                    grad_buffer_vmem[col] = jnp.zeros(
-                        (LANE_SIZE,), dtype=grad_out_vmem.dtype
+                for base_u in range(0, NUMB_UNIQUE_ROWS, LANE_SIZE):
+                    i_slice = pl.ds(base_u, LANE_SIZE)
+                    indices_vmem[i_slice] = jnp.where(
+                        (base_u + lanes) < valid_runs, indices_vmem[i_slice], -1
                     )
 
-                # Grab the gradients from the bag_ids
-                num_chunks = (
-                    end - aligned_start + NUMB_IDS_PROCESSED_PER_BAG - 1
-                ) // NUMB_IDS_PROCESSED_PER_BAG
+                # Pull embeddings and momentums
+                for i in range(0, NUMB_UNIQUE_ROWS, LANE_SIZE):
+                    momentum_vmem[pl.ds(i, LANE_SIZE)] = jnp.zeros(
+                        (LANE_SIZE,), dtype=momentum_vmem.dtype
+                    )
+                valid_id = plsc.Indices(indices_vmem, ignored_value=-1)
+                pltpu.sync_copy(momentum_hbm.at[valid_id], momentum_vmem)
+                pltpu.sync_copy(emb_tables_hbm.at[valid_id], emb_tables_vmem)
 
-                @pl.loop(0, num_chunks)
-                def process_chunk(chunk):
-                    chunk_start = aligned_start + chunk * NUMB_IDS_PROCESSED_PER_BAG
+                # Zero out the gradient buffers/accumulator
+                zeros_lane = jnp.zeros((LANE_SIZE,), dtype=grad_buffer_vmem.dtype)
 
-                    @pl.when(chunk > 0)
-                    def load_chunk():
-                        pltpu.sync_copy(
-                            bag_ids_hbm.at[
-                                pl.ds(chunk_start, NUMB_IDS_PROCESSED_PER_BAG)
-                            ],
-                            bag_ids_vmem,
+                @pl.loop(0, NUMB_UNIQUE_ROWS)
+                def zero_grad(u):
+                    for col_id in range(0, emb_dim, LANE_SIZE):
+                        grad_buffer_vmem[u, pl.ds(col_id, LANE_SIZE)] = zeros_lane
+
+                # Using start/end variables to get the `IDS_PER_FETCH`` of ids
+                aligned_start = pl.multiple_of((chunk_start // TILE) * TILE, TILE)
+                num_id_chunks = jnp.where(
+                    chunk_start == chunk_end,
+                    0,
+                    (chunk_end - aligned_start + IDS_PER_FETCH - 1) // IDS_PER_FETCH,
+                )
+
+                @pl.loop(0, num_id_chunks)
+                def _process_shared_id_fetches(i_fetch):
+                    # Basically grab `IDS_PER_FETCH` ids/gradients at a time
+                    start_index = aligned_start + i_fetch * IDS_PER_FETCH
+                    chunk_start_tile = pl.multiple_of(start_index, TILE)
+                    fetch_end = chunk_start_tile + IDS_PER_FETCH
+                    pltpu.sync_copy(
+                        bag_ids_hbm.at[pl.ds(chunk_start_tile, IDS_PER_FETCH)],
+                        bag_ids_vmem,
+                    )
+
+                    # Only grab valid IDS since can we align to nearest TILE
+                    for i in range(0, IDS_PER_FETCH, LANE_SIZE):
+                        id_slice = pl.ds(i, LANE_SIZE)
+                        positions = chunk_start_tile + i + lanes
+                        valid = (positions >= chunk_start) & (positions < chunk_end)
+                        bag_ids_vmem[id_slice] = jnp.where(
+                            valid, bag_ids_vmem[id_slice], -1
                         )
-                        positions = chunk_start + jnp.arange(NUMB_IDS_PROCESSED_PER_BAG)
-                        valid = (positions >= start) & (positions < end)
-                        bag_ids_vmem[...] = jnp.where(valid, bag_ids_vmem[...], -1)
-                        pltpu.sync_copy(
-                            grad_out_hbm.at[
-                                plsc.Indices(bag_ids_vmem, ignored_value=-1)
-                            ],
-                            grad_out_vmem,
-                        )
 
-                    @pl.loop(0, NUMB_IDS_PROCESSED_PER_BAG)
-                    def process_single_bag_id(run_id):
-                        @pl.when(
-                            (chunk_start + run_id >= start)
-                            & (chunk_start + run_id < end)
-                        )
-                        def add_gradient():
-                            @pl.loop(0, emb_dim, step=LANE_SIZE)
-                            def process_gradient(col_id):
-                                cols = pl.ds(col_id, LANE_SIZE)
-                                grad_buffer_vmem[cols] += grad_out_vmem[run_id, cols]
+                    # Pull all gradients using bag_ids now
+                    pltpu.sync_copy(
+                        grad_out_hbm.at[plsc.Indices(bag_ids_vmem, ignored_value=-1)],
+                        grad_out_vmem,
+                    )
 
+                    # Accumulate all overlapping gradients of the unique rows
+                    # Since every window only holds IDS_PER_FETCH at a time, a given unique row is either
+                    # 1) Completely before/after this window
+                    # 2) completely inside this window
+                    # 3) Split across the edge
+                    @pl.loop(0, NUMB_UNIQUE_ROWS)
+                    def _process_single_bag_id(id_unique_row):
+                        @pl.when(id_unique_row < valid_runs)
+                        def _is_valid_row():
+                            # Grab the start/end of the indices of the gradients that need to be summed
+                            u_start = plsc.load_gather(
+                                run_offsets_vmem,
+                                (
+                                    jnp.full(
+                                        (LANE_SIZE,), id_unique_row, dtype=jnp.int32
+                                    ),
+                                ),
+                            )[0]
+                            u_end = plsc.load_gather(
+                                run_offsets_vmem,
+                                (
+                                    jnp.full(
+                                        (LANE_SIZE,), id_unique_row + 1, dtype=jnp.int32
+                                    ),
+                                ),
+                            )[0]
+                            lo = jnp.maximum(u_start, chunk_start_tile)
+                            hi = jnp.minimum(u_end, fetch_end)
+
+                            @pl.when(lo < hi)
+                            def _acc_range():
+                                @pl.loop(lo - chunk_start_tile, hi - chunk_start_tile)
+                                def _acc_pos(local_pos):
+                                    for col_id in range(0, emb_dim, LANE_SIZE):
+                                        cols = pl.ds(col_id, LANE_SIZE)
+                                        grad_buffer_vmem[
+                                            id_unique_row, cols
+                                        ] += grad_out_vmem[local_pos, cols].astype(
+                                            grad_buffer_vmem.dtype
+                                        )
+
+                # Do the Adagrad update
                 # Calculate mean sq gradient
-                mean_sq_grad = jnp.float32(0)
-                for col in range(0, emb_dim, LANE_SIZE):
-                    grad = grad_buffer_vmem[pl.ds(col, LANE_SIZE)]
-                    mean_sq_grad += jnp.sum(grad * grad)
-                mean_sq_grad *= 1.0 / emb_dim
+                lr_val = lr_vmem[...]
+                inv_emb_dim = jnp.float32(1.0 / emb_dim)
 
-                # Get the momentum update
-                new_m = momentum_vmem[...][0] + mean_sq_grad
-                sqrt_m = new_m * _rsqrt_sc(new_m)
+                for i in range(0, NUMB_UNIQUE_ROWS, LANE_SIZE):
+                    i_slice = pl.ds(i, LANE_SIZE)
 
-                # Update embedding table
-                step = lr_vmem[...] / jnp.full(
-                    (LANE_SIZE,), sqrt_m + eps, dtype=jnp.float32
-                )
+                    # Pack the mean sq gradient into the LANE size
+                    mean_sq_grad = jnp.zeros((LANE_SIZE,), dtype=jnp.float32)
+                    for lane in range(LANE_SIZE):
+                        u = i + lane
+                        mean_sq = jnp.float32(0.0)
+                        for col_id in range(0, emb_dim, LANE_SIZE):
+                            g = grad_buffer_vmem[u, pl.ds(col_id, LANE_SIZE)]
+                            mean_sq += jnp.sum(g * g)
+                        mean_sq *= inv_emb_dim
+                        mean_sq_grad = jnp.where(lanes == lane, mean_sq, mean_sq_grad)
 
-                @pl.loop(0, emb_dim, step=LANE_SIZE)
-                def update_table(i):
-                    col = pl.ds(i, LANE_SIZE)
-                    emb_tables_vmem[0, col] -= step * grad_buffer_vmem[col]
+                    # Vectorized momentum update + step across all 16 rows at once
+                    new_m = momentum_vmem[i_slice] + mean_sq_grad
+                    sqrt_m = new_m * _rsqrt_sc(new_m)
+                    step_vec = lr_val / (sqrt_m + jnp.float32(eps))
+                    momentum_vmem[i_slice] = new_m
 
-                pltpu.sync_copy(emb_tables_vmem, emb_tables_hbm.at[row_indices])
-                momentum_vmem[...] = jnp.full(
-                    (LANE_SIZE,), new_m, dtype=momentum_vmem.dtype
-                )
-                pltpu.sync_copy(momentum_vmem, momentum_hbm.at[row_indices])
+                    # Update each valid embedding row
+                    for lane in range(LANE_SIZE):
+                        u = i + lane
+
+                        @pl.when(u < valid_runs)
+                        def _update_row(u=u, lane=lane):
+                            step_u = jnp.full(
+                                (LANE_SIZE,), step_vec[lane], dtype=jnp.float32
+                            )
+                            for col_id in range(0, emb_dim, LANE_SIZE):
+                                cols = pl.ds(col_id, LANE_SIZE)
+                                emb_tables_vmem[u, cols] -= (
+                                    step_u * grad_buffer_vmem[u, cols]
+                                )
+
+                # Write all NUMB_UNIQUE_ROWS back to HBM (masked tail lanes are -1 in valid_id)
+                pltpu.sync_copy(emb_tables_vmem, emb_tables_hbm.at[valid_id])
+                pltpu.sync_copy(momentum_vmem, momentum_hbm.at[valid_id])
 
         _inner()
 
