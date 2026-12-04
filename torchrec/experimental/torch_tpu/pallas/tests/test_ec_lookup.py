@@ -20,7 +20,7 @@ from torchrec.distributed.embedding_types import (
 )
 from torchrec.distributed.test_utils.test_model import ModelInput
 from torchrec.experimental.torch_tpu.pallas import ops  # noqa: F401
-from torchrec.experimental.torch_tpu.pallas.tests.test_utils import parameterized_device
+from torchrec.experimental.torch_tpu.pallas.tests.utils import parameterized_device
 from torchrec.modules.embedding_configs import DataType, EmbeddingConfig, PoolingType
 from torchrec.modules.embedding_modules import EmbeddingCollection
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
