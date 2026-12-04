@@ -209,6 +209,52 @@ def _round_stochastically(x: float, n: int) -> torch.Tensor:
     return out
 
 
+def _round_stochastically_pair(x0: float, x1: float, n: int):
+    """n draws of cute_tbe._f16x2_sr(x0, x1, noise), returned as two fp32 tensors."""
+    import cutlass
+    import cutlass.cute as cute
+    from torchrec.distributed.triton_tbe import cute_tbe
+
+    @cute.kernel
+    def kernel(
+        x0: cutlass.Float32,
+        x1: cutlass.Float32,
+        out_ptr: cute.Pointer,
+        n: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        i = bidx * 256 + tidx
+        if i < n:
+            noise = cute_tbe._fmix32(cutlass.Uint32(i) * cutlass.Uint32(0x9E3779B9))
+            out = cute.make_tensor(out_ptr, cute.make_layout(1 << 30))
+            out[i] = cute_tbe._f16x2_sr(x0, x1, noise)
+
+    @cute.jit
+    def launch(
+        x0: cutlass.Float32,
+        x1: cutlass.Float32,
+        out_ptr: cute.Pointer,
+        n: cutlass.Int32,
+        stream,
+    ):
+        kernel(x0, x1, out_ptr, n).launch(
+            grid=[(n + 255) // 256, 1, 1], block=[256, 1, 1], stream=stream
+        )
+
+    raw = torch.empty(n, dtype=torch.int32, device="cuda")
+    args = (
+        cutlass.Float32(x0),
+        cutlass.Float32(x1),
+        cute_tbe._ptr(raw, 4),
+        cutlass.Int32(n),
+    )
+    cute.compile(launch, *args, cute_tbe._stream())(*args, cute_tbe._stream())
+    torch.cuda.synchronize()
+    h = raw.view(torch.float16).view(n, 2)
+    return h[:, 0].float(), h[:, 1].float()
+
+
 @unittest.skipIf(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
     "needs a Blackwell GPU",
@@ -230,6 +276,22 @@ class CuteTbeStochasticRoundingTest(unittest.TestCase):
                 # Every draw is one of the two fp16 neighbours of x.
                 self.assertTrue(((got == lo.float()) | (got == hi.float())).all())
                 # Mean within 6 standard errors of x (exact fp16 values: no noise).
+                ulp = abs(hi.float() - lo.float()).item()
+                p = abs(x - lo.item()) / ulp if ulp else 0.0
+                tol = 6 * ulp * (p * (1 - p) / n) ** 0.5 + 1e-12
+                self.assertLess(abs(got.double().mean().item() - x), tol)
+
+    def test_unbiased_packed(self):
+        n = 1 << 22
+        x0 = 1.0 + 0.3 * 2**-10
+        x1 = -(0.5 + 0.7 * 2**-11)
+        g0, g1 = _round_stochastically_pair(x0, x1, n)
+        for label, x, got in (("lo", x0, g0), ("hi", x1, g1)):
+            with self.subTest(half=label, x=x):
+                lo = torch.tensor(x).half()
+                inf = float("inf") if x > lo.item() else float("-inf")
+                hi = torch.nextafter(lo, torch.tensor(inf).half())
+                self.assertTrue(((got == lo.float()) | (got == hi.float())).all())
                 ulp = abs(hi.float() - lo.float()).item()
                 p = abs(x - lo.item()) / ulp if ulp else 0.0
                 tol = 6 * ulp * (p * (1 - p) / n) ** 0.5 + 1e-12
