@@ -3339,6 +3339,9 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
             lengths.record_stream(stream)
         if offsets is not None:
             offsets.record_stream(stream)
+        inverse_indices = self._inverse_indices
+        if inverse_indices is not None and inverse_indices[1].device == stream.device:
+            inverse_indices[1].record_stream(stream)
 
     def to(
         self,
