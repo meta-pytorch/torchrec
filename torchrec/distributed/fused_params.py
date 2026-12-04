@@ -30,6 +30,10 @@ FUSED_PARAM_ENABLE_FS_2D_ASYNC_ALLGATHER: str = (
 FUSED_PARAM_LENGTHS_TO_OFFSETS_LOOKUP: str = "__register_lengths_to_offsets_lookup"
 FUSED_PARAM_IS_DEVICE_RO: str = "__register_is_device_ro"
 FUSED_PARAM_USE_CPU_KJT_FOR_FX_TRACING: str = "__use_cpu_kjt_for_fx_tracing"
+# Longest bag the quantized nobag lookup keeps before re-cutting it into more bags
+# (see `_split_long_nobag_bags`). 0 or unset keeps the offsets as they are. This is
+# consumed by QuantBatchedEmbedding and must not reach TBE kernels.
+FUSED_PARAM_NOBAG_MAX_BAG_LEN: str = "__nobag_max_bag_len"
 
 # Concatenate checkpoint shards into host memory during state-dict loading. This
 # is consumed by ShardedEmbeddingBagCollection and must not reach TBE kernels.
@@ -130,6 +134,12 @@ def is_fused_param_use_cpu_kjt_for_fx_tracing(
     )
 
 
+def fused_param_nobag_max_bag_len(fused_params: Optional[Dict[str, Any]]) -> int:
+    if not fused_params:
+        return 0
+    return int(fused_params.get(FUSED_PARAM_NOBAG_MAX_BAG_LEN, 0))
+
+
 def is_fused_param_quant_state_dict_split_scale_bias(
     fused_params: Optional[Dict[str, Any]],
 ) -> bool:
@@ -164,6 +174,8 @@ def tbe_fused_params(
         fused_params_for_tbe.pop(FUSED_PARAM_IS_DEVICE_RO)
     if FUSED_PARAM_USE_CPU_KJT_FOR_FX_TRACING in fused_params_for_tbe:
         fused_params_for_tbe.pop(FUSED_PARAM_USE_CPU_KJT_FOR_FX_TRACING)
+    if FUSED_PARAM_NOBAG_MAX_BAG_LEN in fused_params_for_tbe:
+        fused_params_for_tbe.pop(FUSED_PARAM_NOBAG_MAX_BAG_LEN)
     if FUSED_PARAM_SSD_TABLE_LIST in fused_params_for_tbe:
         fused_params_for_tbe.pop(FUSED_PARAM_SSD_TABLE_LIST)
 
