@@ -8,13 +8,14 @@
 # pyre-strict
 
 import unittest
+from datetime import timedelta
 from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type
 from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 from fbgemm_gpu.split_embedding_configs import EmbOptimType
-from hypothesis import assume, given, settings, strategies as st, Verbosity
+from hypothesis import assume, example, given, settings, strategies as st, Verbosity
 from torchrec.distributed.embedding_lookup import GroupedPooledEmbeddingsLookup
 from torchrec.distributed.embedding_types import EmbeddingComputeKernel
 from torchrec.distributed.embeddingbag import EmbeddingBagCollectionSharder
@@ -53,6 +54,15 @@ def sharding_single_rank_test_concat_vbe_merge(*args, **kwargs):
         _concat_forward_with_vbe_merging,
     ):
         return sharding_single_rank_test(*args, **kwargs)
+
+
+def _sharding_single_rank_test_with_nccl_timeout(**kwargs: Any) -> None:
+    # Bound both WORLD and newly created subgroups below TPX's 600s deadline.
+    with patch(
+        "torch.distributed.distributed_c10d.default_pg_nccl_timeout",
+        timedelta(seconds=180),
+    ):
+        sharding_single_rank_test(**kwargs)
 
 
 class ModelParallelTestShared(MultiProcessTestBase):
@@ -831,6 +841,13 @@ class _ModelParallelBase(ModelParallelTestShared):
         ),
         pooling=st.sampled_from([PoolingType.SUM, PoolingType.MEAN]),
     )
+    @example(
+        sharder_type=SharderType.EMBEDDING_BAG_COLLECTION.value,
+        kernel_type=EmbeddingComputeKernel.FUSED.value,
+        qcomms_config=None,
+        apply_optimizer_in_backward_config=None,
+        pooling=PoolingType.SUM,
+    )
     @settings(verbosity=Verbosity.verbose, max_examples=1, deadline=None)
     def test_sharding_grid_8gpu(
         self,
@@ -856,6 +873,7 @@ class _ModelParallelBase(ModelParallelTestShared):
             world_size=8,
             local_size=2,
             backend=self.backend,
+            test_callable=_sharding_single_rank_test_with_nccl_timeout,
             qcomms_config=qcomms_config,
             constraints={
                 "table_0": ParameterConstraints(
