@@ -121,8 +121,10 @@ from torchrec.distributed.train_pipeline.types import PipelineState
 from torchrec.distributed.train_pipeline.utils import (
     _batch_tensor_size,
     _clear_input_dist_tensors,
+    _fuse_input_dist_splits,
     _override_input_dist_forwards,
     _pipeline_detach_model,
+    _prep_input_dist,
     _rewrite_model,
     _start_data_dist,
     _start_embedding_lookup,
@@ -1471,22 +1473,33 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         if batch is None:
             return
         with record_function(f"## start_sparse_data_dist {context.index} ##"):
-            # pyrefly: ignore [bad-argument-type]
-            with self._stream_context(self._data_dist_stream):
-                _wait_for_batch(
-                    batch,
-                    self._memcpy_stream,
-                    record_stream=not self._skip_batch_record_stream,
-                    context=context,
-                )
+            self._prep_sparse_data_dist(batch, context)
+            # Runs after the postproc context is restored: the splits all-to-all does not read it.
+            self._issue_input_dist_splits(context)
 
-                # Temporarily set context for next iter to populate cache
-                with use_context_for_postprocs(self._pipelined_postprocs, context):
-                    _start_data_dist(
-                        self._pipelined_modules,
-                        batch,
-                        context=context,
-                    )
+    def _prep_sparse_data_dist(self, batch: In, context: TrainPipelineContext) -> None:
+        """
+        The part of `start_sparse_data_dist` before the splits all-to-all: waits for the
+        batch's copy and runs each pipelined module's input_dist on the data_dist stream.
+        """
+        # pyrefly: ignore [bad-argument-type]
+        with self._stream_context(self._data_dist_stream):
+            _wait_for_batch(
+                batch,
+                self._memcpy_stream,
+                record_stream=not self._skip_batch_record_stream,
+                context=context,
+            )
+
+            # Temporarily set context for next iter to populate cache
+            with use_context_for_postprocs(self._pipelined_postprocs, context):
+                _prep_input_dist(self._pipelined_modules, batch, context)
+
+    def _issue_input_dist_splits(self, context: TrainPipelineContext) -> None:
+        """Issues the fused splits all-to-all for the requests `_prep_sparse_data_dist` built."""
+        # pyrefly: ignore [bad-argument-type]
+        with self._stream_context(self._data_dist_stream):
+            _fuse_input_dist_splits(context)
 
     @EventLoggingHandler.event_logger(
         TorchrecComponent.TRAIN_PIPELINE, n=1000, add_wait_counter=True
