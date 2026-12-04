@@ -2135,6 +2135,33 @@ class TestTopologyCreatedByFactory(unittest.TestCase):
 class TestTopologyFactory(unittest.TestCase):
     """Tests for TopologyFactory.create_topology method."""
 
+    @patch.dict("os.environ", {"TORCHREC_PLANNER_HBM_CAP_BYTES": str(40 << 30)})
+    def test_cuda_planning_budget_is_independent_of_slice_capacity(self) -> None:
+        for size_gib in (5, 40):
+            with self.subTest(size_gib=size_gib):
+                topology = TopologyFactory.create_topology(
+                    trainer_config=TrainerConfig(world_size=1, local_world_size=1),
+                    hardware_config=HardwareConfig(hbm_cap_bytes=size_gib << 30),
+                    kernel_config=KernelConfig(compute_device="cuda"),
+                )
+                self.assertEqual(topology.devices[0].storage.hbm, 40 << 30)
+
+        custom = CustomTopologyData(data={"hbm_cap": [123]}, world_size=1)
+        self.assertEqual(
+            Topology(1, "cuda", custom_topology_data=custom).devices[0].storage.hbm, 123
+        )
+        self.assertEqual(Topology(1, "mtia", hbm_cap=456).devices[0].storage.hbm, 456)
+
+    def test_invalid_cuda_planning_budget(self) -> None:
+        for value in ("", "invalid", "-1", "0"):
+            with self.subTest(value=value), patch.dict(
+                "os.environ", {"TORCHREC_PLANNER_HBM_CAP_BYTES": value}
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "TORCHREC_PLANNER_HBM_CAP_BYTES"
+                ):
+                    Topology(1, "cuda")
+
     def test_topology_creation_basics(self) -> None:
         """Test basic topology creation scenarios."""
         with self.subTest("create_topology_basic"):

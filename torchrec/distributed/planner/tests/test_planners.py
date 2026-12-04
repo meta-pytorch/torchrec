@@ -191,6 +191,29 @@ class TestEmbeddingShardingPlanner(unittest.TestCase):
 
         self.assertEqual(sorted(expected_ranks), sorted(ranks))
 
+    def test_reuse_planning_budget_on_smaller_device(self) -> None:
+        table = EmbeddingBagConfig(
+            name="t", num_embeddings=100, embedding_dim=64, feature_names=["f"]
+        )
+        model = TestSparseNN(tables=[table], sparse_device=torch.device("meta"))
+
+        def plan(hbm_cap: int) -> ShardingPlan:
+            planner = EmbeddingShardingPlanner(
+                topology=Topology(1, "cuda", hbm_cap=hbm_cap),
+                storage_reservation=FixedAbsoluteStorageReservation.from_gb(6),
+            )
+            return planner.plan(
+                module=model, sharders=[cast(ModuleSharder[nn.Module], TWvsRWSharder())]
+            )
+
+        reference = plan(40 << 30)
+        with self.assertRaises(PlannerError):
+            plan(5 << 30)
+        with patch.dict(
+            "os.environ", {"TORCHREC_PLANNER_HBM_CAP_BYTES": str(40 << 30)}
+        ):
+            self.assertEqual(plan(5 << 30), reference)
+
     def test_never_fit(self) -> None:
         tables = [
             EmbeddingBagConfig(

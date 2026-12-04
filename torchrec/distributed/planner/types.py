@@ -10,6 +10,7 @@ import abc
 import hashlib
 import logging
 import math
+import os
 import uuid
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -986,6 +987,10 @@ class TopologyFactory:
 class Topology:
     """
     Representation of a network of devices in a cluster.
+
+    On CUDA, TORCHREC_PLANNER_HBM_CAP_BYTES overrides the scalar HBM
+    capacity before reservations. Per-rank capacities in custom_topology_data
+    take precedence. The value is a planning budget in bytes.
     """
 
     def __init__(
@@ -1031,6 +1036,15 @@ class Topology:
 
         self._compute_device = compute_device
         self._world_size = world_size
+
+        if compute_device == "cuda":
+            override = os.getenv("TORCHREC_PLANNER_HBM_CAP_BYTES")
+            if override is not None:
+                hbm_cap = int(override) if override.isdecimal() else 0
+                if hbm_cap <= 0:
+                    raise ValueError(
+                        "TORCHREC_PLANNER_HBM_CAP_BYTES must be a positive integer"
+                    )
 
         hbm_per_device = [0] * world_size
         if self._compute_device in ["cuda", "mtia", "tpu"]:
