@@ -27,7 +27,7 @@ from torchrec.experimental.torch_tpu.modules.embedding_modules import (
     TPUEmbeddingBagUnfused,
 )
 from torchrec.experimental.torch_tpu.pallas import ops  # noqa: F401
-from torchrec.experimental.torch_tpu.pallas.tests.test_utils import parameterized_device
+from torchrec.experimental.torch_tpu.pallas.tests.utils import parameterized_device
 from torchrec.modules.embedding_configs import DataType, EmbeddingBagConfig, PoolingType
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
