@@ -6,8 +6,9 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import itertools
 import unittest
-from typing import Any, cast, Dict
+from typing import Any, cast, Dict, List
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -23,6 +24,8 @@ from torchrec.distributed.fused_params import (
     FUSED_PARAM_ENABLE_FS_2D_ASYNC_ALLGATHER,
     fused_param_enable_fs_2d_async_allgather,
     FUSED_PARAM_IS_DEVICE_RO,
+    FUSED_PARAM_NOBAG_MAX_BAG_LEN,
+    fused_param_nobag_max_bag_len,
     FUSED_PARAM_USE_CPU_KJT_FOR_FX_TRACING,
     is_fused_param_device_ro,
     is_fused_param_use_cpu_kjt_for_fx_tracing,
@@ -422,3 +425,128 @@ class KVZCHVirtualTableUnwrapTest(unittest.TestCase):
             qek.QuantBatchedEmbedding(
                 config(True, virtual=False), device=torch.device("cpu"), shard_index=0
             )
+
+
+class NobagBagSplitTest(unittest.TestCase):
+    def _offsets(self, lengths: List[int]) -> torch.Tensor:
+        return torch.tensor(
+            [0] + list(itertools.accumulate(lengths)), dtype=torch.int32
+        )
+
+    def _bags(self, indices: torch.Tensor, offsets: torch.Tensor) -> List[torch.Tensor]:
+        return [
+            indices[int(offsets[i]) : int(offsets[i + 1])]
+            for i in range(offsets.numel() - 1)
+        ]
+
+    def test_cap_is_off_unless_fused_params_set_it(self) -> None:
+        self.assertEqual(0, fused_param_nobag_max_bag_len(None))
+        self.assertEqual(0, fused_param_nobag_max_bag_len({}))
+        self.assertEqual(0, fused_param_nobag_max_bag_len({"output_dtype": object()}))
+        self.assertEqual(
+            0, fused_param_nobag_max_bag_len({FUSED_PARAM_NOBAG_MAX_BAG_LEN: 0})
+        )
+        self.assertEqual(
+            128, fused_param_nobag_max_bag_len({FUSED_PARAM_NOBAG_MAX_BAG_LEN: 128})
+        )
+
+    def test_cap_fused_param_is_internal_to_torchrec(self) -> None:
+        fused_params: Dict[str, Any] = {
+            FUSED_PARAM_NOBAG_MAX_BAG_LEN: 128,
+            "output_dtype": object(),
+        }
+
+        filtered_params = tbe_fused_params(fused_params)
+
+        self.assertIsNotNone(filtered_params)
+        self.assertNotIn(FUSED_PARAM_NOBAG_MAX_BAG_LEN, filtered_params)
+        self.assertIn("output_dtype", filtered_params)
+        # The caller's dict is not changed, so the cap still reaches the kernel.
+        self.assertIn(FUSED_PARAM_NOBAG_MAX_BAG_LEN, fused_params)
+
+    def test_cpu_runtime_keeps_the_cap_off(self) -> None:
+        shard = ShardMetadata(
+            shard_offsets=[0, 0], shard_sizes=[16, 8], placement="rank:0/cpu"
+        )
+        table = ShardedEmbeddingTable(
+            num_embeddings=16,
+            embedding_dim=8,
+            name="cu",
+            feature_names=["cu"],
+            data_type=DataType.INT8,
+            pooling=PoolingType.NONE,
+            compute_kernel=EmbeddingComputeKernel.QUANT,
+            local_rows=16,
+            local_cols=8,
+            local_metadata=shard,
+            global_metadata=ShardedTensorMetadata([shard], torch.Size([16, 8])),
+        )
+        config = GroupedEmbeddingConfig(
+            data_type=DataType.INT8,
+            pooling=PoolingType.NONE,
+            is_weighted=False,
+            has_feature_processor=False,
+            compute_kernel=EmbeddingComputeKernel.QUANT,
+            embedding_tables=[table],
+        )
+
+        module = qek.QuantBatchedEmbedding(
+            config,
+            fused_params={FUSED_PARAM_NOBAG_MAX_BAG_LEN: 128},
+            device=torch.device("cpu"),
+            shard_index=0,
+        )
+
+        self.assertEqual(0, module._nobag_max_bag_len)
+
+    def test_offsets_are_unchanged_when_there_are_enough_bags(self) -> None:
+        # 2 features x 4 bags and 8 indices: ceil(8 / 4) = 2 <= 4 bags per feature.
+        offsets = self._offsets([1] * 8)
+        indices = torch.arange(8, dtype=torch.int32)
+
+        result = qek._split_long_nobag_bags(indices, offsets, 2, 4)
+
+        self.assertIs(offsets, result)
+
+    def test_malformed_offsets_are_left_alone(self) -> None:
+        # 3 bags cannot be shared by 2 features, and 0 features has no bags.
+        offsets = self._offsets([300, 0, 5])
+        indices = torch.arange(305, dtype=torch.int32)
+
+        self.assertIs(offsets, qek._split_long_nobag_bags(indices, offsets, 2, 128))
+        self.assertIs(offsets, qek._split_long_nobag_bags(indices, offsets, 0, 128))
+
+    def test_split_keeps_feature_ranges_dtype_and_row_order(self) -> None:
+        # 3 features x 2 bags: one long bag, one empty feature, one short feature.
+        offsets = self._offsets([300, 0, 0, 0, 1, 1])
+        indices = torch.arange(302, dtype=torch.int32)
+
+        result = qek._split_long_nobag_bags(indices, offsets, 3, 128)
+
+        # ceil(302 / 128) = 3 bags per feature, 9 bags in total.
+        self.assertEqual(10, result.numel())
+        self.assertEqual(torch.int32, result.dtype)
+        self.assertEqual([0, 300, 300, 302], result[::3].tolist())
+        self.assertEqual(offsets[::2].tolist(), result[::3].tolist())
+        bag_lengths = (result[1:] - result[:-1]).tolist()
+        self.assertTrue(all(0 <= length <= 128 for length in bag_lengths))
+        self.assertTrue(torch.equal(indices, torch.cat(self._bags(indices, result))))
+
+    def test_unwrap_kjt_splits_only_with_a_positive_cap(self) -> None:
+        kjt = KeyedJaggedTensor.from_lengths_sync(
+            keys=["f0", "f1"],
+            values=torch.arange(300),
+            lengths=torch.tensor([300, 0, 0, 0]),
+        )
+
+        indices, offsets, _ = qek._unwrap_kjt(kjt)
+        _, zero_cap_offsets, _ = qek._unwrap_kjt(kjt, 0)
+        capped_indices, capped_offsets, _ = qek._unwrap_kjt(kjt, 128)
+
+        self.assertEqual([0, 300, 300, 300, 300], offsets.tolist())
+        self.assertEqual(offsets.tolist(), zero_cap_offsets.tolist())
+        self.assertTrue(torch.equal(indices, capped_indices))
+        self.assertEqual(torch.int32, capped_offsets.dtype)
+        # ceil(300 / 128) = 3 bags per feature.
+        self.assertEqual(7, capped_offsets.numel())
+        self.assertEqual([0, 300, 300], capped_offsets[::3].tolist())

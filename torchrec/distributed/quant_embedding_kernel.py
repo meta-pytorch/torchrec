@@ -35,6 +35,7 @@ from torchrec.distributed.embedding_types import (
 from torchrec.distributed.fused_params import (
     fused_param_bounds_check_mode,
     fused_param_lengths_to_offsets_lookup,
+    fused_param_nobag_max_bag_len,
     is_fused_param_device_ro,
     is_fused_param_quant_state_dict_split_scale_bias,
     is_fused_param_register_tbe,
@@ -197,13 +198,52 @@ def _get_runtime_device(
         )
 
 
+def _split_long_nobag_bags(
+    indices: torch.Tensor,
+    offsets: torch.Tensor,
+    num_features: int,
+    max_bag_len: int,
+) -> torch.Tensor:
+    # The nobag TBE kernel runs one warp per bag, so a long bag is looked up
+    # serially. It writes each row to output position `offsets[t * B + b] + l`,
+    # i.e. the index's global position, so re-cutting every feature's index range
+    # into more bags keeps the output. Every feature gets the same number of bags,
+    # sized from the total index count (the most one feature can hold) so that no
+    # host sync is needed. When many features hold short bags this multiplies the
+    # number of bags by up to num_features, so enable it only for long sequences.
+    if num_features == 0:
+        return offsets
+    num_bags = (offsets.numel() - 1) // num_features
+    if num_bags == 0 or num_bags * num_features != offsets.numel() - 1:
+        return offsets
+    new_num_bags = (indices.numel() + max_bag_len - 1) // max_bag_len
+    if new_num_bags <= num_bags:
+        return offsets
+    bounds = offsets[::num_bags].long()
+    starts = bounds[:-1]
+    counts = bounds[1:] - starts
+    bag = torch.arange(new_num_bags, device=offsets.device, dtype=torch.long)
+    split = starts.unsqueeze(1) + torch.div(
+        bag.unsqueeze(0) * counts.unsqueeze(1), new_num_bags, rounding_mode="floor"
+    )
+    return torch.cat([split.flatten(), bounds[-1:]]).to(offsets.dtype)
+
+
+# The split lives inside _unwrap_kjt, not in a new node or TBE subclass, because
+# graph passes downstream of this module tag the remote net and pick FX leaves by
+# this function and by exact TBE class names.
 @torch.fx.wrap
 def _unwrap_kjt(
     features: KeyedJaggedTensor,
+    nobag_max_bag_len: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     # Here it should always follow cuda path, runtime device cannot be meta
     indices = features.values()
     offsets = features.offsets()
+    if nobag_max_bag_len > 0:
+        offsets = _split_long_nobag_bags(
+            indices, offsets, len(features.keys()), nobag_max_bag_len
+        )
     return (
         indices.int(),  # currently only support int32 indices
         offsets.int(),
@@ -631,6 +671,11 @@ class QuantBatchedEmbedding(
         )
         # 16 for CUDA, 1 for others like CPU and MTIA.
         self._tbe_row_alignment: int = 16 if self._runtime_device.type == "cuda" else 1
+        self._nobag_max_bag_len: int = (
+            fused_param_nobag_max_bag_len(fused_params)
+            if self._runtime_device.type == "cuda" and not is_virtual_table
+            else 0
+        )
         embedding_clazz = (
             _kv_zch_gpu_bucket_wise_tbe_class()
             if self._is_kv_zch_gpu_bucket_wise
@@ -748,7 +793,9 @@ class QuantBatchedEmbedding(
             )
             values, offsets, _ = cpu_unwrap(features, weighted=self._config.is_weighted)
         else:
-            values, offsets, _ = _unwrap_kjt(features)
+            values, offsets, _ = _unwrap_kjt(
+                features, getattr(self, "_nobag_max_bag_len", 0)
+            )
 
         if self._emb_module_registered:
             return self.emb_module(
