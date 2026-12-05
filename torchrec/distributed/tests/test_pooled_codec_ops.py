@@ -15,6 +15,7 @@ import torch.distributed as dist
 from fbgemm_gpu.permute_pooled_embedding_modules_split import (
     PermutePooledEmbeddingsSplit,
 )
+from torchrec.distributed import comm_ops
 from torchrec.distributed.comm_ops import (
     _apply_column_permute,
     _column_permute_map,
@@ -22,7 +23,10 @@ from torchrec.distributed.comm_ops import (
     alltoall_pooled,
     PooledAllToAllLayout,
 )
-from torchrec.distributed.dist_data import PooledEmbeddingsAllToAll
+from torchrec.distributed.dist_data import (
+    PooledEmbeddingsAllToAll,
+    VariableBatchPooledEmbeddingsAllToAll,
+)
 from torchrec.distributed.test_utils.multi_process import MultiProcessTestBase
 from torchrec.distributed.types import QuantizedCommCodecs
 from torchrec.distributed.utils import none_throws
@@ -110,6 +114,14 @@ class _FusingFp32Codec(_Fp32Codec):
             ]
         )
 
+    def decode_divided(
+        self, received: torch.Tensor, ctx: Any, divisor: int
+    ) -> Optional[torch.Tensor]:
+        self.calls["decode_divided"] += 1
+        if self._decline:
+            return None
+        return received.clone().div_(divisor)
+
 
 def _inputs(rank: int) -> torch.Tensor:
     """Rank ``rank``'s pooled embeddings for the global batch, [2 * B, D_rank]."""
@@ -176,6 +188,7 @@ class PooledCodecOpsTest(MultiProcessTestBase):
         assert fusing.calls == {
             "decode_pooled": 1,
             "encode_pooled_grad": 1,
+            "decode_divided": 1,
         }, fusing.calls
 
         # Every op declines: the caller's separate ops, including the column
@@ -200,6 +213,18 @@ class PooledCodecOpsTest(MultiProcessTestBase):
             actual_sum = _run_a2a(pg, rank, codec, permute, sum_grad=True)
             for actual, ref in zip(actual_sum, expected_sum):
                 assert torch.equal(actual, ref), (actual, ref)
+
+        # Without the gradient division there is nothing for `decode_divided`.
+        comm_ops.set_gradient_division(False)
+        try:
+            expected_undivided = _run_a2a(pg, rank, _Fp32Codec(), permute)
+            undivided_codec = _FusingFp32Codec()
+            undivided = _run_a2a(pg, rank, undivided_codec, permute)
+        finally:
+            comm_ops.set_gradient_division(True)
+        for actual, ref in zip(undivided, expected_undivided):
+            assert torch.equal(actual, ref), (actual, ref)
+        assert "decode_divided" not in undivided_codec.calls, undivided_codec.calls
 
         dist.destroy_process_group()
 
@@ -295,6 +320,47 @@ class PooledCodecOpsTest(MultiProcessTestBase):
 
     def test_codec_ops_without_column_permute(self) -> None:
         self._run_multi_process_test(callable=self._run, world_size=2, permute=False)
+
+
+def _run_variable_batch_a2a(
+    pg: dist.ProcessGroup, rank: int, codec: _Fp32Codec
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Output and input gradient of a variable-batch pooled all-to-all: rank 0 owns
+    feature 0 (dim 2), rank 1 features 1 and 2 (dim 3)."""
+    a2a = VariableBatchPooledEmbeddingsAllToAll(
+        pg=pg,
+        emb_dim_per_rank_per_feature=[[2], [3, 3]],
+        # pyrefly: ignore[bad-argument-type]
+        codecs=QuantizedCommCodecs(forward=codec, backward=codec),
+    )
+    batch_size_per_rank_per_feature = [[[2], [1]], [[1, 3], [2, 2]]][rank]
+    batch_size_per_feature_pre_a2a = [[2, 1, 3], [1, 2, 2]][rank]
+    generator = torch.Generator().manual_seed(rank)
+    local_embs = torch.randn([6, 24][rank], generator=generator).requires_grad_(True)
+    output = a2a(
+        local_embs, batch_size_per_rank_per_feature, batch_size_per_feature_pre_a2a
+    ).wait()
+    output.backward(torch.arange(output.numel(), dtype=torch.float32))
+    return output.detach(), _grad(local_embs)
+
+
+class VariableBatchDecodeDividedTest(MultiProcessTestBase):
+    @classmethod
+    def _run(cls, rank: int, world_size: int) -> None:
+        dist.init_process_group(rank=rank, world_size=world_size, backend="gloo")
+        pg = dist.group.WORLD
+        assert pg is not None
+        expected = _run_variable_batch_a2a(pg, rank, _Fp32Codec())
+        for decline in (False, True):
+            fusing = _FusingFp32Codec(decline=decline)
+            actual = _run_variable_batch_a2a(pg, rank, fusing)
+            for a, e in zip(actual, expected):
+                assert torch.equal(a, e), (decline, a, e)
+            assert fusing.calls == {"decode_divided": 1}, fusing.calls
+        dist.destroy_process_group()
+
+    def test_decode_divided(self) -> None:
+        self._run_multi_process_test(callable=self._run, world_size=2)
 
 
 class ColumnPermuteTest(unittest.TestCase):
