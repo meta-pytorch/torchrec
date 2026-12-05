@@ -845,6 +845,7 @@ class ShardedMCEmbeddingCollectionParallelTest(MultiProcessTestBase):
             backend=backend,
         )
 
+    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @given(backend=st.sampled_from(["nccl"]))
     @settings(deadline=None)
     def test_sharding_zch_uneven_buckets_per_rank(self, backend: str) -> None:
