@@ -191,6 +191,15 @@ def _list_to_device(
     return _pin_and_move(torch.tensor(data, device="cpu", dtype=dtype), device)
 
 
+KJT_DEVICE_INPUT_SPLITS_ENV: str = "TORCHREC_KJT_DEVICE_INPUT_SPLITS"
+
+
+def _kjt_device_input_splits_enabled() -> bool:
+    """TORCHREC_KJT_DEVICE_INPUT_SPLITS=1: see `_get_kjt_input_split_tensors`.
+    Default off."""
+    return os.environ.get(KJT_DEVICE_INPUT_SPLITS_ENV, "0") == "1"
+
+
 def _safe_tolist_2d(tensor: torch.Tensor) -> List[List[int]]:
     """2D analog of _safe_tolist. Avoids the device-wide sync from .tolist().
 
@@ -656,6 +665,8 @@ class SplitsAllToAllAwaitable(Awaitable[List[List[int]]]):
         self._collective_tag = collective_tag
         self._collective_tag_parts = collective_tag_parts
         self._num_original_tensors = len(input_tensors)
+        self._input_list: Optional[List[List[int]]] = None
+        self._wait_complete: bool = False
 
         # Append tag tensor for collective mismatch validation.
         # Requires non-empty input_tensors to inherit device/dtype.
@@ -890,12 +901,29 @@ class SplitsAllToAllAwaitable(Awaitable[List[List[int]]]):
                 input_last_row=input_list[-1] if input_list else None,
             )
 
+        self._input_list = input_list or None
+        self._wait_complete = True
+
         if not torch.jit.is_scripting() and is_torchdynamo_compiling():
             for i in range(len(ret)):
                 for j in range(len(ret[i])):
                     torch._check_is_size(ret[i][j])
 
         return ret
+
+    def input_list(self) -> List[List[int]]:
+        """
+        The input splits as host lists, one per input tensor (without the tag).
+        Reads the input back from the device unless `wait()` already did; only
+        valid after `wait()`.
+        """
+        if not self._wait_complete:
+            raise RuntimeError("wait() must complete before reading input splits")
+        if self._input_list is None:
+            self._input_list = _safe_tolist_2d(
+                self._input_tensor.view(self.num_workers, -1).T
+            )[: self._num_original_tensors]
+        return self._input_list
 
 
 class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
@@ -1154,6 +1182,10 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         keys (List[str]): KJT keys after AlltoAll.
         device (torch.device): device on which buffers will be allocated.
         stagger (int): stagger value to apply to recat tensor.
+        input_split_tensors (Optional[List[torch.Tensor]]): the input splits as
+            device tensors (see `_get_kjt_input_split_tensors`), used instead of
+            `tensor_splits`, which must then be empty; the host input splits are
+            read back after the splits AlltoAll.
     """
 
     def __init__(
@@ -1167,6 +1199,7 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         keys: List[str],
         device: torch.device,
         stagger: int,
+        input_split_tensors: Optional[List[torch.Tensor]] = None,
     ) -> None:
         super().__init__()
         self._workers: int = pg.size()
@@ -1179,6 +1212,7 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         self._input_tensors = input_tensors
         self._keys = keys
         self._stagger = stagger
+        self._input_splits_are_tensors: bool = input_split_tensors is not None
         self._output_splits: List[List[int]] = self._input_splits
         self._stride_per_rank: Optional[List[int]] = (
             None
@@ -1202,9 +1236,11 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         if self._workers == 1:
             return
 
-        input_tensors = [
-            _list_to_device(splits, device) for splits in self._input_splits
-        ]
+        input_tensors = (
+            [_list_to_device(splits, device) for splits in self._input_splits]
+            if input_split_tensors is None
+            else list(input_split_tensors)
+        )
         if not self._input.variable_stride_per_key():
             input_tensors.append(
                 _list_to_device([input.stride()] * self._workers, device)
@@ -1264,6 +1300,9 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
 
         if self._workers > 1:
             output_list = self._splits_awaitable.wait()
+            if self._input_splits_are_tensors:
+                # Device input splits imply a fixed stride: drop the stride row.
+                self._input_splits = self._splits_awaitable.input_list()[:-1]
             if self._input.variable_stride_per_key():
                 self._output_splits = output_list
             else:
@@ -1309,6 +1348,53 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
             stagger=self._stagger,
             stride_per_rank=self._stride_per_rank,
         )
+
+
+def _get_kjt_input_split_tensors(
+    input: KeyedJaggedTensor,
+    splits: List[int],
+) -> Optional[List[torch.Tensor]]:
+    """
+    With TORCHREC_KJT_DEVICE_INPUT_SPLITS=1, returns the KJT AlltoAll input splits
+    that `input.dist_splits(splits)` would return, as tensors on `input`'s device,
+    so building them needs no `length_per_key()` device-to-host sync. Returns None
+    when the flag is off, while compiling, for variable stride per key, for fewer
+    than two splits, for lengths that are not integers or for lengths whose size is
+    not `sum(splits) * stride`; callers then use `dist_splits`.
+
+    Consumers of the input splits as host lists get them only after the splits
+    AlltoAll completes (`SplitsAllToAllAwaitable.input_list`).
+    """
+    if (
+        not _kjt_device_input_splits_enabled()
+        or is_torchdynamo_compiling()
+        or input.variable_stride_per_key()
+        or len(splits) <= 1
+        or any(split < 0 for split in splits)
+    ):
+        return None
+
+    lengths = input.lengths()
+    if (
+        lengths.dtype not in (torch.int32, torch.int64)
+        or lengths.numel() != sum(splits) * input.stride()
+    ):
+        return None
+    key_splits = (
+        torch.full((len(splits),), splits[0], dtype=torch.int64, device=lengths.device)
+        if all(split == splits[0] for split in splits)
+        else _pin_and_move(torch.tensor(splits, dtype=torch.int64), lengths.device)
+    )
+    batch_size_per_split = key_splits * input.stride()
+    length_per_split = torch.ops.fbgemm.segment_sum_csr(
+        1,
+        torch.ops.fbgemm.asynchronous_complete_cumsum(batch_size_per_split),
+        lengths,
+    )
+    tensor_splits = [batch_size_per_split, length_per_split]
+    if input.weights_or_none() is not None:
+        tensor_splits.append(length_per_split)
+    return tensor_splits
 
 
 class KJEAllToAll(nn.Module):
@@ -1512,16 +1598,22 @@ class KJTAllToAll(nn.Module):
                 self._splits_cumsum[rank] : self._splits_cumsum[rank + 1]
             ]
 
+            input_split_tensors = _get_kjt_input_split_tensors(input, self._splits)
             return KJTAllToAllSplitsAwaitable(
                 pg=self._pg,
                 input=input,
                 splits=self._splits,
                 labels=input.dist_labels(),
-                tensor_splits=input.dist_splits(self._splits),
+                tensor_splits=(
+                    input.dist_splits(self._splits)
+                    if input_split_tensors is None
+                    else []
+                ),
                 input_tensors=input.dist_tensors(),
                 keys=local_keys,
                 device=input.device(),
                 stagger=self._stagger,
+                input_split_tensors=input_split_tensors,
             )
 
 
