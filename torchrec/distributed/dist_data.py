@@ -14,6 +14,9 @@ from typing import Callable, cast, Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
+from fbgemm_gpu.permute_pooled_embedding_modules_split import (
+    PermutePooledEmbeddingsSplit,
+)
 from torch import nn
 from torch.autograd.profiler import record_function
 from torchrec.distributed._collective_tag import (
@@ -22,12 +25,16 @@ from torchrec.distributed._collective_tag import (
 )
 from torchrec.distributed.collective_utils import validate_collectives_enabled
 from torchrec.distributed.comm_ops import (
+    _column_permute_map,
+    _has_column_permute_buffers,
+    _pooled_codec_op,
     all_gather_base_pooled,
     alltoall_pooled,
     alltoall_sequence,
     AllToAllSingle,
     fold_row_permute_into_seq_decode,
     get_gradient_division,
+    get_use_sync_collectives,
     is_fake_pg,
     pg_name,
     precompute_seq_a2a_send,
@@ -1673,6 +1680,48 @@ class PooledEmbeddingsAllToAll(nn.Module):
             ),
             persistent=False,
         )
+        # (callback, device, `_column_permute_map` of the callback on the device or
+        # None) of the last `_wait_column_permute`. Not a buffer: the state dict
+        # stays the same.
+        self._column_map: Optional[
+            Tuple[nn.Module, torch.device, Optional[torch.Tensor]]
+        ] = None
+
+    def _wait_column_permute(
+        self, device: torch.device
+    ) -> Optional[Tuple[PermutePooledEmbeddingsSplit, torch.Tensor]]:
+        """
+        The leading `PermutePooledEmbeddingsSplit` callback and its column map on
+        ``device`` when the all-to-all's wait applies that callback instead of the
+        awaitable, so that a forward codec with `decode_pooled` can fuse it into
+        the decode; None otherwise.
+        """
+        codecs = self._codecs
+        if (
+            codecs is None
+            or _pooled_codec_op(codecs.forward, "decode_pooled") is None
+            or len(self._callbacks) == 0
+            or self._pg.size() == 1
+            or get_use_sync_collectives()
+            or device.type == "meta"
+        ):
+            return None
+        permute = self._callbacks[0]
+        if not isinstance(permute, PermutePooledEmbeddingsSplit):
+            return None
+        cached = self._column_map
+        if cached is None or cached[0] is not permute or cached[1] != device:
+            column_map = None
+            if _has_column_permute_buffers(permute):
+                column_map = _column_permute_map(permute, sum(self._dim_sum_per_rank))
+            cached = (
+                permute,
+                device,
+                None if column_map is None else column_map.to(device),
+            )
+            self._column_map = cached
+        column_map = cached[2]
+        return None if column_map is None else (permute, column_map)
 
     def forward(
         self,
@@ -1698,6 +1747,14 @@ class PooledEmbeddingsAllToAll(nn.Module):
             ), f"num of ranks {self._pg.size()} doesn't divide global batch size {B_global}"
             B_local = B_global // self._pg.size()
             batch_size_per_rank = [B_local] * self._pg.size()
+        callbacks = self._callbacks
+        column_permute: Optional[PermutePooledEmbeddingsSplit] = None
+        column_map: Optional[torch.Tensor] = None
+        wait_permute = self._wait_column_permute(local_embs.device)
+        if wait_permute is not None:
+            column_permute, column_map = wait_permute
+            callbacks = callbacks[1:]
+
         tensor_awaitable = alltoall_pooled(
             a2a_pooled_embs_tensor=local_embs,
             batch_size_per_rank=batch_size_per_rank,
@@ -1712,12 +1769,14 @@ class PooledEmbeddingsAllToAll(nn.Module):
             recat_dim_sum_per_rank_tensor=self._recat_dim_sum_per_rank_tensor,
             # pyrefly: ignore[bad-argument-type]
             recat_cumsum_dim_sum_per_rank_tensor=self._recat_cumsum_dim_sum_per_rank_tensor,
+            column_permute=column_permute,
+            column_map=column_map,
         )
 
         pooled_embedding_awaitable = PooledEmbeddingsAwaitable(
             tensor_awaitable=tensor_awaitable,
         )
-        pooled_embedding_awaitable.callbacks.extend(self._callbacks)
+        pooled_embedding_awaitable.callbacks.extend(callbacks)
 
         return pooled_embedding_awaitable
 
