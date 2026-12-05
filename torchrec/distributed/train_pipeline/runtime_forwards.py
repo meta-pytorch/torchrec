@@ -30,6 +30,37 @@ except ImportError:
         return False
 
 
+# Same torch package safety measure as `_check_int_overflow` above.
+try:
+    from torchrec.distributed.dist_data import _list_to_device
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.train_pipeline.import_failure._list_to_device"
+    )
+
+    def _list_to_device(  # type: ignore[misc]
+        data: List[int],
+        device: Optional[torch.device],
+        dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        return torch.tensor(data, device=device, dtype=dtype)
+
+
+# Same torch package safety measure as `_check_int_overflow` above.
+try:
+    from torchrec.distributed.dist_data import _get_kjt_input_split_tensors
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.train_pipeline.import_failure._get_kjt_input_split_tensors"
+    )
+
+    def _get_kjt_input_split_tensors(  # type: ignore[misc]
+        input: object,
+        splits: List[int],
+    ) -> Optional[List[torch.Tensor]]:
+        return None
+
+
 from torchrec.distributed.embedding_sharding import KJTSplitsAllToAllMeta
 from torchrec.distributed.model_parallel import ShardedModule
 
@@ -514,15 +545,20 @@ class KJTAllToAllForward:
             local_keys = input.keys()[
                 self._splits_cumsum[rank] : self._splits_cumsum[rank + 1]
             ]
-            input_splits = input.dist_splits(self._splits)
             device = input.values().device
-            splits_tensors = [
-                torch.tensor(splits, device=device) for splits in input_splits
-            ]
+            input_split_tensors = _get_kjt_input_split_tensors(input, self._splits)
+            input_splits = (
+                input.dist_splits(self._splits) if input_split_tensors is None else []
+            )
+            splits_tensors = (
+                [_list_to_device(splits, device) for splits in input_splits]
+                if input_split_tensors is None
+                else list(input_split_tensors)
+            )
             if not input.variable_stride_per_key():
                 input_stride = input.stride()
                 splits_tensors.append(
-                    torch.tensor([input_stride] * self._pg.size(), device=device)
+                    _list_to_device([input_stride] * self._pg.size(), device)
                 )
                 # Log corrupted input stride before it enters the
                 # AllToAll pipeline.
@@ -559,4 +595,5 @@ class KJTAllToAllForward:
                 keys=local_keys,
                 device=device,
                 stagger=self._stagger,
+                input_splits_are_tensors=input_split_tensors is not None,
             )
