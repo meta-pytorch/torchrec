@@ -11,18 +11,18 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, cast, List, Optional, Tuple, TypeVar, Union
+from typing import Any, Callable, cast, List, Optional, Tuple, TypeVar, Union
 
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives
 from fbgemm_gpu.split_embedding_configs import SparseType
-from torch import Tensor
+from torch import nn, Tensor
 from torch.autograd import Function
 from torch.autograd.profiler import record_function
 from torchrec.distributed.types import Awaitable, NoWait, QuantizedCommCodecs
 from torchrec.distributed.utils import none_throws
-from torchrec.pt2.checks import is_torchdynamo_compiling
+from torchrec.pt2.checks import is_non_strict_exporting, is_torchdynamo_compiling
 from torchrec.streamable import Multistreamable
 
 try:
@@ -180,6 +180,117 @@ def _strip_splits(tensor: Tensor, padded: List[int], splits: List[int]) -> Tenso
     return torch.cat([chunk[:s] for chunk, s in zip(tensor.split(padded), splits)])
 
 
+# Optional codec ops of the fixed-batch pooled all-to-all. A codec may implement
+# any of them; each must return exactly what the separate ops it replaces return,
+# or None to leave them to the caller:
+#
+# - forward codec, on the rank that receives the embeddings:
+#   ``decode_pooled(received, ctx, layout)``: decode, drop the padding columns of
+#   each rank's chunk, concatenate the chunks into a
+#   ``[layout.batch_size, sum(layout.dim_sum_per_rank)]`` tensor and, when
+#   ``layout.column_map`` is set, move column ``c`` to ``layout.column_map[c]``.
+# - backward codec, on the same rank:
+#   ``encode_pooled_grad(grad, ctx, layout)``: the inverse layout change of the
+#   gradient (column ``layout.column_map[c]`` back to ``c``, then the rank-major
+#   send buffer), then encode. ``grad`` can have any strides (e.g. stride 0 for the
+#   gradient of a sum).
+#
+# TorchRec calls an op only when the codec has it and no compiler or exporter is
+# tracing. Codecs without these methods (all of TorchRec's) keep today's path.
+
+
+@dataclass(frozen=True)
+class PooledAllToAllLayout:
+    """
+    Output layout of a fixed-batch pooled all-to-all on the receiving rank, for the
+    optional codec ops above.
+
+    Attributes:
+        batch_size (int): local batch size.
+        dim_sum_per_rank (Tuple[int, ...]): number of columns each rank sends,
+            without codec padding.
+        column_map (Optional[Tensor]): int32 tensor of ``sum(dim_sum_per_rank)``
+            entries, the output column of each column of the rank-ordered
+            concatenation; None keeps rank order.
+    """
+
+    batch_size: int
+    dim_sum_per_rank: Tuple[int, ...]
+    column_map: Optional[Tensor] = None
+
+
+def _pooled_codec_op(codec: Any, name: str) -> Optional[Callable[..., Any]]:
+    """
+    The optional pooled all-to-all codec op ``name`` of ``codec`` (see above), or
+    None when the codec's class does not define it or a compiler or exporter is
+    tracing. The op is looked up on the class, so a mock codec, which answers every
+    attribute, has none.
+    """
+    if (
+        getattr(type(codec), name, None) is None
+        or is_torchdynamo_compiling()
+        or is_non_strict_exporting()
+    ):
+        return None
+    return getattr(codec, name)
+
+
+# Buffers of fbgemm's `PermutePooledEmbeddingsSplit`, in the argument order of
+# `permute_pooled_embs_split`.
+_COLUMN_PERMUTE_BUFFERS: Tuple[str, ...] = (
+    "_offset_dim_list",
+    "_permute",
+    "_inv_offset_dim_list",
+    "_inv_permute",
+)
+
+
+def _has_column_permute_buffers(module: nn.Module) -> bool:
+    """Whether ``module`` (a `PermutePooledEmbeddingsSplit`) has the buffers the
+    wait of `alltoall_pooled` needs to apply it."""
+    buffers = dict(module.named_buffers(recurse=False))
+    return all(name in buffers for name in _COLUMN_PERMUTE_BUFFERS)
+
+
+def _column_permute_map(permute: nn.Module, width: int) -> Optional[Tensor]:
+    """
+    The output column of every input column of a `PermutePooledEmbeddingsSplit`
+    (output block ``i`` is input block ``permute._permute[i]``), as an int32 tensor
+    on the module's device; None unless the module permutes all of its blocks and
+    they are ``width`` columns. Reads the module's buffers on the host.
+    """
+    offsets = permute.get_buffer("_offset_dim_list")
+    bounds = offsets.tolist()
+    dims = [end - start for start, end in zip(bounds[:-1], bounds[1:])]
+    order = permute.get_buffer("_permute").tolist()
+    if sorted(order) != list(range(len(dims))) or sum(dims) != width:
+        return None
+    out_offsets = [0] * len(dims)
+    offset = 0
+    for block in order:
+        out_offsets[block] = offset
+        offset += dims[block]
+    columns = [o + j for o, d in zip(out_offsets, dims) for j in range(d)]
+    return torch.tensor(columns, dtype=torch.int32, device=offsets.device)
+
+
+def _apply_column_permute(
+    permute: nn.Module, tensor: Tensor, inverse: bool = False
+) -> Tensor:
+    """`PermutePooledEmbeddingsSplit` (``inverse``: its backward) without autograd:
+    the op its autograd function runs in each direction."""
+    offsets, order, inv_offsets, inv_order = (
+        permute.get_buffer(name).to(tensor.device) for name in _COLUMN_PERMUTE_BUFFERS
+    )
+    if inverse:
+        return torch.ops.fbgemm.permute_pooled_embs_split(
+            tensor, inv_offsets, inv_order, offsets, order
+        )
+    return torch.ops.fbgemm.permute_pooled_embs_split(
+        tensor, offsets, order, inv_offsets, inv_order
+    )
+
+
 SEQ_PERMUTE_BEFORE_DECODE_ENV = "TORCHREC_SEQ_A2A_PERMUTE_BEFORE_DECODE"
 SIDE_STREAM_OUTPUT_ENCODE_ENV = "TORCHREC_KVZCH_SIDE_STREAM_OUTPUT_ENCODE"
 SEQ_A2A_BWD_RECORD_STREAM_ENV = "TORCHREC_SEQ_A2A_BWD_RECORD_STREAM"
@@ -316,6 +427,10 @@ class All2AllPooledInfo:
             holding the *exclusive* cumulative sum of `dim_sum_per_rank`
             (`[0, d0, d0 + d1, ...]`), i.e. each rank's starting column. Note this
             differs from `cumsum_dim_sum_per_rank_tensor`, which is inclusive.
+        column_permute (Optional[nn.Module]): `PermutePooledEmbeddingsSplit` the
+            wait applies to the output, fused into the decode by a forward codec
+            with `decode_pooled`.
+        column_map (Optional[Tensor]): `_column_permute_map(column_permute, ...)`.
     """
 
     batch_size_per_rank: List[int]
@@ -325,6 +440,8 @@ class All2AllPooledInfo:
     codecs: Optional[QuantizedCommCodecs] = None
     recat_dim_sum_per_rank_tensor: Optional[Tensor] = None
     recat_cumsum_dim_sum_per_rank_tensor: Optional[Tensor] = None
+    column_permute: Optional[nn.Module] = None
+    column_map: Optional[Tensor] = None
 
 
 @dataclass
@@ -623,6 +740,8 @@ def alltoall_pooled(
     all_to_all_single_comm: Optional[All2AllSingle] = None,
     recat_dim_sum_per_rank_tensor: Optional[Tensor] = None,
     recat_cumsum_dim_sum_per_rank_tensor: Optional[Tensor] = None,
+    column_permute: Optional[nn.Module] = None,
+    column_map: Optional[Tensor] = None,
 ) -> Awaitable[Tensor]:
     """
     Performs AlltoAll operation for a single pooled embedding tensor.
@@ -652,6 +771,11 @@ def alltoall_pooled(
             `_recat_pooled_embedding_grad_out`.
         recat_cumsum_dim_sum_per_rank_tensor (Optional[Tensor]): int64 device tensor
             holding the *exclusive* cumulative sum of `dim_sum_per_rank`.
+        column_permute (Optional[nn.Module]): `PermutePooledEmbeddingsSplit`
+            applied to the output (by the wait, which a forward codec with
+            `decode_pooled` can fuse into the decode).
+        column_map (Optional[Tensor]): `_column_permute_map(column_permute, ...)`,
+            required with `column_permute`.
 
     Returns:
         Awaitable[Tensor]: Async work handle which can be `wait()`-ed later to
@@ -675,8 +799,14 @@ def alltoall_pooled(
     if group is None:
         group = dist.distributed_c10d._get_default_group()
 
+    if (column_permute is None) != (column_map is None):
+        raise ValueError("column_permute and column_map go together")
+
+    def permuted(output: Tensor) -> Tensor:
+        return output if column_permute is None else column_permute(output)
+
     if group.size() <= 1:
-        return NoWait(a2a_pooled_embs_tensor)
+        return NoWait(permuted(a2a_pooled_embs_tensor))
 
     a2ai = All2AllPooledInfo(
         batch_size_per_rank=batch_size_per_rank,
@@ -686,6 +816,8 @@ def alltoall_pooled(
         codecs=codecs,
         recat_dim_sum_per_rank_tensor=recat_dim_sum_per_rank_tensor,
         recat_cumsum_dim_sum_per_rank_tensor=recat_cumsum_dim_sum_per_rank_tensor,
+        column_permute=column_permute,
+        column_map=column_map,
     )
 
     # Keep the experimental dependency out of non-TPU import and execution paths.
@@ -717,10 +849,12 @@ def alltoall_pooled(
             even_all_to_all=even_all_to_all,
         )
         if uneven is not None:
-            return NoWait(uneven)
+            return NoWait(permuted(uneven))
 
     if get_use_sync_collectives():
-        return NoWait(all2all_pooled_sync(group, a2ai, a2a_pooled_embs_tensor))
+        return NoWait(
+            permuted(all2all_pooled_sync(group, a2ai, a2a_pooled_embs_tensor))
+        )
 
     myreq = Request(group, device=a2a_pooled_embs_tensor.device)
     if all_to_all_single_comm is None:
@@ -1756,6 +1890,20 @@ class All2All_Pooled_Wait(Function):
         # pyrefly: ignore[missing-attribute]
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
+            decode_pooled = _pooled_codec_op(codecs.forward, "decode_pooled")
+            if decode_pooled is not None:
+                result = decode_pooled(
+                    sharded_output_embeddings,
+                    myreq.qcomm_ctx,
+                    PooledAllToAllLayout(
+                        batch_size=B_local,
+                        dim_sum_per_rank=tuple(dim_sum_per_rank),
+                        # pyrefly: ignore[missing-attribute]
+                        column_map=a2ai.column_map,
+                    ),
+                )
+                if result is not None:
+                    return result
             # pyrefly: ignore[missing-attribute]
             sharded_output_embeddings = codecs.forward.decode(
                 sharded_output_embeddings,
@@ -1790,6 +1938,9 @@ class All2All_Pooled_Wait(Function):
             ],
             dim=1,
         )
+        # pyrefly: ignore[missing-attribute]
+        if a2ai.column_permute is not None:
+            result = _apply_column_permute(a2ai.column_permute, result)
         return result
 
     @staticmethod
@@ -1806,28 +1957,49 @@ class All2All_Pooled_Wait(Function):
         (B_local, D_global_sum) = grad_output.shape
         assert sum(dim_sum_per_rank) == D_global_sum
 
-        sharded_grad_output = _recat_pooled_embedding_grad_out(
-            grad_output.contiguous(),
-            dim_sum_per_rank,
-            a2ai.recat_dim_sum_per_rank_tensor,
-            a2ai.recat_cumsum_dim_sum_per_rank_tensor,
-        )
-
+        input_split_sizes = [B_local * D_rank_sum for D_rank_sum in dim_sum_per_rank]
+        output_split_sizes = [D_local_sum * B_rank for B_rank in batch_size_per_rank]
+        qcomm_ctx = None
+        alignment = 0
+        padded_input_split_sizes = None
+        encoded = None
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
             qcomm_ctx = codecs.backward.create_context()
-            input_split_sizes = [
-                B_local * D_rank_sum for D_rank_sum in dim_sum_per_rank
-            ]
-            output_split_sizes = [
-                D_local_sum * B_rank for B_rank in batch_size_per_rank
-            ]
             alignment = _qcomm_split_alignment(
                 codecs.backward, qcomm_ctx, allow_mx4=True
             )
             padded_input_split_sizes = _qcomm_padded_splits(
                 input_split_sizes, alignment
             )
+            encode_pooled_grad = _pooled_codec_op(codecs.backward, "encode_pooled_grad")
+            if encode_pooled_grad is not None and padded_input_split_sizes is None:
+                encoded = encode_pooled_grad(
+                    grad_output,
+                    qcomm_ctx,
+                    PooledAllToAllLayout(
+                        batch_size=B_local,
+                        dim_sum_per_rank=tuple(dim_sum_per_rank),
+                        column_map=a2ai.column_map,
+                    ),
+                )
+
+        if encoded is not None:
+            sharded_grad_output = encoded
+        else:
+            if a2ai.column_permute is not None:
+                grad_output = _apply_column_permute(
+                    a2ai.column_permute, grad_output.contiguous(), inverse=True
+                )
+            sharded_grad_output = _recat_pooled_embedding_grad_out(
+                grad_output.contiguous(),
+                dim_sum_per_rank,
+                a2ai.recat_dim_sum_per_rank_tensor,
+                a2ai.recat_cumsum_dim_sum_per_rank_tensor,
+            )
+
+        if a2ai.codecs is not None:
+            codecs = none_throws(a2ai.codecs)
             if padded_input_split_sizes is not None:
                 sharded_grad_output = _pad_splits(
                     sharded_grad_output, input_split_sizes, padded_input_split_sizes
@@ -1839,10 +2011,11 @@ class All2All_Pooled_Wait(Function):
             myreq.padded_output_splits = padded_output_split_sizes
             if padded_output_split_sizes is not None:
                 output_split_sizes = padded_output_split_sizes
-            sharded_grad_output = codecs.backward.encode(
-                sharded_grad_output,
-                qcomm_ctx,
-            )
+            if encoded is None:
+                sharded_grad_output = codecs.backward.encode(
+                    sharded_grad_output,
+                    qcomm_ctx,
+                )
             input_split_sizes = [
                 codecs.backward.calc_quantized_size(split, qcomm_ctx)
                 for split in input_split_sizes
@@ -1850,14 +2023,6 @@ class All2All_Pooled_Wait(Function):
             output_split_sizes = [
                 codecs.backward.calc_quantized_size(split, qcomm_ctx)
                 for split in output_split_sizes
-            ]
-        else:
-            qcomm_ctx = None
-            input_split_sizes = [
-                B_local * D_rank_sum for D_rank_sum in dim_sum_per_rank
-            ]
-            output_split_sizes = [
-                D_local_sum * B_rank for B_rank in batch_size_per_rank
             ]
 
         sharded_grad_input = torch.empty(
