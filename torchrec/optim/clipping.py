@@ -216,6 +216,14 @@ class GradientClippingOptimizer(OptimizerWrapper):
             all_grads.extend(grads)
         all_grads.extend(replicate_grads)
 
+        # Empty local buckets must still participate in every norm reduction.
+        for pgs, grads in sharded_grads.items():
+            if not grads:
+                param = self._sharded_params[pgs][0]
+                sharded_grads[pgs] = [
+                    torch.zeros((), device=param.device, dtype=param.dtype)
+                ]
+
         total_norm = _compute_total_norm(
             replicate_grads=replicate_grads,
             sharded_grads=sharded_grads,
@@ -232,7 +240,8 @@ class GradientClippingOptimizer(OptimizerWrapper):
         # pyrefly: ignore[redundant-cast]
         clip_coef = cast(torch.Tensor, self._max_gradient / (total_grad_norm + 1e-6))
         clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
-        torch._foreach_mul_(all_grads, clip_coef_clamped)
+        if all_grads:
+            torch._foreach_mul_(all_grads, clip_coef_clamped)
         return total_grad_norm
 
 
