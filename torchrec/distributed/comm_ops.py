@@ -180,9 +180,10 @@ def _strip_splits(tensor: Tensor, padded: List[int], splits: List[int]) -> Tenso
     return torch.cat([chunk[:s] for chunk, s in zip(tensor.split(padded), splits)])
 
 
-# Optional codec ops of the fixed-batch pooled all-to-all. A codec may implement
-# any of them; each must return exactly what the separate ops it replaces return,
-# or None to leave them to the caller:
+# Optional codec ops of the pooled all-to-all (`decode_divided` also of its
+# variable-batch twin). A codec may implement any of them; each must return
+# exactly what the separate ops it replaces return, or None to leave them to the
+# caller:
 #
 # - forward codec, on the rank that receives the embeddings:
 #   ``decode_pooled(received, ctx, layout)``: decode, drop the padding columns of
@@ -194,6 +195,10 @@ def _strip_splits(tensor: Tensor, padded: List[int], splits: List[int]) -> Tenso
 #   gradient (column ``layout.column_map[c]`` back to ``c``, then the rank-major
 #   send buffer), then encode. ``grad`` can have any strides (e.g. stride 0 for the
 #   gradient of a sum).
+# - backward codec, on the rank that sent the embeddings:
+#   ``decode_divided(received, ctx, divisor)``: bitwise equal to
+#   ``decode(received, ctx).div_(divisor)`` (the gradient division by the world
+#   size). Multiplying by ``1 / divisor`` instead is exact only for powers of two.
 #
 # TorchRec calls an op only when the codec has it and no compiler or exporter is
 # tracing. Codecs without these methods (all of TorchRec's) keep today's path.
@@ -1735,6 +1740,23 @@ def _recat_seq_embedding(
         )
 
 
+def _decode_grad(
+    codec: Any, grad_output: Tensor, qcomm_ctx: Any, pg: dist.ProcessGroup
+) -> Tuple[Tensor, bool]:
+    """
+    The decoded gradient of a pooled all-to-all's input, and whether the gradient
+    division by the world size is already applied (by the codec's
+    `decode_divided`).
+    """
+    if GRADIENT_DIVISION:
+        decode_divided = _pooled_codec_op(codec, "decode_divided")
+        if decode_divided is not None:
+            grad_input = decode_divided(grad_output, qcomm_ctx, dist.get_world_size(pg))
+            if grad_input is not None:
+                return grad_input, True
+    return codec.decode(grad_output, qcomm_ctx), False
+
+
 class All2All_Pooled_Req(Function):
     @staticmethod
     # pyrefly: ignore[bad-override]
@@ -1845,9 +1867,12 @@ class All2All_Pooled_Req(Function):
         batch_size_per_rank = a2ai.batch_size_per_rank
         D_local_sum = dim_sum_per_rank[my_rank]
         B_global = sum(batch_size_per_rank)
+        divided = False
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
-            grad_input = codecs.backward.decode(grad_output, myreq.qcomm_ctx)
+            grad_input, divided = _decode_grad(
+                codecs.backward, grad_output, myreq.qcomm_ctx, ctx.pg
+            )
             splits = [D_local_sum * B_rank for B_rank in batch_size_per_rank]
             padded_splits = myreq.padded_output_splits
             if padded_splits is not None:
@@ -1855,7 +1880,7 @@ class All2All_Pooled_Req(Function):
             grad_input = grad_input.view(B_global, D_local_sum)
         else:
             grad_input = grad_output.view(B_global, D_local_sum)
-        if GRADIENT_DIVISION:
+        if GRADIENT_DIVISION and not divided:
             grad_input.div_(dist.get_world_size(ctx.pg))
         myreq.tensor = None
         myreq.dummy_tensor = None
@@ -2172,16 +2197,19 @@ class Variable_Batch_All2All_Pooled_Req(Function):
         myreq.req = None
         grad_output = myreq.tensor
 
+        divided = False
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
-            grad_input = codecs.backward.decode(grad_output, myreq.qcomm_ctx)
+            grad_input, divided = _decode_grad(
+                codecs.backward, grad_output, myreq.qcomm_ctx, ctx.pg
+            )
             splits = none_throws(a2ai.input_splits)
             padded_splits = myreq.padded_output_splits
             if padded_splits is not None:
                 grad_input = _strip_splits(grad_input, padded_splits, splits)
         else:
             grad_input = grad_output
-        if GRADIENT_DIVISION:
+        if GRADIENT_DIVISION and not divided:
             grad_input.div_(dist.get_world_size(ctx.pg))
         myreq.tensor = None
         myreq.dummy_tensor = None
