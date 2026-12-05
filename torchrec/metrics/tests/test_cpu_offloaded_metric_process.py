@@ -1505,24 +1505,31 @@ class DefaultStoreRendezvousTest(unittest.TestCase):
                 )
 
     def test_real_pg_rendezvous_through_its_store(self) -> None:
-        with tempfile.NamedTemporaryFile() as f:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "store")
             dist.init_process_group(
-                backend="gloo", rank=0, world_size=1, store=dist.FileStore(f.name, 1)
+                backend="gloo", rank=0, world_size=1, store=dist.FileStore(path, 1)
             )
-            info = _default_store_rendezvous(None, 0)
-            self.assertEqual(
-                (info.rank, info.world_size, info.file_path), (0, 1, f.name)
-            )
+            try:
+                info = _default_store_rendezvous(None, 0)
+                self.assertEqual(
+                    (info.rank, info.world_size, info.file_path), (0, 1, path)
+                )
+            finally:
+                dist.destroy_process_group()
 
     def test_mixed_backend_rendezvous_through_its_store(self) -> None:
         # Only a group that is fake on every device runs the single local worker.
         for backend in ("cpu:gloo,cuda:fake", "cpu:fake,cuda:gloo"):
-            with self.subTest(backend=backend), tempfile.NamedTemporaryFile() as f:
+            with self.subTest(
+                backend=backend
+            ), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "store")
                 dist.init_process_group(
                     backend=backend,
                     rank=0,
                     world_size=1,
-                    store=dist.FileStore(f.name, 1),
+                    store=dist.FileStore(path, 1),
                 )
                 try:
                     is_fake = _is_fake_pg(dist.distributed_c10d._get_default_group())
@@ -1530,4 +1537,4 @@ class DefaultStoreRendezvousTest(unittest.TestCase):
                 finally:
                     dist.destroy_process_group()
                 self.assertFalse(is_fake)
-                self.assertEqual((info.world_size, info.file_path), (1, f.name))
+                self.assertEqual((info.world_size, info.file_path), (1, path))
