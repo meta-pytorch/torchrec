@@ -17,6 +17,7 @@ from torchrec.metrics.hindsight_target_pr import (
     compute_threshold_idx,
     HindsightTargetPRMetric,
 )
+from torchrec.metrics.metrics_config import DefaultTaskInfo
 from torchrec.metrics.rec_metric import RecComputeMode, RecMetric
 from torchrec.metrics.test_utils import (
     metric_test_helper,
@@ -56,7 +57,7 @@ class TestHindsightTargetPRMetric(TestMetric):
         threshold_idx = compute_threshold_idx(
             states["true_pos_sum"], states["false_pos_sum"], 0.5
         )
-        return torch.Tensor(threshold_idx)
+        return torch.tensor(threshold_idx, dtype=torch.double)
 
 
 class TestHindsightTargetPrecisionMetric(TestMetric):
@@ -134,6 +135,46 @@ class TestHindsightTargetPRMetricTest(unittest.TestCase):
     pr_task_name: str = "hindsight_target_pr"
     precision_task_name: str = "hindsight_target_precision"
     recall_task_name: str = "hindsight_target_recall"
+
+    def test_hindsight_target_pr_unfused(self) -> None:
+        rec_metric_value_test_launcher(
+            target_clazz=HindsightTargetPRMetric,
+            target_compute_mode=RecComputeMode.UNFUSED_TASKS_COMPUTATION,
+            test_clazz=TestHindsightTargetPRMetric,
+            metric_name=TestHindsightTargetPRMetricTest.pr_task_name,
+            task_names=["t1", "t2", "t3"],
+            fused_update_limit=0,
+            compute_on_all_ranks=False,
+            should_validate_update=False,
+            world_size=WORLD_SIZE,
+            entry_point=metric_test_helper,
+        )
+
+    def test_hindsight_target_pr_threshold_idx(self) -> None:
+        metric = HindsightTargetPRMetric(
+            world_size=1,
+            my_rank=0,
+            batch_size=4,
+            tasks=[DefaultTaskInfo],
+            target_precision=0.9,
+        )
+        metric.update(
+            predictions={"DefaultTask": torch.tensor([0.9, 0.8, 0.2, 0.1])},
+            labels={"DefaultTask": torch.tensor([1.0, 1.0, 0.0, 0.0])},
+            weights={"DefaultTask": torch.ones(4)},
+        )
+        res = metric.compute()
+        # Precision first reaches 0.9 at index 200: 200 / 999 is the first
+        # threshold above 0.2.
+        expected = torch.tensor(200, dtype=torch.double)
+        torch.testing.assert_close(
+            res["hindsight_target_pr-DefaultTask|lifetime_hindsight_target_pr"],
+            expected,
+        )
+        torch.testing.assert_close(
+            res["hindsight_target_pr-DefaultTask|window_hindsight_target_pr"],
+            expected,
+        )
 
     def test_hindsight_target_precision_unfused(self) -> None:
         rec_metric_value_test_launcher(
