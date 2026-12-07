@@ -479,9 +479,12 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
             on_error=MagicMock(),
         )
         layout = build_slot_layout(0, [("x", torch.zeros(1 << 20, dtype=torch.uint8))])
-        with patch(
-            "torchrec.metrics.cpu_offloaded_metric_process._MAX_RING_BYTES", 4 << 20
-        ), self.assertRaisesRegex(RecMetricException, "would pin more than"):
+        with (
+            patch(
+                "torchrec.metrics.cpu_offloaded_metric_process._MAX_RING_BYTES", 4 << 20
+            ),
+            self.assertRaisesRegex(RecMetricException, "would pin more than"),
+        ):
             writer.maybe_grow(0, layout)
 
     def test_layout_cache_stays_bounded_under_varying_shapes(self) -> None:
@@ -1295,6 +1298,25 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
                 iso_metrics[key], ref_metrics[key], rtol=1e-4, atol=1e-5
             )
 
+    def test_failing_reply_handler_does_not_stop_the_listener(self) -> None:
+        isolated = self._track(
+            _process_module(_metrics_config(), health_interval_sec=0.05)
+        )
+        with (
+            patch.object(isolated, "_log_event", side_effect=RuntimeError("boom")),
+            self.assertLogs(
+                "torchrec.metrics.cpu_offloaded_metric_process", level="ERROR"
+            ) as logs,
+        ):
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and not any(
+                "reply handler failed" in line for line in logs.output
+            ):
+                isolated.update(_batch(0))
+                time.sleep(0.1)
+            self.assertGreater(len(isolated.async_compute().resolve()), 0)
+        self.assertTrue(any("reply handler failed" in line for line in logs.output))
+
     def test_worker_trace_link_logged_on_trainer(self) -> None:
         isolated = self._track(
             _process_module(
@@ -1369,9 +1391,12 @@ class MetricWorkerShutdownTest(unittest.TestCase):
         module, reply = MagicMock(), MagicMock()
         module.shutdown.side_effect = lambda: release.wait(60)
         worker = self._worker(module, MagicMock(), reply)
-        with patch(
-            "torchrec.metrics.cpu_offloaded_metric_worker._SHUTDOWN_BOUND_SEC", 0.2
-        ), self.assertRaisesRegex(RuntimeError, "shutdown exceeded"):
+        with (
+            patch(
+                "torchrec.metrics.cpu_offloaded_metric_worker._SHUTDOWN_BOUND_SEC", 0.2
+            ),
+            self.assertRaisesRegex(RuntimeError, "shutdown exceeded"),
+        ):
             worker._on_shutdown(ControlMessage(Control.SHUTDOWN, 0, req_id=1))
         release.set()
         reply.assert_not_called()
