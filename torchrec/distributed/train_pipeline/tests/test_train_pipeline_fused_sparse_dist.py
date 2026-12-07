@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from hypothesis import given, settings, strategies as st
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.optim import Optimizer
 from torchrec.distributed.embedding import (
     EmbeddingCollectionContext,
@@ -26,6 +27,9 @@ from torchrec.distributed.embeddingbag import (
     EmbeddingBagCollectionContext,
     EmbeddingBagCollectionSharder,
     ShardedEmbeddingBagCollection,
+)
+from torchrec.distributed.fp_embeddingbag import (
+    ShardedFeatureProcessedEmbeddingBagCollection,
 )
 from torchrec.distributed.sharding_plan import (
     construct_module_sharding_plan,
@@ -39,6 +43,7 @@ from torchrec.distributed.train_pipeline.runtime_forwards import (
     InSyncEmbeddingPipelinedForward,
 )
 from torchrec.distributed.train_pipeline.tests.test_train_pipelines_base import (
+    _FsdpThenDdpWrapper,
     TrainPipelineSparseDistTestBase,
 )
 from torchrec.distributed.train_pipeline.train_pipelines import (
@@ -56,6 +61,7 @@ from torchrec.modules.embedding_modules import (
     EmbeddingBagCollection,
     EmbeddingCollection,
 )
+from torchrec.optim.keyed import CombinedOptimizer
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
 _FUSED_PARAMS: dict[str, bool] = {"stochastic_rounding": False}
@@ -83,6 +89,76 @@ class _DPShardedEmbeddingTrainModel(torch.nn.Module):
             (sequence_embeddings + pooled_embeddings) * self.dense_weight
         )
         return prediction.square(), prediction
+
+
+class AsyncOptimizerDeferWaitGuardTest(unittest.TestCase):
+    def _pipeline(
+        self, async_stream: MagicMock | None = None
+    ) -> TrainPipelineFusedSparseDist:
+        pipeline = TrainPipelineFusedSparseDist.__new__(TrainPipelineFusedSparseDist)
+        pipeline._device = torch.device("cuda")
+        pipeline._async_stream = async_stream
+        pipeline._async_optimizer_fsdp2_roots = []
+        pipeline._async_wait_for_caller_stream = False
+        pipeline._async_optimizer_defer_wait = True
+        pipeline._async_optimizer_done = None
+        return pipeline
+
+    def test_failed_step_waits_immediately(self) -> None:
+        async_stream = MagicMock()
+        pipeline = self._pipeline(async_stream)
+        caller_stream = MagicMock()
+        with patch.object(
+            torch, "get_device_module"
+        ) as get_device_module, patch.object(
+            pipeline,
+            "_finalize_backward_and_step",
+            side_effect=RuntimeError("step failed"),
+        ):
+            get_device_module.return_value.current_stream.return_value = caller_stream
+            with self.assertRaisesRegex(RuntimeError, "step failed"):
+                pipeline._async_optimizer_step()
+
+        caller_stream.wait_stream.assert_called_once_with(async_stream)
+        async_stream.record_event.assert_not_called()
+        self.assertIsNone(pipeline._async_optimizer_done)
+
+    def test_step_records_event_without_waiting(self) -> None:
+        async_stream = MagicMock()
+        pipeline = self._pipeline(async_stream)
+        caller_stream = MagicMock()
+        with patch.object(
+            torch, "get_device_module"
+        ) as get_device_module, patch.object(pipeline, "_finalize_backward_and_step"):
+            get_device_module.return_value.current_stream.return_value = caller_stream
+            pipeline._async_optimizer_step()
+
+        caller_stream.wait_stream.assert_not_called()
+        self.assertIs(
+            pipeline._async_optimizer_done, async_stream.record_event.return_value
+        )
+
+    def test_feature_processed_ebc_raises(self) -> None:
+        pipeline = self._pipeline()
+        pipeline._pipelined_modules = [
+            MagicMock(spec=ShardedFeatureProcessedEmbeddingBagCollection)
+        ]
+        with self.assertRaisesRegex(ValueError, "feature-processed"):
+            pipeline._arm_async_optimizer()
+
+    def test_overridden_progress_raises(self) -> None:
+        class OverridesProgress(TrainPipelineFusedSparseDist):
+            def progress(self, dataloader_iter: Any) -> Any:
+                return super().progress(dataloader_iter)
+
+        with self.assertRaisesRegex(ValueError, "overrides progress"):
+            OverridesProgress(
+                model=MagicMock(),
+                optimizer=MagicMock(),
+                device=torch.device("cuda"),
+                async_optimizer=True,
+                async_optimizer_defer_wait=True,
+            )
 
 
 class PerModuleLookupFenceTest(unittest.TestCase):
@@ -159,6 +235,141 @@ class PerModuleLookupFenceTest(unittest.TestCase):
 
 
 class TrainPipelineFusedSparseDistTest(TrainPipelineSparseDistTestBase):
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_async_optimizer_matches_sync(self) -> None:
+        for sharding_type, kernel_type, defer_dp_lookup in [
+            (ShardingType.TABLE_WISE.value, EmbeddingComputeKernel.FUSED.value, False),
+            (
+                ShardingType.DATA_PARALLEL.value,
+                EmbeddingComputeKernel.DENSE.value,
+                True,
+            ),
+        ]:
+            with self.subTest(sharding_type=sharding_type):
+                self._run_async_optimizer_parity(
+                    TrainPipelineFusedSparseDist,
+                    sharding_type,
+                    kernel_type,
+                    defer_dp_lookup=defer_dp_lookup,
+                )
+
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_async_optimizer_without_defer_dp_lookup_raises(self) -> None:
+        with self.assertRaisesRegex(ValueError, "defer_dp_lookup=True"):
+            self._run_async_optimizer_parity(
+                TrainPipelineFusedSparseDist,
+                ShardingType.DATA_PARALLEL.value,
+                EmbeddingComputeKernel.DENSE.value,
+            )
+
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_async_optimizer_defer_wait_matches_sync(self) -> None:
+        table_wise = (ShardingType.TABLE_WISE.value, EmbeddingComputeKernel.FUSED.value)
+        cases: list[tuple[str, tuple[str, str], dict[str, Any]]] = [
+            ("data_dist", table_wise, {}),
+            ("current", table_wise, {"emb_lookup_stream": "current"}),
+            (
+                "current_after_data_dist",
+                table_wise,
+                {
+                    "emb_lookup_stream": "current",
+                    "embedding_lookup_after_data_dist": True,
+                },
+            ),
+            (
+                "data_parallel",
+                (ShardingType.DATA_PARALLEL.value, EmbeddingComputeKernel.DENSE.value),
+                {"defer_dp_lookup": True},
+            ),
+            (
+                "fsdp1",
+                table_wise,
+                {
+                    "data_parallel_wrapper": _FsdpThenDdpWrapper(
+                        ["dense"], lambda module: FSDP(module, use_orig_params=False)
+                    )
+                },
+            ),
+        ]
+        for name, (sharding_type, kernel_type), kwargs in cases:
+            with self.subTest(name):
+                _, async_pipeline = self._run_async_optimizer_parity(
+                    TrainPipelineFusedSparseDist,
+                    sharding_type,
+                    kernel_type,
+                    async_optimizer_defer_wait=True,
+                    **kwargs,
+                )
+                # The last step recorded an event instead of making the main
+                # stream wait.
+                self.assertIsNotNone(async_pipeline._async_optimizer_done)
+
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_async_optimizer_defer_wait_waits_before_zero_grad(self) -> None:
+        calls: list[tuple[str, object]] = []
+        wait_for_optimizer = TrainPipelineFusedSparseDist.wait_for_optimizer
+        zero_grad = CombinedOptimizer.zero_grad
+
+        def recording_wait(pipeline: TrainPipelineFusedSparseDist) -> None:
+            calls.append(("wait", pipeline))
+            wait_for_optimizer(pipeline)
+
+        def recording_zero_grad(
+            optimizer: CombinedOptimizer, set_to_none: bool = False
+        ) -> None:
+            calls.append(("zero_grad", optimizer))
+            zero_grad(optimizer, set_to_none)
+
+        num_batches = 4
+        with patch.object(
+            TrainPipelineFusedSparseDist, "wait_for_optimizer", recording_wait
+        ), patch.object(CombinedOptimizer, "zero_grad", recording_zero_grad):
+            _, async_pipeline = self._run_async_optimizer_parity(
+                TrainPipelineFusedSparseDist,
+                ShardingType.TABLE_WISE.value,
+                EmbeddingComputeKernel.FUSED.value,
+                num_batches=num_batches,
+                async_optimizer_defer_wait=True,
+            )
+
+        owners = (async_pipeline, async_pipeline._optimizer)
+        self.assertEqual(
+            [name for name, owner in calls if any(owner is o for o in owners)],
+            ["wait", "zero_grad"] * num_batches,
+        )
+
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_async_optimizer_defer_wait_detach_waits(self) -> None:
+        _, async_pipeline = self._run_async_optimizer_parity(
+            TrainPipelineFusedSparseDist,
+            ShardingType.TABLE_WISE.value,
+            EmbeddingComputeKernel.FUSED.value,
+            num_batches=4,
+            async_optimizer_defer_wait=True,
+        )
+        pipeline = cast(TrainPipelineFusedSparseDist, async_pipeline)
+        with patch.object(
+            pipeline, "wait_for_optimizer", wraps=pipeline.wait_for_optimizer
+        ) as wait:
+            pipeline.detach()
+        wait.assert_called_once_with()
+        self.assertFalse(pipeline._async_optimizer_armed)
+
     def _create_dp_sharded_ec(self) -> ShardedEmbeddingCollection:
         module = EmbeddingCollection(
             tables=[
