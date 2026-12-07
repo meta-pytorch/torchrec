@@ -345,6 +345,10 @@ class PECEmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
         embedding_names_per_sharding: List[List[str]],
         need_indices: bool,
         features_to_permute_indices: Dict[str, List[int]],
+        original_features_per_sharding: List[KeyedJaggedTensor],
+        reverse_indices_per_sharding: List[torch.Tensor],
+        use_gather_select_per_sharding: List[bool],
+        use_sorted_select: bool,
     ) -> None:
         super().__init__()
         # PEC-specific: partition awaitables and gradient intercept (per group)
@@ -361,16 +365,40 @@ class PECEmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
         # Empty dict for RW sharding (PEC currently only supports RW).
         self._features_to_permute_indices = features_to_permute_indices
 
+        self._original_features_per_sharding = original_features_per_sharding
+        self._reverse_indices_per_sharding = reverse_indices_per_sharding
+        self._use_gather_select_per_sharding = use_gather_select_per_sharding
+        self._use_sorted_select = use_sorted_select
+
     def _wait_impl(self) -> Dict[str, JaggedTensor]:
         jt_dict: Dict[str, JaggedTensor] = {}
 
-        for ol_aw, nol_aw, autograd_ctx, features, embedding_names in zip(
+        groups = zip(
             self._overlapped_awaitables,
             self._nonoverlapped_awaitables,
             self._autograd_ctxs,
             self._features_per_sharding,
             self._embedding_names_per_sharding,
-        ):
+            self._use_gather_select_per_sharding,
+        )
+        for index, (
+            ol_aw,
+            nol_aw,
+            autograd_ctx,
+            features,
+            embedding_names,
+            use_gather_select,
+        ) in enumerate(groups):
+            original_features = (
+                None
+                if index >= len(self._original_features_per_sharding)
+                else self._original_features_per_sharding[index]
+            )
+            reverse_indices = (
+                None
+                if index >= len(self._reverse_indices_per_sharding)
+                else self._reverse_indices_per_sharding[index]
+            )
             ol_embs = ol_aw.wait()
             nol_embs = nol_aw.wait()
 
@@ -395,6 +423,10 @@ class PECEmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
                     embedding_names=embedding_names,
                     need_indices=self._need_indices,
                     features_to_permute_indices=self._features_to_permute_indices,
+                    original_features=original_features,
+                    reverse_indices=reverse_indices,
+                    use_gather_select=use_gather_select,
+                    use_sorted_select=self._use_sorted_select,
                 )
             )
 
@@ -430,6 +462,10 @@ class ShardedPECEmbeddingCollection(
             device=device,
             module_fqn=module_fqn,
         )
+        if self._embedding_collection._use_packed_jagged_tensor:
+            raise ValueError(
+                "PECEmbeddingCollection does not support use_packed_jagged_tensor."
+            )
         self._env: ShardingEnv = env
 
         assert env.process_group is not None
@@ -457,6 +493,12 @@ class ShardedPECEmbeddingCollection(
         ctx: PECEmbeddingCollectionContext,
         features: KeyedJaggedTensor,
     ) -> Awaitable[Awaitable[KJTList]]:
+        # The OL/NOL partitioning and merge do not apply the inner EC's
+        # variable-batch (VBE) re-padding and recat.
+        if features.variable_stride_per_key():
+            raise ValueError(
+                "PECEmbeddingCollection does not support variable-batch (VBE) inputs."
+            )
         return self._embedding_collection.input_dist(ctx, features)
 
     def compute(
@@ -722,6 +764,7 @@ class ShardedPECEmbeddingCollection(
             sharding_ctx.features_before_input_dist
             for sharding_ctx in ctx.sharding_contexts
         ]
+        gather_select_overrides = ec._use_gather_select_per_sharding or {}
         return PECEmbeddingCollectionAwaitable(
             overlapped_awaitables=overlapped_awaitables,
             nonoverlapped_awaitables=nonoverlapped_awaitables,
@@ -730,6 +773,13 @@ class ShardedPECEmbeddingCollection(
             embedding_names_per_sharding=ec._embedding_names_per_sharding,
             need_indices=ec._need_indices,
             features_to_permute_indices=ec._features_to_permute_indices,
+            original_features_per_sharding=ctx.input_features,
+            reverse_indices_per_sharding=ctx.reverse_indices,
+            use_gather_select_per_sharding=[
+                gather_select_overrides.get(sharding_type, ec._use_gather_select)
+                for sharding_type in ec._sharding_type_to_sharding
+            ],
+            use_sorted_select=ec._use_sorted_select,
         )
 
     def _set_learning_rates(self, learning_rates: Sequence[float]) -> None:
