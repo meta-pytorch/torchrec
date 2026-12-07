@@ -416,26 +416,22 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     TODO: Benchmark against analytic calculation of  VMEM size.
     TODO: Implement to work over any embedding-dimension
     TODO: Prefetch batch i + 1 while doing hte pooling of the last chunk of bag i.
-    TODO: Implement for embedding-dimension 8.
     TODO: Test against BF16, and implement it
-    TODO: check if using repeat_interleave for the row_offset can cause performance regressions in e2e model.
     TODO: xla compiler for sparseCore can only supports 16 GiB of HBM per tensor, so if we have large stacked embeddings
           then we would need to either split them up, or re-think how we want to shard.
-    TODO: Remove the output from [F, B, D] = [F* B, D] shape to [B, F * D] so that we can remove operations inside PallasTBE class.
-    TODO: For vbe metadata to calculat ehte row_output_offsets, test whether it should be inside it's own kernel (similar to generate_vbe_metadata.cu)
-          or, put it inside this pallas kernel.
     TODO: Return the correct order in non-VBE as well.
+    TODO: Consider adding a fast path when all bags in a block share the same row-offset
+    TODO: replace the invalid lanes to -1 instead of zero, so we can skip on HBM gathers that we don't need.
     """
-    # Only do eight batch at a time since it can fit inside a 16-lane offset load
-    NUMB_BAGS_PER_ITERATION = 8  # TODO: Tune this parameter
+    NUMB_BAGS_PER_ITERATION = 64
     LANE_SIZE = 16
-    IDS_PER_FETCH = 32  # How many embedding rows to fetch into each buffer
+    IDS_PER_FETCH = 64  # How many embedding rows to fetch into each buffer
     TILE = 8
     assert NUMB_BAGS_PER_ITERATION % TILE == 0
-    assert NUMB_BAGS_PER_ITERATION + 1 <= LANE_SIZE
     assert IDS_PER_FETCH % TILE == 0
     assert IDS_PER_FETCH % LANE_SIZE == 0
     assert emb_dim == 8 or emb_dim % LANE_SIZE == 0
+    OFFSETS_CHUNK = NUMB_BAGS_PER_ITERATION + LANE_SIZE
     num_batches = offsets.shape[0] - 1
 
     # Get Sparse-core information
@@ -458,7 +454,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     grid_rows = grid_blocks * NUMB_BAGS_PER_ITERATION
 
     # Pad offsets to be multiple of lane size 16
-    pad_size = grid_rows + LANE_SIZE - offsets.shape[0]
+    pad_size = grid_rows + OFFSETS_CHUNK - offsets.shape[0]
     offsets = jnp.concatenate(
         [
             offsets,
@@ -477,7 +473,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     # Pad the feature/row offsets
     row_offsets = jnp.pad(
         row_offsets,
-        (0, grid_rows + LANE_SIZE - row_offsets.shape[0]),
+        (0, grid_rows + NUMB_BAGS_PER_ITERATION - row_offsets.shape[0]),
         constant_values=0,
     )
 
@@ -492,7 +488,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     output_rows = (row_output_offsets // emb_dim).astype(jnp.int32)
     output_rows = jnp.pad(
         output_rows,
-        (0, grid_rows + LANE_SIZE - output_rows.shape[0]),
+        (0, grid_rows + NUMB_BAGS_PER_ITERATION - output_rows.shape[0]),
         constant_values=-1,
     )
 
@@ -513,9 +509,11 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
             needs_layout_passes=False,  # pyre-ignore[16]
         ),
         scratch_types=[
-            pltpu.VMEM((LANE_SIZE,), offsets.dtype),  # offsets
+            pltpu.VMEM((OFFSETS_CHUNK,), offsets.dtype),  # offsets
             pltpu.VMEM((2, IDS_PER_FETCH), indices.dtype),  # indices
-            pltpu.VMEM((LANE_SIZE,), offsets.dtype),  # per-batch row offsets
+            pltpu.VMEM(
+                (NUMB_BAGS_PER_ITERATION,), offsets.dtype
+            ),  # per-batch row offsets
             pltpu.VMEM(
                 (2, IDS_PER_FETCH, aligned_emb_dim),
                 dev_weights.dtype,  # embedding in vmem
@@ -524,7 +522,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                 (NUMB_BAGS_PER_ITERATION, aligned_emb_dim),
                 dev_weights.dtype,  # post pooled emb in vmem
             ),
-            pltpu.VMEM((LANE_SIZE,), offsets.dtype),  # output row offsets
+            pltpu.VMEM((NUMB_BAGS_PER_ITERATION,), offsets.dtype),  # output row offsets
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA(()),
             pltpu.SemaphoreType.DMA(()),
@@ -573,7 +571,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                 offsets_hbm.at[
                     pl.ds(
                         base,
-                        LANE_SIZE,
+                        OFFSETS_CHUNK,
                     )
                 ],
                 offsets_vmem,
@@ -584,7 +582,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                 row_offsets_hbm.at[
                     pl.ds(
                         base,
-                        LANE_SIZE,
+                        NUMB_BAGS_PER_ITERATION,
                     )
                 ],
                 row_offsets_vmem,
@@ -595,7 +593,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                 output_rows_hbm.at[
                     pl.ds(
                         base,
-                        LANE_SIZE,
+                        NUMB_BAGS_PER_ITERATION,
                     )
                 ],
                 output_rows_vmem,
@@ -606,18 +604,22 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
             output_offsets_start.start()
 
             # Zero out the temporary embedding rows in VMEM
-            for i in range(NUMB_BAGS_PER_ITERATION):
+            @pl.loop(0, NUMB_BAGS_PER_ITERATION)
+            def _zero_post_pooled(i):
                 for j in range(numb_cols_chunks):
                     post_pooled_emb_vmem[i, pl.ds(j * LANE_SIZE, LANE_SIZE)] = (
                         jnp.zeros((LANE_SIZE,), dtype=post_pooled_emb_vmem.dtype)
                     )
 
-            # Bring from VMEM to registers
+            # Wait for offsets/metadata DMAs to land in VMEM
             offset_start.wait()
             row_offset_start.wait()
             output_offsets_start.wait()
-            offsets_reg = offsets_vmem[...]
-            row_offsets_reg = row_offsets_vmem[...]
+
+            def _load(ref, idx):
+                return plsc.load_gather(ref, (jnp.full((LANE_SIZE,), idx, jnp.int32),))[
+                    0
+                ]
 
             def _gather_group_of_embeddings(
                 base,
@@ -646,27 +648,27 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
 
                     # `per_id_offsets` is where the global offsets are stored
                     indices_offsets = jnp.zeros(
-                        (LANE_SIZE,), dtype=row_offsets_reg.dtype
+                        (LANE_SIZE,), dtype=group_row_offsets.dtype
                     )
 
                     # Bags can cross boundaries of indices, e.g. [i_0, i_1, i_2] can be 2/3 bags
-                    # TODO: Check if better to make this unrolled loop
-                    for i_bag in range(num_group_bags):
-                        is_part_of_this_bag = (positions >= group_offsets[i_bag]) & (
-                            positions < group_offsets[i_bag + 1]
-                        )
+                    @pl.loop(0, num_group_bags, init_carry=indices_offsets)
+                    def _bag_offsets(i_bag, indices_offsets):
+                        is_part_of_this_bag = (
+                            positions >= _load(group_offsets, i_bag)
+                        ) & (positions < _load(group_offsets, i_bag + 1))
 
                         # Update the indices of this bag
-                        indices_offsets = jnp.where(
+                        return jnp.where(
                             is_part_of_this_bag,
-                            group_row_offsets[i_bag],
+                            _load(group_row_offsets, i_bag),
                             indices_offsets,
                         )
 
                     # Figure out which indices are part of which table/feature
                     indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] = jnp.where(
                         valid,
-                        indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] + indices_offsets,
+                        indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] + _bag_offsets,
                         0,
                     )
 
@@ -685,8 +687,8 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                 ).wait()
 
             # First bag and last bag to calculate the number of IDS to do at a time
-            off_start = offsets_reg[0]
-            off_end = offsets_reg[NUMB_BAGS_PER_ITERATION]
+            off_start = _load(offsets_vmem, 0)
+            off_end = _load(offsets_vmem, NUMB_BAGS_PER_ITERATION)
             aligned_start = (off_start // TILE) * TILE
             num_group_bags = NUMB_BAGS_PER_ITERATION
             num_id_chunks = jnp.where(
@@ -706,8 +708,6 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                     new_base=new_base,
                     off_start=off_start,
                     off_end=off_end,
-                    offsets_reg=offsets_reg,
-                    row_offsets_reg=row_offsets_reg,
                 ):
                     pingpong_id = 0
                     _gather_group_of_embeddings(
@@ -715,8 +715,8 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                         pingpong_id,
                         off_start,
                         off_end,
-                        offsets_reg,
-                        row_offsets_reg,
+                        offsets_vmem,
+                        row_offsets_vmem,
                         num_group_bags,
                     )
 
@@ -730,8 +730,6 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                         i_id_chunk=i_id_chunk,
                         off_start=off_start,
                         off_end=off_end,
-                        offsets_reg=offsets_reg,
-                        row_offsets_reg=row_offsets_reg,
                     ):
                         # Alternate to do the next set of ids
                         next_pingpong_id = (i_id_chunk + 1) % 2
@@ -742,8 +740,8 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                             next_pingpong_id,
                             off_start,
                             off_end,
-                            offsets_reg,
-                            row_offsets_reg,
+                            offsets_vmem,
+                            row_offsets_vmem,
                             num_group_bags,
                         )
 
@@ -752,11 +750,12 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
 
                     chunk_end = new_base + IDS_PER_FETCH
 
-                    for i_batch in range(NUMB_BAGS_PER_ITERATION):
+                    @pl.loop(0, NUMB_BAGS_PER_ITERATION)
+                    def _pool_bag(i_batch):
                         # Get the offsets for this bag
                         bag_start, bag_end = (
-                            offsets_reg[i_batch],
-                            offsets_reg[i_batch + 1],
+                            _load(offsets_vmem, i_batch),
+                            _load(offsets_vmem, i_batch + 1),
                         )
 
                         lo = jnp.maximum(bag_start, new_base)
