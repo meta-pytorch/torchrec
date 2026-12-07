@@ -957,23 +957,40 @@ def embedding_pooled_batched_lookup_row_runs_jax(
         else _gradient_map(indices, offsets, row_offsets, bag_row_offsets)
     )
 
+    # Unstable sort drops XLA's third iota tie-breaker array; fused rowwise Adagrad
+    # sums gradients within each row run so bag order within a run is immaterial.
     sorted_rows, sorted_bags = jax.lax.sort_key_val(
         jnp.where(valid, rows, num_rows),
         bags,
         dimension=0,
+        is_stable=False,
     )
 
     n = indices.shape[0]
+    if n == 0:
+        return (
+            sorted_rows,
+            sorted_bags,
+            jnp.array([offsets[-1]], dtype=offsets.dtype),
+            jnp.zeros((), dtype=offsets.dtype),
+        )
     run_starts = (sorted_rows != num_rows) & jnp.concatenate(
         (
             jnp.ones((1,), dtype=jnp.bool_),
             sorted_rows[1:] != sorted_rows[:-1],
         )
     )[:n]
-    num_runs = jnp.sum(run_starts, dtype=offsets.dtype)
-    run_offsets = jnp.nonzero(run_starts, size=min(n, num_rows), fill_value=n)[0]
+    pos = jnp.cumsum(run_starts, dtype=offsets.dtype)
+    num_runs = pos[-1]
+    k = min(n, num_rows)
+    # Replace jnp.nonzero (which lowers to an unsorted scatter + a second full N-element
+    # XLA sort on TPU) with a single sorted .min scatter over monotonically increasing pos.
+    idx = jnp.maximum(pos - 1, 0)
+    val = jnp.where(run_starts, jnp.arange(n, dtype=offsets.dtype), n)
     run_offsets = (
-        jnp.concatenate((run_offsets, jnp.array([n], dtype=run_offsets.dtype)))
+        jnp.full((k + 1,), n, dtype=offsets.dtype)
+        .at[idx]
+        .min(val, indices_are_sorted=True, mode="promise_in_bounds")
         .at[num_runs]
         .set(offsets[-1])
     )
