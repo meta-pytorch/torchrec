@@ -695,6 +695,21 @@ class MaglevLayer(nn.Module, abc.ABC):
             )
         return self.dense
 
+    def pt2_compile_targets(self) -> Tuple[nn.Module, ...]:
+        r"""pt2_compile_targets() -> Tuple[nn.Module, ...]
+
+        Return the modules to compile when compiling one region per layer.
+
+        A layer with a dense net compiles only that net, so the sparse net and
+        any input preparation stay eager. A layer without one compiles whole.
+        Layers with a finer compute boundary may override this.
+
+        Returns:
+            Tuple[nn.Module, ...]: The modules to compile.
+        """
+        dense = self.dense
+        return (self,) if dense is None else (dense,)
+
     def dense_parameters(self) -> Iterator[nn.Parameter]:
         r"""dense_parameters() -> Iterator[nn.Parameter]
 
