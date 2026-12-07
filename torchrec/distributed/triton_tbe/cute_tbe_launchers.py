@@ -224,10 +224,12 @@ class _WeightedForward(_Launcher):
         if vbe:
             # Triton's weighted kernel gets b_t_map, not B_offsets: b_t is
             # feature-major, so B_offsets[t] = first b_t of feature t.
-            # (b_t_map is int32 holding a uint32: t's top bit can be the sign bit)
-            feat = (b_t_map.to(torch.int64) & 0xFFFFFFFF) >> kw["info_B_num_bits"]
+            # Stay in int32 (mask off sign-extended top bits) instead of
+            # materializing 3 full int64 copies of b_t_map.
+            bits = kw["info_B_num_bits"]
+            feat = (b_t_map >> bits) & ((1 << (32 - bits)) - 1)
             B_offsets = torch.searchsorted(
-                feat, torch.arange(T + 1, device=feat.device)
+                feat, torch.arange(T + 1, dtype=torch.int32, device=feat.device)
             ).to(torch.int32)
         cute_tbe.tbe_forward(
             weight,

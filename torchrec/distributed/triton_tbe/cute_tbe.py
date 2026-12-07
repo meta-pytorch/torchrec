@@ -232,13 +232,260 @@ def _copy4(
 
 @cute.jit
 def _reduce_slots(acc: cute.Tensor, lane: Int32, nch: Int32, rpw: Int32):
-    """Sum the per-slot partial rows into slot 0 (slot s lives at lanes s*nch..).
-    Shuffles read an untouched copy: updating in place double-counts once rpw > 2."""
-    part = cute.make_rmem_tensor((cute.size(acc),), Float32)
-    part.store(acc.load())
-    for s in cutlass.range(1, rpw):
+    """Sum the per-slot partial rows into slot 0 in O(log2(rpw)) halving steps
+    (slot s lives at lanes [s*nch, (s+1)*nch)). Works for any rpw >= 1."""
+    rem = rpw
+    while rem > 1:
+        half_r = rem >> 1
+        off = rem - half_r
+        src = cutlass.min(lane + off * nch, WARP - 1)
         for i in cutlass.range_constexpr(cute.size(acc)):
-            acc[i] = acc[i] + cute.arch.shuffle_sync(part[i], lane + s * nch)
+            v = cute.arch.shuffle_sync(acc[i], src)
+            if lane < half_r * nch:
+                acc[i] = acc[i] + v
+        rem = off
+
+
+class VbeBlockPlan:
+    """One-warp prefix scan building per-feature CTA offsets blk_offs[0..T] for
+    a flat 1D VBE forward grid, eliminating empty CTAs on skewed batch sizes."""
+
+    @cute.jit
+    def __call__(
+        self,
+        meta_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        T: Int32,
+        tile_B: Int32,
+        stream: cuda.CUstream,
+    ):
+        mMeta = cute.make_tensor(
+            meta_ptr, cute.make_layout((T, META_COLS), stride=(META_COLS, 1))
+        )
+        self.plan_kernel(mMeta, bofs_ptr, blk_offs_ptr, T, tile_B).launch(
+            grid=[1, 1, 1], block=[WARP, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def plan_kernel(
+        self,
+        mMeta: cute.Tensor,
+        bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        T: Int32,
+        tile_B: Int32,
+    ):
+        lane, _, _ = cute.arch.thread_idx()
+        mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
+        mOut = cute.make_tensor(blk_offs_ptr, cute.make_layout(1 << 20))
+        if lane == 0:
+            mOut[0] = Int32(0)
+        running = Int32(0)
+        for base in cutlass.range(0, T, WARP):
+            t = base + lane
+            nb = Int32(0)
+            if t < T:
+                gt = Int32(mMeta[t, META_FEATURE])
+                B_t = Int32(mBofs[gt + 1]) - Int32(mBofs[gt])
+                nb = (B_t + tile_B - 1) // tile_B
+            incl = nb
+            for sh in cutlass.range_constexpr(5):
+                v = cute.arch.shuffle_sync_up(incl, 1 << sh, mask_and_clamp=0)
+                if lane >= (1 << sh):
+                    incl = incl + v
+            if t < T:
+                mOut[t + 1] = running + incl
+            running = running + cute.arch.shuffle_sync(incl, WARP - 1)
+
+
+class TbeForwardNarrow:
+    """Zero-shuffle, 100%-occupancy forward kernel for narrow rows (nch in
+    {1, 2, 4}: D = 4, 8, 16, 32). Each group of ``nch`` lanes owns one bag
+    directly (256 // nch bags per CTA), eliminating _group_stream's per-bag
+    SHFL storm and using a flat 1D grid under VBE."""
+
+    THREADS = 256
+
+    def __init__(
+        self,
+        w_dtype,
+        idx_dtype,
+        bounds_check: bool,
+        weighted: bool,
+        vec: int,
+        nch: int,
+        vbe: bool,
+    ):
+        self.w_dtype = w_dtype
+        self.half_ty = {cutlass.Float16: "f16", cutlass.BFloat16: "bf16"}.get(w_dtype)
+        self.idx_dtype = idx_dtype
+        self.bounds_check = bounds_check
+        self.weighted = weighted
+        self.vec = vec
+        self.nch = nch  # 1, 2, or 4
+        self.log2_nch = nch.bit_length() - 1
+        self.bags_per_cta = self.THREADS // nch
+        self.vbe = vbe
+
+    @cute.jit
+    def __call__(
+        self,
+        out_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        off_ptr: cute.Pointer,
+        w_ptr: cute.Pointer,
+        meta_ptr: cute.Pointer,
+        psw_ptr: cute.Pointer,
+        warn_ptr: cute.Pointer,
+        rofs_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        total_D: Int32,
+        B: Int32,
+        T: Int32,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ):
+        mOff = cute.make_tensor(off_ptr, cute.make_layout(1 << 30))
+        mMeta = cute.make_tensor(
+            meta_ptr, cute.make_layout((T, META_COLS), stride=(META_COLS, 1))
+        )
+        grid_y = Int32(1) if const_expr(self.vbe) else T
+        self.narrow_kernel(
+            out_ptr,
+            idx_ptr,
+            mOff,
+            w_ptr,
+            mMeta,
+            psw_ptr,
+            warn_ptr,
+            rofs_ptr,
+            bofs_ptr,
+            blk_offs_ptr,
+            total_D,
+            B,
+            T,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[self.THREADS, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def narrow_kernel(  # noqa: C901
+        self,
+        out_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        mOff: cute.Tensor,
+        w_ptr: cute.Pointer,
+        mMeta: cute.Tensor,
+        psw_ptr: cute.Pointer,
+        warn_ptr: cute.Pointer,
+        rofs_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        total_D: Int32,
+        B: Int32,
+        T: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bx, by, _ = cute.arch.block_idx()
+        lane = tidx % WARP
+        c = tidx & (self.nch - 1)
+        bag_in_cta = tidx >> self.log2_nch
+
+        t = by
+        bx_local = bx
+        active_cta = True
+        if const_expr(self.vbe):
+            mBlk = cute.make_tensor(blk_offs_ptr, cute.make_layout(1 << 20))
+            tot_blks = Int32(mBlk[T])
+            if bx >= tot_blks:
+                active_cta = False
+            else:
+                lo = Int32(0)
+                hi = T
+                while lo + 1 < hi:
+                    mid = (lo + hi) >> 1
+                    if Int32(mBlk[mid]) <= bx:
+                        lo = mid
+                    else:
+                        hi = mid
+                t = lo
+                bx_local = bx - Int32(mBlk[lo])
+
+        if active_cta:
+            gt = Int32(mMeta[t, META_FEATURE])
+            B_t = B
+            b_start = gt * B
+            if const_expr(self.vbe):
+                mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
+                b_start = Int32(mBofs[gt])
+                B_t = Int32(mBofs[gt + 1]) - b_start
+            b = bx_local * self.bags_per_cta + bag_in_cta
+            valid_bag = b < B_t
+            tbl_off = Int64(mMeta[t, META_TABLE_OFFSET])
+            D = Int32(mMeta[t, META_D])
+            num_rows = Int64(mMeta[t, META_NUM_ROWS])
+            col = Int64(c * self.vec)
+            row_bytes = Int64(D) * (self.w_dtype.width // 8)
+            lane_base = _addr(w_ptr, tbl_off + col, self.w_dtype)
+
+            mIdx = cute.make_tensor(idx_ptr, cute.make_layout(1 << 30))
+            mPsw = cute.make_tensor(psw_ptr, cute.make_layout(1 << 30))
+
+            start = Int64(0)
+            end = Int64(0)
+            if valid_bag:
+                bt = b_start + b
+                start = Int64(mOff[bt])
+                end = Int64(mOff[bt + 1])
+
+            acc = cute.make_rmem_tensor((self.vec,), Float32)
+            acc.fill(0.0)
+            frag = cute.make_rmem_tensor((self.vec,), self.w_dtype)
+            bad_cnt = Int32(0)
+
+            p = start
+            while p < end:
+                idx = self.idx_dtype(mIdx[p])
+                if const_expr(self.bounds_check):
+                    bad = (idx != -1) & ((idx < 0) | (Int64(idx) >= num_rows))
+                    if bad:
+                        idx = self.idx_dtype(0)
+                        if c == 0:
+                            mIdx[p] = idx
+                            bad_cnt = bad_cnt + 1
+                if idx != -1:
+                    _loadn(
+                        lane_base + Int64(cutlass.Uint32(idx)) * row_bytes,
+                        frag,
+                        self.w_dtype,
+                        self.vec,
+                    )
+                    if const_expr(self.weighted):
+                        w = Float32(mPsw[p])
+                        acc.store(acc.load() + frag.load().to(Float32) * w)
+                    elif const_expr(self.half_ty is None):
+                        acc.store(acc.load() + frag.load())
+                    else:
+                        _acc_add_half8(acc, frag, self.half_ty, self.vec)
+                p = p + 1
+
+            if const_expr(self.bounds_check):
+                if cute.arch.vote_ballot_sync(bad_cnt > 0) != 0:
+                    tot_bad = _redux_add(bad_cnt, cutlass.Uint32(0xFFFFFFFF))
+                    if (lane == 0) & (tot_bad > 0):
+                        cute.arch.atomic_add(warn_ptr, Int64(tot_bad))
+
+            if valid_bag:
+                if const_expr(self.vbe):
+                    mRofs = cute.make_tensor(rofs_ptr, cute.make_layout(1 << 30))
+                    o_off = Int64(mRofs[b_start + b]) + col
+                else:
+                    o_off = Int64(b) * total_D + Int64(mMeta[t, META_OUT_OFFSET]) + col
+                _storen(_addr(out_ptr, o_off, Float32), acc, Float32, self.vec)
 
 
 class TbeForward:
@@ -298,15 +545,18 @@ class TbeForward:
         warn_ptr: cute.Pointer,
         rofs_ptr: cute.Pointer,
         bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
         total_D: Int32,
         B: Int32,
         T: Int32,
+        grid_x: Int32,
         stream: cuda.CUstream,
     ):
         mOff = cute.make_tensor(off_ptr, cute.make_layout(1 << 30))
         mMeta = cute.make_tensor(
             meta_ptr, cute.make_layout((T, META_COLS), stride=(META_COLS, 1))
         )
+        grid_y = Int32(1) if const_expr(self.vbe) else T
         self.forward_kernel(
             out_ptr,
             idx_ptr,
@@ -317,10 +567,12 @@ class TbeForward:
             warn_ptr,
             rofs_ptr,
             bofs_ptr,
+            blk_offs_ptr,
             total_D,
             B,
+            T,
         ).launch(
-            grid=[cute.ceil_div(B, self.warps * WARP), T, 1],
+            grid=[grid_x, grid_y, 1],
             block=[WARP * self.warps, 1, 1],
             stream=stream,
         )
@@ -330,7 +582,12 @@ class TbeForward:
         if const_expr(self.weighted):
             acc.store(acc.load() + frag.load().to(Float32) * w)
         elif const_expr(self.half_ty is None):  # fp32 rows
-            acc.store(acc.load() + frag.load())
+            if const_expr(self.vec == 8):
+                _acc_add_f32x8(acc, frag)
+            elif const_expr(self.vec == 4):
+                _acc_add_f32x4(acc, frag)
+            else:
+                acc.store(acc.load() + frag.load())
         else:
             _acc_add_half8(acc, frag, self.half_ty, self.vec)
 
@@ -347,7 +604,8 @@ class TbeForward:
     def _load_indices(
         self, mIdx, pos, end, lane, num_rows, warn_ptr, first_pass, gmask
     ):
-        """Group lane l gets index[pos + l] (pos + l < end); out-of-range ones repaired."""
+        """Group lane l gets index[pos + l] (pos + l < end) narrowed to Int32
+        after bounds repair (all HBM tables have < 2^31 rows; -1 preserved)."""
         my_idx = self.idx_dtype(0)
         if pos + lane < end:
             my_idx = self.idx_dtype(mIdx[pos + lane])
@@ -367,10 +625,10 @@ class TbeForward:
                         mIdx[pos + lane] = my_idx
                 if (lane == 0) & first_pass:
                     cute.arch.atomic_add(warn_ptr, Int64(nbad))
-        return my_idx
+        return Int32(my_idx)
 
     @cute.kernel
-    def forward_kernel(
+    def forward_kernel(  # noqa: C901
         self,
         out_ptr: cute.Pointer,
         idx_ptr: cute.Pointer,
@@ -381,146 +639,90 @@ class TbeForward:
         warn_ptr: cute.Pointer,
         rofs_ptr: cute.Pointer,
         bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
         total_D: Int32,
         B: Int32,
+        T: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        bx, t, _ = cute.arch.block_idx()
+        bx, by, _ = cute.arch.block_idx()
         lane = tidx % WARP
-        b0 = (bx * self.warps + tidx // WARP) * WARP
-        gt = Int32(mMeta[t, META_FEATURE])
-        B_t = B  # this feature's batch size (B = max over features under VBE)
-        b_start = gt * B
-        if const_expr(self.vbe):
-            mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
-            b_start = Int32(mBofs[gt])
-            B_t = Int32(mBofs[gt + 1]) - b_start
-        if b0 < B_t:
-            nb = cutlass.min(B_t - b0, WARP)
-            bt0 = b_start + b0
-            tbl_off = Int64(mMeta[t, META_TABLE_OFFSET])
-            D = Int32(mMeta[t, META_D])
-            out_off = Int64(mMeta[t, META_OUT_OFFSET])
-            num_rows = Int64(mMeta[t, META_NUM_ROWS])
-            rpw = Int32(1)
-            if const_expr(self.vec == VEC):
-                rpw = Int32(mMeta[t, META_RPW])
-            magic = Int32(mMeta[t, META_SLOT_MAGIC])
-            nch = D // self.vec  # vec-element chunks per row
-            slot = (lane * magic) >> 16  # lane // nch without a divide
-            c_in = lane - slot * nch
-            row_bytes = Int64(D) * (self.w_dtype.width // 8)
-            # Bag k of this warp spans [start(k), start(k+1)); lane k holds start(k)
-            # relative to the warp's first index (Int32 positions from here on).
-            g_start = Int64(0)
-            if lane < nb:
-                g_start = Int64(mOff[bt0 + lane])
-            g0 = cute.arch.shuffle_sync(g_start, 0)
-            s_end = Int32(Int64(mOff[bt0 + nb]) - g0)
-            my_start = Int32(g_start - g0)
-            mIdx = cute.make_tensor(idx_ptr + g0, cute.make_layout(s_end + WARP))
-            mPsw = cute.make_tensor(psw_ptr + g0, cute.make_layout(s_end + WARP))
-            out_row0 = Int64(b0) * total_D + out_off
-            # Lane k holds bag k's output element offset (VBE: from the metadata).
-            my_out = Int64(0)
-            if const_expr(self.vbe):
-                if lane < nb:
-                    my_out = Int64(
-                        cute.make_tensor(rofs_ptr, cute.make_layout(1 << 30))[
-                            bt0 + lane
-                        ]
-                    )
+        wid = tidx // WARP
 
-            if rpw == 1:
-                self._warp_stream(
-                    out_ptr,
-                    w_ptr,
-                    mIdx,
-                    mPsw,
-                    warn_ptr,
-                    tbl_off,
-                    out_row0,
-                    total_D,
-                    row_bytes,
-                    num_rows,
-                    nch,
-                    lane,
-                    nb,
-                    s_end,
-                    my_start,
-                    my_out,
-                )
-            elif const_expr(self.narrow == "packed"):
-                self._packed_bags(
-                    out_ptr,
-                    w_ptr,
-                    mIdx,
-                    mPsw,
-                    warn_ptr,
-                    tbl_off,
-                    out_row0,
-                    total_D,
-                    row_bytes,
-                    num_rows,
-                    nch,
-                    lane,
-                    slot,
-                    c_in,
-                    rpw,
-                    nb,
-                    s_end,
-                    my_start,
-                    my_out,
-                )
+        t = by
+        bx_local = bx
+        active_cta = True
+        if const_expr(self.vbe):
+            mBlk = cute.make_tensor(blk_offs_ptr, cute.make_layout(1 << 20))
+            tot_blks = Int32(mBlk[T])
+            if bx >= tot_blks:
+                active_cta = False
             else:
-                # Lane groups: a group is the lanes covering one row (the whole warp
-                # when D/vec >= 32, else rpw groups of nch lanes). Group g owns a
-                # contiguous run of the warp's bags and walks their indices as one flat
-                # stream. Groups diverge, so their shuffles/votes use the group mask.
-                grpw = cutlass.select_(rpw == 1, Int32(WARP), nch)
-                grp = cutlass.select_(rpw == 1, Int32(0), slot)
-                glane = lane - grp * grpw
-                gbase = grp * grpw
-                gmask = cutlass.select_(
-                    grpw == WARP,
-                    cutlass.Uint32(0xFFFFFFFF),
-                    ((cutlass.Uint32(1) << cutlass.Uint32(grpw)) - cutlass.Uint32(1))
-                    << cutlass.Uint32(gbase),
-                )
-                bpg = (nb + rpw - 1) // rpw
-                kb0 = cutlass.min(grp * bpg, nb)
-                kb1 = cutlass.min(kb0 + bpg, nb)
-                # Converged here: hand each group its bag starts (group lane i: bags
-                # kb0 + i and kb0 + grpw + i) and its stream bounds.
-                sa = cute.arch.shuffle_sync(
-                    my_start, cutlass.min(kb0 + glane, WARP - 1)
-                )
-                sb = cute.arch.shuffle_sync(
-                    my_start, cutlass.min(kb0 + grpw + glane, WARP - 1)
-                )
-                oa = Int64(0)
-                ob = Int64(0)
+                lo = Int32(0)
+                hi = T
+                while lo + 1 < hi:
+                    mid = (lo + hi) >> 1
+                    if Int32(mBlk[mid]) <= bx:
+                        lo = mid
+                    else:
+                        hi = mid
+                t = lo
+                bx_local = bx - Int32(mBlk[lo])
+
+        smem = cutlass_utils.SmemAllocator()
+        smem_lay = cute.make_layout((self.warps, WARP), stride=(WARP, 1))
+        s_start = smem.allocate_tensor(Int32, smem_lay, byte_alignment=16)
+        s_out = smem.allocate_tensor(Int64, smem_lay, byte_alignment=16)
+
+        if active_cta:
+            b0 = (bx_local * self.warps + wid) * WARP
+            gt = Int32(mMeta[t, META_FEATURE])
+            B_t = B
+            b_start = gt * B
+            if const_expr(self.vbe):
+                mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
+                b_start = Int32(mBofs[gt])
+                B_t = Int32(mBofs[gt + 1]) - b_start
+            if b0 < B_t:
+                nb = cutlass.min(B_t - b0, WARP)
+                bt0 = b_start + b0
+                tbl_off = Int64(mMeta[t, META_TABLE_OFFSET])
+                D = Int32(mMeta[t, META_D])
+                out_off = Int64(mMeta[t, META_OUT_OFFSET])
+                num_rows = Int64(mMeta[t, META_NUM_ROWS])
+                rpw = Int32(1)
+                if const_expr(self.vec == VEC):
+                    rpw = Int32(mMeta[t, META_RPW])
+                magic = Int32(mMeta[t, META_SLOT_MAGIC])
+                nch = D // self.vec  # vec-element chunks per row
+                slot = (lane * magic) >> 16  # lane // nch without a divide
+                c_in = lane - slot * nch
+                row_bytes = Int64(D) * (self.w_dtype.width // 8)
+                # Bag k of this warp spans [start(k), start(k+1)); lane k holds start(k)
+                # relative to the warp's first index (Int32 positions from here on).
+                g_start = Int64(0)
+                if lane < nb:
+                    g_start = Int64(mOff[bt0 + lane])
+                g0 = cute.arch.shuffle_sync(g_start, 0)
+                s_end = Int32(Int64(mOff[bt0 + nb]) - g0)
+                my_start = Int32(g_start - g0)
+                mIdx = cute.make_tensor(idx_ptr + g0, cute.make_layout(s_end + WARP))
+                mPsw = cute.make_tensor(psw_ptr + g0, cute.make_layout(s_end + WARP))
+                out_row0 = Int64(b0) * total_D + out_off
+                # Lane k holds bag k's output element offset (VBE: from the metadata).
+                my_out = Int64(0)
                 if const_expr(self.vbe):
-                    oa = cute.arch.shuffle_sync(
-                        my_out, cutlass.min(kb0 + glane, WARP - 1)
-                    )
-                    ob = cute.arch.shuffle_sync(
-                        my_out, cutlass.min(kb0 + grpw + glane, WARP - 1)
-                    )
-                gs0 = cutlass.select_(
-                    kb0 < nb,
-                    cute.arch.shuffle_sync(my_start, cutlass.min(kb0, WARP - 1)),
-                    s_end,
-                )
-                gs1 = cutlass.select_(
-                    kb1 < nb,
-                    cute.arch.shuffle_sync(my_start, cutlass.min(kb1, WARP - 1)),
-                    s_end,
-                )
-                if (grp < rpw) & (kb0 < kb1):
-                    self._group_stream(
-                        w_ptr,
+                    if lane < nb:
+                        my_out = Int64(
+                            cute.make_tensor(rofs_ptr, cute.make_layout(1 << 30))[
+                                bt0 + lane
+                            ]
+                        )
+
+                if rpw == 1:
+                    self._warp_stream(
                         out_ptr,
+                        w_ptr,
                         mIdx,
                         mPsw,
                         warn_ptr,
@@ -530,19 +732,83 @@ class TbeForward:
                         row_bytes,
                         num_rows,
                         nch,
-                        glane,
-                        gbase,
-                        grpw,
-                        gmask,
-                        kb0,
-                        kb1,
-                        gs0,
-                        gs1,
-                        sa,
-                        sb,
-                        oa,
-                        ob,
+                        lane,
+                        nb,
+                        s_end,
+                        my_start,
+                        my_out,
                     )
+                elif const_expr(self.narrow == "packed"):
+                    self._packed_bags(
+                        out_ptr,
+                        w_ptr,
+                        mIdx,
+                        mPsw,
+                        warn_ptr,
+                        tbl_off,
+                        out_row0,
+                        total_D,
+                        row_bytes,
+                        num_rows,
+                        nch,
+                        lane,
+                        slot,
+                        c_in,
+                        rpw,
+                        nb,
+                        s_end,
+                        my_start,
+                        my_out,
+                    )
+                else:
+                    # Stage per-bag starts and VBE output offsets in SMEM before
+                    # diverging into lane groups: replaces 6 live regs (sa/sb/oa/ob)
+                    # and ~80 masked SHFL.IDX instructions with single LDS reads.
+                    s_start[wid, lane] = my_start
+                    if const_expr(self.vbe):
+                        s_out[wid, lane] = my_out
+                    cute.arch.sync_warp()
+                    grpw = nch
+                    grp = slot
+                    glane = lane - grp * grpw
+                    gbase = grp * grpw
+                    gmask = (
+                        (cutlass.Uint32(1) << cutlass.Uint32(grpw)) - cutlass.Uint32(1)
+                    ) << cutlass.Uint32(gbase)
+                    bpg = (nb + rpw - 1) // rpw
+                    kb0 = cutlass.min(grp * bpg, nb)
+                    kb1 = cutlass.min(kb0 + bpg, nb)
+                    if (grp < rpw) & (kb0 < kb1):
+                        gs0 = s_start[wid, kb0]
+                        gs1 = cutlass.select_(
+                            kb1 < nb,
+                            s_start[wid, cutlass.min(kb1, WARP - 1)],
+                            s_end,
+                        )
+                        self._group_stream(
+                            w_ptr,
+                            out_ptr,
+                            mIdx,
+                            mPsw,
+                            warn_ptr,
+                            tbl_off,
+                            out_row0,
+                            total_D,
+                            row_bytes,
+                            num_rows,
+                            nch,
+                            wid,
+                            glane,
+                            gbase,
+                            grpw,
+                            gmask,
+                            kb0,
+                            kb1,
+                            gs0,
+                            gs1,
+                            s_start,
+                            s_out,
+                        )
 
     @cute.jit
     def _warp_stream(
@@ -607,27 +873,32 @@ class TbeForward:
                         ok = (j + u < n) & (row != -1)
                         if ok:
                             _loadn(
-                                lane_base + Int64(row) * row_bytes,
+                                lane_base + Int64(cutlass.Uint32(row)) * row_bytes,
                                 frags[u],
                                 self.w_dtype,
                                 self.vec,
                             )
                         oks.append(ok)
-                    for u in cutlass.range_constexpr(self.unroll):
-                        if oks[u]:
-                            self._accumulate(acc, frags[u], ws[u])
-                        if j + u < n:
-                            cur, cur_end = self._flush_bags(
-                                acc,
-                                p0 + j + u + 1,
-                                cur,
-                                cur_end,
-                                nb,
-                                s_end,
-                                my_start,
-                                lane_ok,
-                                flush,
-                            )
+                    if p0 + j + self.unroll < cur_end:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                    else:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                            if j + u < n:
+                                cur, cur_end = self._flush_bags(
+                                    acc,
+                                    p0 + j + u + 1,
+                                    cur,
+                                    cur_end,
+                                    nb,
+                                    s_end,
+                                    my_start,
+                                    lane_ok,
+                                    flush,
+                                )
 
     @cute.jit
     def _packed_bags(
@@ -685,7 +956,7 @@ class TbeForward:
                         ok = (r < n) & (row != -1)
                         if ok:
                             _loadn(
-                                lane_base + Int64(row) * row_bytes,
+                                lane_base + Int64(cutlass.Uint32(row)) * row_bytes,
                                 frags[u],
                                 self.w_dtype,
                                 VEC,
@@ -694,7 +965,8 @@ class TbeForward:
                     for u in cutlass.range_constexpr(self.unroll):
                         if oks[u]:
                             self._accumulate(acc, frags[u], ws[u])
-            _reduce_slots(acc, lane, nch, rpw)
+            if end - start > 1:
+                _reduce_slots(acc, lane, nch, rpw)
             o_addr = self._out_addr(
                 out_ptr,
                 _addr(out_ptr, out_row0 + col, Float32),
@@ -724,21 +996,20 @@ class TbeForward:
 
     @cute.jit
     def _flush_group_bags(self, acc, p, cur, cur_end, lane_ok, flush):
-        """_flush_bags for a lane group's bags kb0..kb1. flush = (out_ptr,
-        out_base, col, total_D, kb0, kb1, gs1, sa, sb, oa, ob, gbase, grpw,
-        gmask)."""
-        out_ptr, out_base, col, total_D, kb0, kb1, gs1, sa, sb, oa, ob = flush[:11]
-        gbase, grpw, gmask = flush[11:]
+        """_flush_bags for a lane group's bags kb0..kb1 using SMEM-staged starts
+        and VBE output offsets."""
+        out_ptr, out_base, col, total_D, wid, kb1, gs1, s_start, s_out = flush
         while (cur < kb1) & (cur_end == p):
-            o_addr = self._group_out_addr(
-                out_ptr, out_base, cur, col, total_D, kb0, oa, ob, gbase, grpw, gmask
-            )
+            if const_expr(self.vbe):
+                o_addr = _addr(out_ptr, s_out[wid, cur] + col, Float32)
+            else:
+                o_addr = out_base + Int64(cur) * total_D * 4
             if lane_ok:
                 _storen(o_addr, acc, Float32, self.vec)
             acc.fill(0.0)
             cur = cur + 1
-            cur_end = self._bag_start(
-                cur + 1, kb0, kb1, gs1, sa, sb, gbase, grpw, gmask
+            cur_end = cutlass.select_(
+                cur + 1 < kb1, s_start[wid, cutlass.min(cur + 1, WARP - 1)], gs1
             )
         return cur, cur_end
 
@@ -763,6 +1034,7 @@ class TbeForward:
         row_bytes,
         num_rows,
         nch,
+        wid,
         glane,
         gbase,
         grpw,
@@ -771,10 +1043,8 @@ class TbeForward:
         kb1,
         gs0,
         gs1,
-        sa,
-        sb,
-        oa,
-        ob,
+        s_start,
+        s_out,
     ):
         for cbase in cutlass.range(
             0, nch, grpw
@@ -784,8 +1054,7 @@ class TbeForward:
             col = Int64(cutlass.select_(lane_ok, chunk * self.vec, 0))
             lane_base = _addr(w_ptr, tbl_off + col, self.w_dtype)
             out_base = _addr(out_ptr, out_row0 + col, Float32)
-            flush = (out_ptr, out_base, col, total_D, kb0, kb1, gs1, sa, sb, oa, ob)
-            flush += (gbase, grpw, gmask)
+            flush = (out_ptr, out_base, col, total_D, wid, kb1, gs1, s_start, s_out)
             acc = cute.make_rmem_tensor((self.vec,), Float32)
             acc.fill(0.0)
             frags = [
@@ -794,8 +1063,8 @@ class TbeForward:
             ]
             # Flush bags that end at position gs0 (empty bags emit zeros).
             cur = kb0
-            cur_end = self._bag_start(
-                kb0 + 1, kb0, kb1, gs1, sa, sb, gbase, grpw, gmask
+            cur_end = cutlass.select_(
+                kb0 + 1 < kb1, s_start[wid, cutlass.min(kb0 + 1, WARP - 1)], gs1
             )
             cur, cur_end = self._flush_group_bags(
                 acc, gs0, cur, cur_end, lane_ok, flush
@@ -820,43 +1089,24 @@ class TbeForward:
                         ok = (j + u < n) & (row != -1)
                         if ok:
                             _loadn(
-                                lane_base + Int64(row) * row_bytes,
+                                lane_base + Int64(cutlass.Uint32(row)) * row_bytes,
                                 frags[u],
                                 self.w_dtype,
                                 self.vec,
                             )
                         oks.append(ok)
-                    for u in cutlass.range_constexpr(self.unroll):
-                        if oks[u]:
-                            self._accumulate(acc, frags[u], ws[u])
-                        if j + u < n:
-                            cur, cur_end = self._flush_group_bags(
-                                acc, p0 + j + u + 1, cur, cur_end, lane_ok, flush
-                            )
-
-    @cute.jit
-    def _group_val(self, k, kb0, va, vb, gbase, grpw, gmask):
-        """Group bag k's value, spread over group lanes as va (bags kb0..) / vb."""
-        j = k - kb0
-        a = cute.arch.shuffle_sync(va, gbase + cutlass.min(j, grpw - 1), mask=gmask)
-        b = cute.arch.shuffle_sync(vb, gbase + cutlass.max(j - grpw, 0), mask=gmask)
-        return cutlass.select_(j < grpw, a, b)
-
-    @cute.jit
-    def _bag_start(self, k, kb0, kb1, gs1, sa, sb, gbase, grpw, gmask):
-        """Stream position where group bag k starts (gs1 past the group's last bag)."""
-        return cutlass.select_(
-            k >= kb1, gs1, self._group_val(k, kb0, sa, sb, gbase, grpw, gmask)
-        )
-
-    @cute.jit
-    def _group_out_addr(
-        self, out_ptr, out_base, k, col, total_D, kb0, oa, ob, gbase, grpw, gmask
-    ):
-        if const_expr(self.vbe):
-            o = self._group_val(k, kb0, oa, ob, gbase, grpw, gmask)
-            return _addr(out_ptr, o + col, Float32)
-        return out_base + Int64(k) * total_D * 4
+                    if p0 + j + self.unroll < cur_end:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                    else:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                            if j + u < n:
+                                cur, cur_end = self._flush_group_bags(
+                                    acc, p0 + j + u + 1, cur, cur_end, lane_ok, flush
+                                )
 
 
 @dsl_user_op
@@ -3515,6 +3765,7 @@ def _check_output_alignment(meta, total_D: int, vbe: bool) -> None:
 
 _sms_cache: Dict[Any, int] = {}
 _ctr_cache: Dict[Tuple, torch.Tensor] = {}
+_vbe_plan_cache: Dict[Tuple, torch.Tensor] = {}
 
 
 def _sms(dev) -> int:
@@ -3534,26 +3785,49 @@ def _zero_ctr(dev, n: int = 1) -> torch.Tensor:
     return t
 
 
+def _vbe_blk_offs(gmeta, bofs, tile_B: int) -> torch.Tensor:
+    dev = gmeta.device
+    T_g = gmeta.shape[0]
+    key = (dev, T_g)
+    buf = _vbe_plan_cache.get(key)
+    if buf is None:
+        buf = torch.empty(T_g + 1, dtype=torch.int32, device=dev)
+        _vbe_plan_cache[key] = buf
+    _compiled(
+        ("vbe_plan",),
+        VbeBlockPlan,
+        (_ptr(gmeta, 8), _ptr(bofs, 4), _ptr(buf, 4), Int32(T_g), Int32(tile_B)),
+    )
+    return buf
+
+
 _narrow_choice: Dict[Tuple, str] = {}
 
 
 def _forward_groups(meta):
-    """[(vec, meta rows of the features using it)], cached per meta tensor."""
+    """[(kind, vec, nch, meta rows)], cached per meta tensor. Narrow rows
+    (nch in {1, 2, 4}: D = 4, 8, 16, 32) route to TbeForwardNarrow; wider rows
+    route to TbeForward."""
     key = (_tensor_key(meta), meta.shape[0])
     if key not in _vec_groups:
         m = meta.cpu()
-        by_vec: Dict[int, list] = {}
+        by_key: Dict[Tuple[str, int, int], list] = {}
         for t in range(m.shape[0]):
-            v = _vec_for(int(m[t, META_D]), int(m[t, META_TABLE_OFFSET]))
-            by_vec.setdefault(v, []).append(t)
+            d = int(m[t, META_D])
+            v = _vec_for(d, int(m[t, META_TABLE_OFFSET]))
+            nch = d // v
+            if nch == 1:
+                by_key.setdefault(("narrow", v, nch), []).append(t)
+            else:
+                by_key.setdefault(("wide", v, 0), []).append(t)
         _vec_groups[key] = [
-            (v, meta[torch.tensor(ts, device=meta.device)].contiguous())
-            for v, ts in sorted(by_vec.items())
+            (k[0], k[1], k[2], meta[torch.tensor(ts, device=meta.device)].contiguous())
+            for k, ts in sorted(by_key.items())
         ]
     return _vec_groups[key]
 
 
-def tbe_forward(
+def tbe_forward(  # noqa: C901
     weights,
     indices,
     offsets,
@@ -3585,42 +3859,74 @@ def tbe_forward(
         assert vbe_row_output_offsets is not None and vbe_B_offsets.dtype == torch.int32
         assert vbe_row_output_offsets.dtype == torch.int64
     _check_output_alignment(meta, total_D, vbe)
+    groups = _forward_groups(meta)
+    total_B = offsets.numel() - 1 if vbe else B
 
     def launch(narrow, warn_t):
-        for vec, gmeta in _forward_groups(meta):
-            key = (
-                "fwd",
-                weights.dtype,
-                indices.dtype,
-                offsets.dtype,
-                bounds_check,
-                unroll,
-                warps,
-                weighted,
-                vec,
-                narrow,
-                vbe,
-            )
-            args = (
-                _ptr(out),
-                _ptr(indices, indices.element_size()),
-                _ptr(offsets, offsets.element_size()),
-                _ptr(weights),
-                _ptr(gmeta, 8),
-                _ptr(per_sample_weights if weighted else out, 4),
-                _ptr(warn_t if bounds_check else meta, 8),
-                _ptr(vbe_row_output_offsets if vbe else gmeta, 8),
-                _ptr(vbe_B_offsets if vbe else out, 4),
-                Int32(total_D),
-                Int32(B),
-                Int32(gmeta.shape[0]),
-            )
-            _compiled(
-                key,
-                partial(
-                    TbeForward,
-                    _TORCH_TO_CUTE[weights.dtype],
-                    _TORCH_TO_CUTE[indices.dtype],
+        for kind, vec, nch, gmeta in groups:
+            T_g = gmeta.shape[0]
+            if kind == "narrow":
+                tile_B = TbeForwardNarrow.THREADS // nch
+                if vbe:
+                    blk_offs = _vbe_blk_offs(gmeta, vbe_B_offsets, tile_B)
+                    grid_x = (total_B + tile_B - 1) // tile_B + T_g
+                else:
+                    blk_offs = out
+                    grid_x = (B + tile_B - 1) // tile_B
+                key = (
+                    "fwd_narrow",
+                    weights.dtype,
+                    indices.dtype,
+                    offsets.dtype,
+                    bounds_check,
+                    weighted,
+                    vec,
+                    nch,
+                    vbe,
+                )
+                args = (
+                    _ptr(out),
+                    _ptr(indices, indices.element_size()),
+                    _ptr(offsets, offsets.element_size()),
+                    _ptr(weights),
+                    _ptr(gmeta, 8),
+                    _ptr(per_sample_weights if weighted else out, 4),
+                    _ptr(warn_t if bounds_check else meta, 8),
+                    _ptr(vbe_row_output_offsets if vbe else gmeta, 8),
+                    _ptr(vbe_B_offsets if vbe else out, 4),
+                    _ptr(blk_offs, 4),
+                    Int32(total_D),
+                    Int32(B),
+                    Int32(T_g),
+                    Int32(grid_x),
+                )
+                _compiled(
+                    key,
+                    partial(
+                        TbeForwardNarrow,
+                        _TORCH_TO_CUTE[weights.dtype],
+                        _TORCH_TO_CUTE[indices.dtype],
+                        bounds_check,
+                        weighted,
+                        vec,
+                        nch,
+                        vbe,
+                    ),
+                    args,
+                )
+            else:
+                tile_B = warps * WARP
+                if vbe:
+                    blk_offs = _vbe_blk_offs(gmeta, vbe_B_offsets, tile_B)
+                    grid_x = (total_B + tile_B - 1) // tile_B + T_g
+                else:
+                    blk_offs = out
+                    grid_x = (B + tile_B - 1) // tile_B
+                key = (
+                    "fwd",
+                    weights.dtype,
+                    indices.dtype,
+                    offsets.dtype,
                     bounds_check,
                     unroll,
                     warps,
@@ -3628,14 +3934,50 @@ def tbe_forward(
                     vec,
                     narrow,
                     vbe,
-                ),
-                args,
-            )
+                )
+                args = (
+                    _ptr(out),
+                    _ptr(indices, indices.element_size()),
+                    _ptr(offsets, offsets.element_size()),
+                    _ptr(weights),
+                    _ptr(gmeta, 8),
+                    _ptr(per_sample_weights if weighted else out, 4),
+                    _ptr(warn_t if bounds_check else meta, 8),
+                    _ptr(vbe_row_output_offsets if vbe else gmeta, 8),
+                    _ptr(vbe_B_offsets if vbe else out, 4),
+                    _ptr(blk_offs, 4),
+                    Int32(total_D),
+                    Int32(B),
+                    Int32(T_g),
+                    Int32(grid_x),
+                )
+                _compiled(
+                    key,
+                    partial(
+                        TbeForward,
+                        _TORCH_TO_CUTE[weights.dtype],
+                        _TORCH_TO_CUTE[indices.dtype],
+                        bounds_check,
+                        unroll,
+                        warps,
+                        weighted,
+                        vec,
+                        narrow,
+                        vbe,
+                    ),
+                    args,
+                )
 
     # Strategy is chosen once per model (meta) and kept: VBE batch sizes change
     # every step, and re-timing on each new shape would cost more than it saves.
+    # Narrow-only modules never enter TbeForward's grouped/packed branch.
+    has_wide_vec8 = any(k == "wide" and v == VEC for k, v, _, _ in groups)
     tkey = (_tensor_key(meta), weighted, weights.dtype, vbe)
-    mode = os.environ.get("CUTE_TBE_FWD_NARROW") or _narrow_choice.get(tkey)
+    mode = (
+        os.environ.get("CUTE_TBE_FWD_NARROW")
+        or _narrow_choice.get(tkey)
+        or (None if has_wide_vec8 else "grouped")
+    )
     if mode is None:
         # First call for this shape: the real launch (bounds check counted once),
         # then time both narrow-row strategies on the now-repaired indices with a
