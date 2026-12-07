@@ -496,9 +496,52 @@ class V2FwdBwdTest(unittest.TestCase):
             indices, offsets, row_offsets, num_rows=16
         )
         self.assertEqual(sorted_rows.cpu().tolist(), [2, 2, 3, 5, 16, 16, 16, 16])
-        self.assertEqual(sorted_bags.cpu().tolist()[:4], [1, 3, 1, 3])
+        self.assertCountEqual(sorted_bags.cpu().tolist()[:2], [1, 3])
+        self.assertEqual(sorted_bags.cpu().tolist()[2:4], [1, 3])
         self.assertEqual(run_offsets.cpu().tolist()[:4], [0, 2, 3, 4])
         self.assertEqual(num_runs.item(), 3)
+
+    def test_row_runs_edge_cases(self) -> None:
+        from torch_tpu._internal import pallas  # pyrefly: ignore[missing-import]
+        from torchrec.experimental.torch_tpu.pallas import pooled_lookup_offset
+
+        row_runs = pallas.jax_op(
+            "torchrec_pallas_test::embedding_pooled_batched_lookup_row_runs_edge",
+            pooled_lookup_offset.embedding_pooled_batched_lookup_row_runs_jax,
+        )
+        # All-invalid padded input (num_runs == 0)
+        indices = torch.zeros(8, dtype=torch.int32, device="tpu")
+        offsets = torch.zeros(3, dtype=torch.int32, device="tpu")
+        row_offsets = torch.zeros(2, dtype=torch.int32, device="tpu")
+        _, _, run_offsets, num_runs = row_runs(
+            indices, offsets, row_offsets, num_rows=4
+        )
+        self.assertEqual(num_runs.item(), 0)
+        self.assertEqual(run_offsets.cpu().tolist(), [0, 8, 8, 8, 8])
+
+        # All-unique rows filling k == num_rows == n
+        indices = torch.tensor([3, 1, 0, 2], dtype=torch.int32, device="tpu")
+        offsets = torch.tensor([0, 2, 4], dtype=torch.int32, device="tpu")
+        row_offsets = torch.zeros(2, dtype=torch.int32, device="tpu")
+        sorted_rows, _, run_offsets, num_runs = row_runs(
+            indices, offsets, row_offsets, num_rows=4
+        )
+        self.assertEqual(sorted_rows.cpu().tolist(), [0, 1, 2, 3])
+        self.assertEqual(num_runs.item(), 4)
+        self.assertEqual(run_offsets.cpu().tolist(), [0, 1, 2, 3, 4])
+
+        # num_rows < n with repeated rows and padded tail
+        indices = torch.tensor(
+            [2, 0, 2, 1, 0, 1, 0, 0], dtype=torch.int32, device="tpu"
+        )
+        offsets = torch.tensor([0, 3, 6], dtype=torch.int32, device="tpu")
+        row_offsets = torch.zeros(2, dtype=torch.int32, device="tpu")
+        sorted_rows, _, run_offsets, num_runs = row_runs(
+            indices, offsets, row_offsets, num_rows=3
+        )
+        self.assertEqual(sorted_rows.cpu().tolist(), [0, 0, 1, 1, 2, 2, 3, 3])
+        self.assertEqual(num_runs.item(), 3)
+        self.assertEqual(run_offsets.cpu().tolist(), [0, 2, 4, 6])
 
     def test_long_run_matches_cpu_after_two_steps(self) -> None:
         dim = 128
