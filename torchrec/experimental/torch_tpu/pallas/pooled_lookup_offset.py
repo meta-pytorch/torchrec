@@ -380,7 +380,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     Batched pooled embedding lookup on sparse-core parallelizes over batches.
 
     This algorithm performs pooled embedding lookup using indices and offsets. Effectively
-    each subcore is assigned to a group of batches defined by `NUMB_BATCHES_PER_ITERATION`.
+    each subcore is assigned to a group of batches defined by `NUMB_BAGS_PER_ITERATION`.
     A subcore would grab the offsets and create a temporary zeroed out buffer for the pooled
     embeddings. Afterwards a ping-pong style algorithm is performed to overlap the HBM->VMEM
     transfers of ids within `i`th batch, with pooling of the previous embeddings on previous ids
@@ -427,14 +427,12 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     TODO: Return the correct order in non-VBE as well.
     """
     # Only do eight batch at a time since it can fit inside a 16-lane offset load
-    NUMB_BATCHES_PER_ITERATION = 8  # TODO: Tune this parameter
+    NUMB_BAGS_PER_ITERATION = 8  # TODO: Tune this parameter
     LANE_SIZE = 16
-    NUMB_IDS_PROCESSED_PER_STEP = 16  # Gather X number of IDS, indices per bag can vary so we need a fix size here
     IDS_PER_FETCH = 32  # How many embedding rows to fetch into each buffer
     TILE = 8
-    assert NUMB_BATCHES_PER_ITERATION % TILE == 0
-    assert NUMB_IDS_PROCESSED_PER_STEP % TILE == 0
-    assert NUMB_BATCHES_PER_ITERATION + 1 <= LANE_SIZE
+    assert NUMB_BAGS_PER_ITERATION % TILE == 0
+    assert NUMB_BAGS_PER_ITERATION + 1 <= LANE_SIZE
     assert IDS_PER_FETCH % TILE == 0
     assert IDS_PER_FETCH % LANE_SIZE == 0
     assert emb_dim == 8 or emb_dim % LANE_SIZE == 0
@@ -452,14 +450,12 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     numb_cols_chunks = aligned_emb_dim // LANE_SIZE
 
     # Number of chunks (grouping of batch) to compute
-    numb_chunks = (
-        num_batches + NUMB_BATCHES_PER_ITERATION - 1
-    ) // NUMB_BATCHES_PER_ITERATION
+    numb_chunks = (num_batches + NUMB_BAGS_PER_ITERATION - 1) // NUMB_BAGS_PER_ITERATION
 
     # Distribute chunks to number of available subcores
     number_of_blocks = (numb_chunks + total_num_subcores - 1) // total_num_subcores
     grid_blocks = number_of_blocks * total_num_subcores
-    grid_rows = grid_blocks * NUMB_BATCHES_PER_ITERATION
+    grid_rows = grid_blocks * NUMB_BAGS_PER_ITERATION
 
     # Pad offsets to be multiple of lane size 16
     pad_size = grid_rows + LANE_SIZE - offsets.shape[0]
@@ -512,7 +508,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
         out_type=jax.ShapeDtypeStruct((grid_rows, aligned_emb_dim), dev_weights.dtype),
         mesh=mesh,  # pyre-ignore[16]
         compiler_params=pltpu.CompilerParams(
-            disable_bounds_checks=False,
+            disable_bounds_checks=True,
             use_tc_tiling_on_sc=False,  # pyre-ignore[16]
             needs_layout_passes=False,  # pyre-ignore[16]
         ),
@@ -525,7 +521,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                 dev_weights.dtype,  # embedding in vmem
             ),
             pltpu.VMEM(
-                (NUMB_BATCHES_PER_ITERATION, aligned_emb_dim),
+                (NUMB_BAGS_PER_ITERATION, aligned_emb_dim),
                 dev_weights.dtype,  # post pooled emb in vmem
             ),
             pltpu.VMEM((LANE_SIZE,), offsets.dtype),  # output row offsets
@@ -570,7 +566,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
             # Fetch all the offsets in bulk at once that requires to be processed by subcore
             # in bulk implies it grabs all `NUMB_BATCHES_PER_ITERATION` offsets
             base = pl.multiple_of(
-                chunk_id * NUMB_BATCHES_PER_ITERATION,
+                chunk_id * NUMB_BAGS_PER_ITERATION,
                 TILE,
             )
             offset_start = pltpu.make_async_copy(
@@ -610,7 +606,7 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
             output_offsets_start.start()
 
             # Zero out the temporary embedding rows in VMEM
-            for i in range(NUMB_BATCHES_PER_ITERATION):
+            for i in range(NUMB_BAGS_PER_ITERATION):
                 for j in range(numb_cols_chunks):
                     post_pooled_emb_vmem[i, pl.ds(j * LANE_SIZE, LANE_SIZE)] = (
                         jnp.zeros((LANE_SIZE,), dtype=post_pooled_emb_vmem.dtype)
@@ -690,9 +686,9 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
 
             # First bag and last bag to calculate the number of IDS to do at a time
             off_start = offsets_reg[0]
-            off_end = offsets_reg[NUMB_BATCHES_PER_ITERATION]
+            off_end = offsets_reg[NUMB_BAGS_PER_ITERATION]
             aligned_start = (off_start // TILE) * TILE
-            num_group_bags = NUMB_BATCHES_PER_ITERATION
+            num_group_bags = NUMB_BAGS_PER_ITERATION
             num_id_chunks = jnp.where(
                 off_start == off_end,
                 0,
@@ -754,57 +750,58 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                     # Wait for the ids/embedding rows to arrive
                     _wait_for_embeddings(pingpong_id)
 
-                    for i_batch in range(NUMB_BATCHES_PER_ITERATION):
+                    chunk_end = new_base + IDS_PER_FETCH
+
+                    for i_batch in range(NUMB_BAGS_PER_ITERATION):
                         # Get the offsets for this bag
                         bag_start, bag_end = (
                             offsets_reg[i_batch],
                             offsets_reg[i_batch + 1],
                         )
 
-                        # Do masking over ids within a batch. The chunk is tile-aligned
-                        # so it can start before the batch does: mask both ends.
-                        # Because our IDs chuck can span across different bags
-                        chunk_base = aligned_start + i_id_chunk * IDS_PER_FETCH
-                        one = jnp.ones((LANE_SIZE,), dtype=post_pooled_emb_vmem.dtype)
-                        zero = jnp.zeros((LANE_SIZE,), dtype=post_pooled_emb_vmem.dtype)
-                        masks = [
-                            jnp.where(
-                                (chunk_base + row >= bag_start)
-                                & (chunk_base + row < bag_end),
-                                one,
-                                zero,
-                            )
-                            for row in range(IDS_PER_FETCH)
-                        ]
+                        lo = jnp.maximum(bag_start, new_base)
+                        hi = jnp.minimum(bag_end, chunk_end)
 
-                        # Do pooling of the embedding table by going through column dimension
-                        # TODO: Benchmark with different temp arrays for the summation.
-                        @plsc.parallel_loop(0, aligned_emb_dim, step=LANE_SIZE)
-                        def _cols(
-                            i_col, i=i_batch, masks=masks, pingpong_id=pingpong_id
-                        ):
-                            col_ids = pl.ds(i_col, LANE_SIZE)
+                        @pl.when(lo < hi)
+                        def _acc_range(lo=lo, hi=hi, i_batch=i_batch):
+                            row_start = lo - new_base
+                            row_end = hi - new_base
 
-                            # Mask due to the embedding dimension not being alined to the lane-size
-                            lane_ids = i_col + jnp.arange(LANE_SIZE)
-                            valid_lanes = lane_ids < emb_dim
+                            # Do pooling of the embedding table by going through column dimension
+                            # TODO: Benchmark with different temp arrays for the summation.
+                            @plsc.parallel_loop(0, aligned_emb_dim, step=LANE_SIZE)
+                            def _cols(
+                                i_col,
+                                row_start=row_start,
+                                row_end=row_end,
+                                i=i_batch,
+                                pingpong_id=pingpong_id,
+                            ):
+                                col_ids = pl.ds(i_col, LANE_SIZE)
 
-                            # Accumulate it in the first row of temp buffer
-                            total = post_pooled_emb_vmem[i, col_ids]
-
-                            # Each subcore goes through certain number of IDS within its batch
-                            for row in range(IDS_PER_FETCH):
-                                embs_out = buf_vmem[pingpong_id, row, col_ids]
-                                masked_emb = jnp.where(valid_lanes, embs_out, 0)
-                                total = total + jnp.where(
-                                    masks[row] != 0, masked_emb, 0
+                                # Pool only the embeddings that matches alignment and
+                                # accumulate it inside the first row of temp buffer
+                                @pl.loop(
+                                    row_start,
+                                    row_end,
+                                    init_carry=post_pooled_emb_vmem[i, col_ids],
                                 )
-                            post_pooled_emb_vmem[i, col_ids] = total
+                                def _pool_emb(row, acc):
+                                    return acc + buf_vmem[pingpong_id, row, col_ids]
+
+                                total = _pool_emb
+
+                                # Handle uneven emb dimensions
+                                if emb_dim != aligned_emb_dim:
+                                    valid_lanes = (
+                                        i_col + jnp.arange(LANE_SIZE)
+                                    ) < emb_dim
+                                    total = jnp.where(valid_lanes, total, 0)
+
+                                post_pooled_emb_vmem[i, col_ids] = total
 
             # Post pooled_emb_vmem has size (NUMB_BATCHES_PER_ITERATION, aligned_emb_dim)
-            destination_indices = output_rows_vmem.at[
-                pl.ds(0, NUMB_BATCHES_PER_ITERATION)
-            ]
+            destination_indices = output_rows_vmem.at[pl.ds(0, NUMB_BAGS_PER_ITERATION)]
             pltpu.sync_copy(
                 post_pooled_emb_vmem,
                 out_hbm.at[plsc.Indices(destination_indices, ignored_value=-1)],
