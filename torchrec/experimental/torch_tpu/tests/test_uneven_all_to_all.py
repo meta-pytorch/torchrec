@@ -23,7 +23,9 @@ from torchrec.distributed.test_utils.process_runner import (
     SingleProcessContext,
 )
 from torchrec.experimental.torch_tpu.uneven_all_to_all import (
+    _bucket_capacity,
     _pad_segments,
+    _pick_aligned_row_width,
     _unpad_segments,
     maybe_all2all_pooled_uneven_tpu,
     maybe_kjt_a2a_uneven_tpu,
@@ -519,3 +521,145 @@ class UnevenAllToAllTest(unittest.TestCase):
         self, backend: str, device_type: str
     ) -> None:
         self.assertTrue(self._run_backend(backend, device_type, "variable_batch_empty"))
+
+
+class RaggedAllToAllHelperTest(unittest.TestCase):
+    def test_bucket_capacity_bounded_headroom(self) -> None:
+        self.assertEqual(_bucket_capacity(0, min_capacity=16), 16)
+        self.assertEqual(_bucket_capacity(16, min_capacity=16), 16)
+        self.assertEqual(_bucket_capacity(1024, min_capacity=1024), 1024)
+        for size in (17, 100, 1025, 10_000, 100_000, 1_000_001, 20_000_000):
+            bucket = _bucket_capacity(size, min_capacity=16)
+            self.assertGreaterEqual(bucket, size)
+            # Sub-power-of-2 4-step bucketing keeps headroom strictly <= 25%.
+            self.assertLessEqual(bucket - size, size // 4 + 16)
+
+    def test_pick_aligned_row_width(self) -> None:
+        self.assertEqual(_pick_aligned_row_width(0), 128)
+        self.assertEqual(_pick_aligned_row_width(256), 128)
+        self.assertEqual(_pick_aligned_row_width(192), 64)
+        self.assertEqual(_pick_aligned_row_width(96), 32)
+        self.assertEqual(_pick_aligned_row_width(16), 16)
+        self.assertEqual(_pick_aligned_row_width(7), 1)
+
+    @staticmethod
+    def _emulate_ragged_op(
+        group: dist.ProcessGroup,
+    ):
+        def _op(
+            operand: torch.Tensor,
+            output: torch.Tensor,
+            input_offsets: torch.Tensor,
+            send_sizes: torch.Tensor,
+            output_offsets: torch.Tensor,
+            recv_sizes: torch.Tensor,
+            _group_name: str,
+        ) -> torch.Tensor:
+            world = group.size()
+            rank = group.rank()
+            gathered_ops = [torch.empty_like(operand) for _ in range(world)]
+            gathered_in = [torch.empty_like(input_offsets) for _ in range(world)]
+            gathered_send = [torch.empty_like(send_sizes) for _ in range(world)]
+            gathered_out = [torch.empty_like(output_offsets) for _ in range(world)]
+            dist.all_gather(gathered_ops, operand.contiguous(), group=group)
+            dist.all_gather(gathered_in, input_offsets.contiguous(), group=group)
+            dist.all_gather(gathered_send, send_sizes.contiguous(), group=group)
+            dist.all_gather(gathered_out, output_offsets.contiguous(), group=group)
+            result = output.clone()
+            for src in range(world):
+                cnt = int(gathered_send[src][rank].item())
+                if cnt == 0:
+                    continue
+                src_off = int(gathered_in[src][rank].item())
+                dst_off = int(gathered_out[src][rank].item())
+                result[dst_off : dst_off + cnt] = gathered_ops[src][
+                    src_off : src_off + cnt
+                ]
+            return result
+
+        return _op
+
+    @classmethod
+    def _run_emulated_ragged(
+        cls, ctx: SingleProcessContext, rank: int, world_size: int
+    ) -> None:
+        from torchrec.distributed.comm_ops import (
+            get_gradient_division,
+            set_gradient_division,
+        )
+
+        group = ctx.pg
+        if group is None:
+            raise AssertionError("process group is not initialized")
+        device = torch.device("cpu")
+        fake_op = cls._emulate_ragged_op(group)
+        prev_gdiv = get_gradient_division()
+        set_gradient_division(False)
+        try:
+            with (
+                patch(
+                    "torchrec.experimental.torch_tpu.uneven_all_to_all._can_use_ragged",
+                    return_value=True,
+                ),
+                patch(
+                    "torchrec.experimental.torch_tpu.uneven_all_to_all._ragged_operator",
+                    return_value=fake_op,
+                ),
+                patch(
+                    "torchrec.experimental.torch_tpu.uneven_all_to_all._sync_tpu_tensors",
+                ),
+            ):
+                UnevenAllToAllTest._assert_kjt_all_to_all(
+                    rank, world_size, group, device
+                )
+                UnevenAllToAllTest._assert_pooled_all_to_all(
+                    rank, world_size, group, device
+                )
+                UnevenAllToAllTest._assert_variable_batch_all_to_all(
+                    rank, world_size, group, device, empty_ranks=False
+                )
+                UnevenAllToAllTest._assert_variable_batch_all_to_all(
+                    rank, world_size, group, device, empty_ranks=True
+                )
+                # Also verify unaligned KJT with an empty peer in the middle
+                # (all_ld must stay 0 for empty peers so seg_lengths prefix sums stay aligned).
+                mid_empty_in = [131, 0] if rank == 0 else [0, 77]
+                mid_empty_out = [131, 0] if rank == 0 else [0, 77]
+                mid_t = torch.arange(sum(mid_empty_in), dtype=torch.int32) + rank * 1000
+                mid_res = maybe_kjt_a2a_uneven_tpu(
+                    group, [mid_t], [mid_empty_in], [mid_empty_out], device
+                )
+                if mid_res is None:
+                    raise AssertionError("expected ragged KJT output")
+                torch.testing.assert_close(mid_res[0], mid_t)
+
+                # Also verify gradient_division=True scales pooled gradients by 1/world_size.
+                set_gradient_division(True)
+                bs_per_rank = [2, 2]
+                dim_per_rank = [2, 4]
+                pooled_in = torch.ones(
+                    sum(bs_per_rank), dim_per_rank[rank], requires_grad=True
+                )
+                pooled_out = maybe_all2all_pooled_uneven_tpu(
+                    group,
+                    pooled_in,
+                    bs_per_rank,
+                    dim_per_rank,
+                    has_codecs=False,
+                    even_all_to_all=MagicMock(),
+                )
+                if pooled_out is None:
+                    raise AssertionError("expected ragged pooled output")
+                pooled_out.sum().backward()
+                torch.testing.assert_close(
+                    pooled_in.grad, torch.full_like(pooled_in, 1.0 / world_size)
+                )
+        finally:
+            set_gradient_division(prev_gdiv)
+
+    def test_emulated_ragged_paths_match_reference(self) -> None:
+        run_local_multi_process_func(
+            func=self._run_emulated_ragged,
+            world_size=2,
+            backend="gloo",
+        )
