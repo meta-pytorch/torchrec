@@ -41,6 +41,18 @@ from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 T = TypeVar("T")
 
 
+def _empty_on(
+    stream: Optional[torch.Stream],
+    numel: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    if stream is None:
+        return torch.empty(numel, dtype=dtype, device=device)
+    with torch.get_device_module(device).stream(stream):
+        return torch.empty(numel, dtype=dtype, device=device)
+
+
 def _kjt_tensor_fields(kjt: KeyedJaggedTensor) -> List[Tuple[str, torch.Tensor]]:
     """The KJT's required tensor members in a fixed order.
 
@@ -361,11 +373,14 @@ def inplace_copy_to_gpu(
     source_tensors: List[torch.Tensor],
     destination_tensors: List[torch.Tensor],
     memcpy_stream: torch.Stream,
+    wait_for_current_stream: bool = True,
 ) -> None:
     """Copy flattened CPU tensors into preallocated GPU tensors.
 
-    The dedicated memcpy stream waits for the current stream, which allocated the
-    destination storage, before issuing the nonblocking ``copy_`` operations.
+    By default the dedicated memcpy stream waits for the current stream, which
+    allocated the destination storage, before issuing the nonblocking ``copy_``
+    operations. Pass ``wait_for_current_stream=False`` only when the destination
+    storage was allocated on ``memcpy_stream`` itself.
 
     The caller is responsible for making the consuming stream wait for
     ``memcpy_stream`` before reading the destination tensors.
@@ -375,7 +390,8 @@ def inplace_copy_to_gpu(
     current_stream = device_module.current_stream(device)
     with record_function("## inplace_copy_to_gpu ##"):
         with device_module.stream(memcpy_stream):
-            memcpy_stream.wait_stream(current_stream)
+            if wait_for_current_stream:
+                memcpy_stream.wait_stream(current_stream)
             for destination, source in zip(destination_tensors, source_tensors):
                 destination.copy_(source, non_blocking=True)
 
@@ -493,6 +509,10 @@ class _InputDataAwaitable(LazyAwaitable[List[T]]):
                         async_op=False,
                     )
             data_done_event.record(pp_data_dist_stream)
+        # The send buffers come from the memcpy stream's pool; the allocator must
+        # not reuse them while the collectives still read them.
+        for in_buf in in_bufs:
+            in_buf.record_stream(pp_data_dist_stream)
 
         self._out_bufs = out_bufs
         # Held only to keep the send buffers alive until the collectives complete.
@@ -515,6 +535,10 @@ class _InputDataAwaitable(LazyAwaitable[List[T]]):
                 self._device
             )
             current_stream.wait_event(self._data_done_event)
+            # The receive buffers come from the data-distribution stream's pool,
+            # and the received carriers are views read on this stream.
+            for out_buf in self._out_bufs:
+                out_buf.record_stream(current_stream)
             # recv_slot[(k, i)] = slot k of the carrier received from rank i. Each
             # fused buffer is laid out source-major then slot-major, matching the
             # destination-major / slot-major send layout in input_data_dist.
@@ -561,8 +585,8 @@ def input_size_dist(
 
     ``send`` must have one carrier per rank in ``pg_gloo``. Each carrier is
     flattened and grouped by dtype. One fused GPU input buffer is allocated per
-    dtype, and the CPU tensors are copied directly into views of those buffers on
-    ``memcpy_stream``. CPU dim-0 sizes and source-specific KJT stride/length
+    dtype on ``memcpy_stream``, and the CPU tensors are copied directly into views
+    of those buffers on that stream. CPU dim-0 sizes and source-specific KJT stride/length
     caches are exchanged asynchronously over gloo while that copy is in flight.
 
     Only each tensor's dim-0 size varies; trailing dims and dtype are fixed per
@@ -606,17 +630,25 @@ def input_size_dist(
     example_kjt_metadata: List[int] = []
     _flatten_kjt_metadata(example, example_kjt_metadata)
     example_flat = flatten_to_tensors(example)
+    # The send buffers come from the memcpy stream's pool, so the copy need not
+    # wait for the current stream, which may be queued behind work the input never
+    # reads (e.g. an optimizer tail).
     (
         in_bufs,
         in_splits_by_bucket,
         source_tensors,
         destination_tensors,
         bucket_dtypes,
-    ) = prepare_input_buffers(source_flat_send, device)
+    ) = prepare_input_buffers(
+        source_flat_send,
+        device,
+        alloc_stream=memcpy_stream,
+    )
     inplace_copy_to_gpu(
         source_tensors,
         destination_tensors,
         memcpy_stream,
+        wait_for_current_stream=False,
     )
     device_module = torch.get_device_module(device)
     copy_done_event = device_module.Event()
@@ -643,6 +675,7 @@ def input_size_dist(
 def prepare_input_buffers(
     source_flat_send: List[List[torch.Tensor]],
     device: torch.device,
+    alloc_stream: Optional[torch.Stream] = None,
 ) -> Tuple[
     List[torch.Tensor],
     List[List[int]],
@@ -655,7 +688,8 @@ def prepare_input_buffers(
     Returns the fused buffers, their per-destination split sizes, CPU source
     tensors, matching GPU destination views, and the deterministic dtype order.
     The dtype union comes from every destination carrier because different
-    pipeline stages can have different input schemas.
+    pipeline stages can have different input schemas. The buffers are allocated
+    on ``alloc_stream`` when given, otherwise on the current stream.
     """
     send_slots: List[Dict[torch.dtype, List[int]]] = []
     for tensors in source_flat_send:
@@ -678,7 +712,7 @@ def prepare_input_buffers(
             sum(source_flat_send[j][k].numel() for k in send_slots[j].get(dtype, []))
             for j in range(len(source_flat_send))
         ]
-        in_buf = torch.empty(sum(in_splits), dtype=dtype, device=device)
+        in_buf = _empty_on(alloc_stream, sum(in_splits), dtype, device)
         pos = 0
         for j, tensors in enumerate(source_flat_send):
             for k in send_slots[j].get(dtype, []):
@@ -704,13 +738,18 @@ def prepare_output_buffers(
     example_flat: List[torch.Tensor],
     bucket_dtypes: List[torch.dtype],
     device: torch.device,
+    alloc_stream: Optional[torch.Stream] = None,
 ) -> Tuple[
     Dict[torch.dtype, List[int]],
     List[torch.Tensor],
     List[List[int]],
     List[int],
 ]:
-    """Allocate fused receive buffers and their per-source split sizes."""
+    """Allocate fused receive buffers and their per-source split sizes.
+
+    The buffers are allocated on ``alloc_stream`` when given, otherwise on the
+    current stream.
+    """
     world_size = len(recv_sizes)
     row_elems = [math.prod(tensor.shape[1:]) for tensor in example_flat]
     # Retain empty local buckets so a receiver with no slots of a dtype still
@@ -728,7 +767,7 @@ def prepare_output_buffers(
             sum(recv_sizes[i][k] * row_elems[k] for k in slots)
             for i in range(world_size)
         ]
-        out_bufs.append(torch.empty(sum(out_splits), dtype=dtype, device=device))
+        out_bufs.append(_empty_on(alloc_stream, sum(out_splits), dtype, device))
         out_splits_by_bucket.append(out_splits)
 
     return (
@@ -754,15 +793,16 @@ def input_data_dist(
 ) -> LazyAwaitable[List[T]]:
     """Launch CUDA input-data distribution and return its awaitable.
 
-    Receive buffers are allocated from the exchanged sizes. The collectives use
-    the fused input buffers prepared by :func:`input_size_dist` and are enqueued on
-    ``pp_data_dist_stream`` after the CPU-to-GPU copy. Received KJTs retain their
+    Receive buffers are allocated from the exchanged sizes, on
+    ``pp_data_dist_stream``. The collectives use the fused input buffers prepared
+    by :func:`input_size_dist` and are enqueued on ``pp_data_dist_stream`` after
+    the CPU-to-GPU copy; ``copy_done_event`` must cover everything that produced
+    ``in_bufs``, since this stream does not wait for the current stream. Received
+    KJTs retain their
     source-specific host metadata so downstream sparse input distribution does
     not recover it from CUDA tensors.
     """
     device = in_bufs[0].device
-    device_module = torch.get_device_module(device)
-    current_stream = device_module.current_stream(device)
     world_size = len(recv_sizes)
     num_tensors = len(example_flat)
     trailing = [tuple(tensor.shape[1:]) for tensor in example_flat]
@@ -777,12 +817,18 @@ def input_data_dist(
             out_bufs,
             out_splits_by_bucket,
             row_elems,
-        ) = prepare_output_buffers(recv_sizes, example_flat, bucket_dtypes, device)
+        ) = prepare_output_buffers(
+            recv_sizes,
+            example_flat,
+            bucket_dtypes,
+            device,
+            alloc_stream=pp_data_dist_stream,
+        )
 
     bucket_slots = list(buckets.values())
 
+    # The receive buffers come from this stream's pool, so only the copy is awaited.
     pp_data_dist_stream.wait_event(copy_done_event)
-    pp_data_dist_stream.wait_stream(current_stream)
 
     return _InputDataAwaitable(
         out_bufs,

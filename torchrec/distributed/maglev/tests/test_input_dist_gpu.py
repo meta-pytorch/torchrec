@@ -7,6 +7,7 @@
 
 import unittest
 from dataclasses import dataclass
+from typing import Any
 from unittest.mock import Mock, patch
 
 import torch
@@ -14,6 +15,7 @@ import torch.distributed as dist
 from torchrec.distributed.maglev.input_dist import (
     flatten_to_tensors,
     input_data_dist,
+    input_dist,
     input_size_dist,
 )
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
@@ -173,3 +175,101 @@ class InputDistInProcessTest(unittest.TestCase):
             received.features.length_per_key_or_none(),
             source.features.length_per_key(),
         )
+
+
+def _loopback_all_to_all(
+    out_buf: torch.Tensor,
+    in_buf: torch.Tensor,
+    out_splits: list[int],
+    in_splits: list[int],
+    group: dist.ProcessGroup,
+    async_op: bool,
+) -> None:
+    out_buf.copy_(in_buf)
+
+
+class InputDistStreamOwnershipTest(unittest.TestCase):
+    """Single-rank coverage for stream-owned copy and receive buffers."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        require_cuda_devices(1)
+        dist.init_process_group(
+            backend="gloo", rank=0, world_size=1, store=dist.HashStore()
+        )
+        self.addCleanup(dist.destroy_process_group)
+
+    def _input_dist(self, send: list[Any], example: Any) -> Any:
+        pg = dist.group.WORLD
+        assert pg is not None
+        device = torch.device("cuda")
+        with patch(
+            "torchrec.distributed.maglev.input_dist.dist.all_to_all_single",
+            side_effect=_loopback_all_to_all,
+        ):
+            (received,) = input_dist(
+                send,
+                example,
+                pg_gloo=pg,
+                pg_nccl=pg,
+                device=device,
+                memcpy_stream=torch.cuda.Stream(device=device),
+                pp_data_dist_stream=torch.cuda.Stream(device=device),
+            ).wait()
+        torch.cuda.synchronize(device)
+        return received
+
+    def test_input_dist_receives_the_expected_carrier(self) -> None:
+        source = _make_carrier(src=0, dst=0)
+
+        received = self._input_dist([source], _make_carrier(src=0, dst=0))
+
+        for want, got in zip(flatten_to_tensors(source), flatten_to_tensors(received)):
+            torch.testing.assert_close(got.cpu(), want)
+        self.assertEqual(
+            received.features.length_per_key_or_none(),
+            source.features.length_per_key(),
+        )
+
+    def test_copy_never_reuses_a_block_the_current_stream_still_reads(self) -> None:
+        pg = dist.group.WORLD
+        assert pg is not None
+        device = torch.device("cuda")
+        numel = 1 << 20
+        source = torch.full((numel,), 3.0).pin_memory()
+        victim = torch.full((numel,), 7.0, device=device)
+        victim_ptr = victim.data_ptr()
+        torch.cuda._sleep(100_000_000)
+        snapshot = victim.clone()
+        del victim
+
+        in_bufs, _, size_awaitable, _, _, copy_done_event = input_size_dist(
+            [source],
+            torch.zeros(numel),
+            pg,
+            device,
+            torch.cuda.Stream(device=device),
+        )
+        size_awaitable.wait()
+        copy_done_event.synchronize()
+        torch.cuda.synchronize(device)
+
+        self.assertNotEqual(in_bufs[0].data_ptr(), victim_ptr)
+        torch.testing.assert_close(snapshot.cpu(), torch.full((numel,), 7.0))
+        torch.testing.assert_close(in_bufs[0].cpu(), torch.full((numel,), 3.0))
+
+    def test_input_streams_never_wait_for_the_current_stream(self) -> None:
+        device = torch.device("cuda")
+        current = torch.cuda.current_stream(device)
+        original_wait_stream = torch.cuda.Stream.wait_stream
+        waited_on: list[torch.cuda.Stream] = []
+
+        def _spy(stream: torch.cuda.Stream, other: torch.cuda.Stream) -> None:
+            waited_on.append(other)
+            original_wait_stream(stream, other)
+
+        source = _make_carrier(src=0, dst=0)
+        with patch.object(torch.cuda.Stream, "wait_stream", _spy):
+            self._input_dist([source], source)
+
+        self.assertNotIn(current, waited_on)
