@@ -1521,7 +1521,9 @@ def _length_per_key_from_stride_per_key(
     lengths: torch.Tensor, stride_per_key: List[int]
 ) -> List[int]:
     ret: List[int] = []
-    if _use_segment_sum_csr(stride_per_key):
+    if _use_segment_sum_csr(stride_per_key) or (
+        lengths.device.type == "tpu" and len(stride_per_key) > 0
+    ):
         stride_per_key_offsets = _to_offsets(
             _pin_and_move(
                 torch.tensor(stride_per_key, dtype=torch.int32), lengths.device
@@ -1815,6 +1817,12 @@ def _maybe_compute_kjt_to_jt_dict(
         return jt_dict
 
     _jt_dict: Dict[str, JaggedTensor] = {}
+    if values.device.type == "tpu":
+        total_len = sum(length_per_key)
+        if values.size(0) > total_len:
+            values = values[:total_len]
+        if weights is not None and weights.size(0) > total_len:
+            weights = weights[:total_len]
     if not torch.jit.is_scripting() and is_pt2_compiling():
         cat_size = 0
         total_size = values.size(0)
