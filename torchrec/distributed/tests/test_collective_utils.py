@@ -15,10 +15,8 @@ from unittest import mock
 import torch
 import torch.distributed as dist
 import torchrec.distributed.collective_utils as cu
-from hypothesis import given, settings, strategies as st
 from torch._utils_internal import TEST_MASTER_ADDR as MASTER_ADDR  # @manual
 from torchrec.distributed.collective_utils import (
-    _resolve_enablement_on_leader,
     create_on_rank_and_share_result,
     init_collective_validation,
     invoke_on_rank_and_broadcast_result,
@@ -487,97 +485,33 @@ class TestEnableCollectiveValidation(MultiProcessTestBase):
         super().tearDown()
 
     @staticmethod
-    def _test_init_collective_validation(
-        rank: int, world_size: int, backend: str, jk_enabled: bool
+    def _test_env_var_decides_without_collective(
+        rank: int, world_size: int, backend: str
     ) -> None:
         with MultiProcessContext(rank, world_size, backend) as ctx:
             assert ctx.pg is not None
-            seq_before = _collective_count(ctx.pg)
+            # Internal builds ship True and open-source builds ship False, so each
+            # build's CI checks the default it actually uses.
+            default = cu.VALIDATE_COLLECTIVES_BY_DEFAULT
+            for env_val in (None, "0", "1", "true"):
+                if env_val is None:
+                    os.environ.pop("TORCHREC_VALIDATE_COLLECTIVES", None)
+                else:
+                    os.environ["TORCHREC_VALIDATE_COLLECTIVES"] = env_val
+                expected = {"0": False, "1": True}.get(env_val or "", default)
+                cu._INITIALIZED = False
+                seq_before = _collective_count(ctx.pg)
 
-            with mock.patch(
-                "torch._utils_internal.justknobs_check", return_value=jk_enabled
-            ) as mock_jk:
                 init_collective_validation(ctx.pg)
 
-            assert _collective_count(ctx.pg) > seq_before
+                assert _collective_count(ctx.pg) == seq_before
+                assert cu._INITIALIZED is True
+                assert validate_collectives_enabled() is expected, env_val
 
-            if ctx.rank == 0:
-                # Only rank 0 because of invoke_on_rank_and_broadcast_result
-                mock_jk.assert_called_once_with(
-                    "pytorch/torchrec:enable_collective_validation", default=False
-                )
-            assert cu._INITIALIZED is True
-
-            if jk_enabled:
-                assert cu._USE_COLLECTIVE_VALIDATION is True
-                assert validate_collectives_enabled() is True
-            else:
-                assert cu._USE_COLLECTIVE_VALIDATION is False
-                assert validate_collectives_enabled() is False
-
-    @given(jk_enabled=st.booleans())
-    @settings(deadline=None)
-    def test_init_collective_validation_jk(self, jk_enabled: bool) -> None:
-        world_size = 2
+    def test_env_var_decides_without_collective(self) -> None:
+        """ "0" and "1" override the build default, and init runs no collective."""
         self._run_multi_process_test(
-            world_size=world_size,
+            world_size=2,
             backend="gloo",
-            jk_enabled=jk_enabled,
-            callable=TestEnableCollectiveValidation._test_init_collective_validation,
+            callable=TestEnableCollectiveValidation._test_env_var_decides_without_collective,
         )
-
-    @staticmethod
-    def _test_env_var_skips_broadcast(
-        rank: int, world_size: int, backend: str, env_val: str
-    ) -> None:
-        os.environ["TORCHREC_VALIDATE_COLLECTIVES"] = env_val
-        with MultiProcessContext(rank, world_size, backend) as ctx:
-            assert ctx.pg is not None
-            seq_before = _collective_count(ctx.pg)
-
-            init_collective_validation(ctx.pg)
-
-            assert _collective_count(ctx.pg) == seq_before
-            assert cu._INITIALIZED is True
-            assert validate_collectives_enabled() is (env_val == "1")
-
-    def test_env_var_skips_broadcast(self) -> None:
-        for env_val in ("0", "1"):
-            self._run_multi_process_test(
-                world_size=2,
-                backend="gloo",
-                env_val=env_val,
-                callable=TestEnableCollectiveValidation._test_env_var_skips_broadcast,
-            )
-
-    def test_set_env_var_overrides(self) -> None:
-        # Test setting env variable to false overrides jk
-        os.environ["TORCHREC_VALIDATE_COLLECTIVES"] = "0"
-        with mock.patch("torch._utils_internal.justknobs_check") as mock_jk:
-            self.assertFalse(_resolve_enablement_on_leader())
-            mock_jk.assert_not_called()
-
-    def test_set_env_var_without_jk(self) -> None:
-        # Test setting env variable to true enables without jk
-        os.environ["TORCHREC_VALIDATE_COLLECTIVES"] = "1"
-        with mock.patch("torch._utils_internal.justknobs_check") as mock_jk:
-            self.assertTrue(_resolve_enablement_on_leader())
-            mock_jk.assert_not_called()
-
-    def test_default_is_false(self) -> None:
-        os.environ.pop("TORCHREC_VALIDATE_COLLECTIVES", None)
-        with mock.patch(
-            "torch._utils_internal.justknobs_check", return_value=False
-        ) as mock_jk:
-            self.assertFalse(_resolve_enablement_on_leader())
-            mock_jk.assert_called_once_with(
-                "pytorch/torchrec:enable_collective_validation", default=False
-            )
-
-    def test_when_jk_fails(self) -> None:
-        os.environ.pop("TORCHREC_VALIDATE_COLLECTIVES", None)
-        with mock.patch(
-            "torch._utils_internal.justknobs_check",
-            side_effect=Exception("JustKnobs failed"),
-        ):
-            self.assertFalse(_resolve_enablement_on_leader())
