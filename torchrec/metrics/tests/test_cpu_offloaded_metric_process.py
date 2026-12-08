@@ -311,19 +311,6 @@ def _process_module(
     return module
 
 
-def _assert_metrics_equal(
-    test: unittest.TestCase, actual: dict[str, Any], expected: dict[str, Any]
-) -> None:
-    test.assertEqual(sorted(actual), sorted(expected))
-    for key, value in expected.items():
-        torch.testing.assert_close(
-            torch.as_tensor(actual[key]).double(),
-            torch.as_tensor(value).double(),
-            msg=key,
-            equal_nan=True,
-        )
-
-
 class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
     def setUp(self) -> None:
         init_process_group_single_rank()
@@ -351,7 +338,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
                 threaded_results.append(threaded.async_compute())
                 isolated_results.append(isolated.async_compute())
         for actual, expected in zip(isolated_results, threaded_results):
-            _assert_metrics_equal(self, actual.resolve(), expected.resolve())
+            _assert_close(actual.resolve(), expected.resolve())
         self.assertEqual(len(isolated_results), 3)
 
     def test_state_dict_matches_threaded_module_and_round_trips(self) -> None:
@@ -378,8 +365,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         for step in range(9, 12):
             restored.update(_batch(step))
             reference.update(_batch(step))
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             restored.async_compute().resolve(),
             reference.async_compute().resolve(),
         )
@@ -424,8 +410,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         for step, batch_size in enumerate([BATCH_SIZE, BATCH_SIZE // 2, BATCH_SIZE]):
             threaded.update(_batch(step, batch_size))
             isolated.update(_batch(step, batch_size))
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             isolated.async_compute().resolve(),
             threaded.async_compute().resolve(),
         )
@@ -439,8 +424,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         ):
             threaded.update(_batch(step, batch_size))
             isolated.update(_batch(step, batch_size))
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             isolated.async_compute().resolve(),
             threaded.async_compute().resolve(),
         )
@@ -499,8 +483,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
                 threaded.update(batch)
                 isolated.update(batch)
             self.assertEqual(len(isolated._writer._layouts), 2)
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             isolated.async_compute().resolve(),
             threaded.async_compute().resolve(),
         )
@@ -650,7 +633,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         for actual, expected in zip(isolated_results, threaded_results):
             resolved = expected.resolve()
             self.assertGreater(len(resolved), 40)
-            _assert_metrics_equal(self, actual.resolve(), resolved)
+            _assert_close(actual.resolve(), resolved)
 
     def test_worker_trace_follows_trainer_profiler_steps(self) -> None:
         isolated = _process_module(_metrics_config())
@@ -773,7 +756,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
             isolated.update(_batch(step))
             pending.append(isolated.async_compute())
         results = [deferrable.resolve() for deferrable in pending]
-        _assert_metrics_equal(self, results[-1], threaded.async_compute().resolve())
+        _assert_close(results[-1], threaded.async_compute().resolve())
 
     def test_tensor_and_static_update_kwargs_reach_worker(self) -> None:
         config = _metrics_config()
@@ -811,7 +794,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         actual = isolated.async_compute().resolve()
         expected = threaded.async_compute().resolve()
         self.assertGreater(float(expected["kwarg_probe"]), 0.0)
-        _assert_metrics_equal(self, actual, expected)
+        _assert_close(actual, expected)
 
     def test_recursive_load_through_parent_module(self) -> None:
         config = _metrics_config()
@@ -830,8 +813,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         for step in range(6, 9):
             isolated.update(_batch(step))
             reference.update(_batch(step))
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             isolated.async_compute().resolve(),
             reference.async_compute().resolve(),
         )
@@ -870,8 +852,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
         for step in range(6, 9):
             threaded.update(_batch(step))
             isolated.update(_batch(step))
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             isolated.async_compute().resolve(),
             threaded.async_compute().resolve(),
         )
@@ -931,8 +912,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
             cuda_batch["extra_i64"] = torch.arange(BATCH_SIZE, device="cuda") + step
             threaded.update(batch)
             isolated.update(cuda_batch)
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             isolated.async_compute().resolve(),
             threaded.async_compute().resolve(),
         )
@@ -955,8 +935,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModuleTest(unittest.TestCase):
             isolated.update(cuda_batch)
             for tensor in cuda_batch.values():
                 tensor.fill_(float("nan"))
-        _assert_metrics_equal(
-            self,
+        _assert_close(
             isolated.async_compute().resolve(),
             threaded.async_compute().resolve(),
         )
