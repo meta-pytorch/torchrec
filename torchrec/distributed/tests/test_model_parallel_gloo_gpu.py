@@ -11,6 +11,7 @@ from torchrec.distributed.test_utils.test_model_parallel import _ModelParallelBa
 # GPU tests for Gloo.
 
 
+# pyrefly: ignore [invalid-inheritance]
 class ModelParallelTestGlooGPU(_ModelParallelBase):
     backend = "gloo"
 

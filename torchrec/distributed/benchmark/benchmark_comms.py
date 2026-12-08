@@ -436,10 +436,12 @@ def shared_memory_across_process(
 
     if ctx.rank != 0:
         with record_function(f"## rank-{ctx.rank}: validate shared data ##"):
+            # pyrefly: ignore [no-matching-overload]
             assert torch.all(
                 shared_tensor == 42.0
             ).item(), "Shared memory validation failed"
             logger.info(
+                # pyrefly: ignore [missing-attribute]
                 f"[rank-{ctx.rank}] validated shared tensor {list(shared_tensor.shape)}, "
                 f"data_ptr matches rank 0's /dev/shm region"
             )
