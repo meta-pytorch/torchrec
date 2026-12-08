@@ -83,6 +83,7 @@ W = TypeVar("W")
 GRADIENT_DIVISION: bool = True
 USE_SYNC_COLLECTIVES: bool = False
 USE_TRITON_PERMUTE_2D: bool = False
+USE_TRITON_POOLED_RECAT: bool = False
 # Kill switch for the fbgemm fast paths in `_recat_pooled_embedding_grad_out`. Set
 # `TORCHREC_USE_FBGEMM_RECAT=0` to fall back to the split/contiguous/cat reference.
 # Read once at import, so it has to be set before the process starts;
@@ -126,6 +127,22 @@ def set_use_fbgemm_recat(val: bool) -> None:
 
 def get_use_fbgemm_recat() -> bool:
     return USE_FBGEMM_RECAT
+
+
+def set_use_triton_pooled_recat(val: bool) -> None:
+    """
+    Opt in (``True``) to the one-kernel rank-major to batch-major copy in the wait of
+    `alltoall_pooled` (`pooled_recat.rank_major_to_batch_major`), instead of the
+    per-rank split, views, slices and cat: same result, a few host operations
+    instead of about three per rank. CUDA outputs only, not while a compiler or
+    exporter is tracing.
+    """
+    global USE_TRITON_POOLED_RECAT
+    USE_TRITON_POOLED_RECAT = val
+
+
+def get_use_triton_pooled_recat() -> bool:
+    return USE_TRITON_POOLED_RECAT
 
 
 @contextmanager
@@ -1941,28 +1958,49 @@ class All2All_Pooled_Wait(Function):
             and myreq.qcomm_ctx.padded_dim_sum_per_rank is not None
             else dim_sum_per_rank
         )
-        # pyrefly: ignore[missing-attribute]
-        outputs_by_rank = sharded_output_embeddings.split(
-            [B_local * D_rank_sum for D_rank_sum in padded_dim_sum_per_rank]
-        )
-        final_dim_sum_per_rank = padded_dim_sum_per_rank
         if (
-            myreq.qcomm_ctx is not None
-            and myreq.qcomm_ctx.padded_dim_sum_per_rank is not None
+            USE_TRITON_POOLED_RECAT
+            # pyrefly: ignore[missing-attribute]
+            and sharded_output_embeddings.is_cuda
+            # pyrefly: ignore[missing-attribute]
+            and sharded_output_embeddings.dim() == 1
+            # pyrefly: ignore[missing-attribute]
+            and sharded_output_embeddings.is_contiguous()
+            and not is_torchdynamo_compiling()
+            and not is_non_strict_exporting()
         ):
-            outputs_by_rank = [
-                output.view(B_local, -1)[:, :dim_sum]
-                for output, dim_sum in zip(outputs_by_rank, dim_sum_per_rank)
-            ]
-            final_dim_sum_per_rank = dim_sum_per_rank
+            from torchrec.distributed.pooled_recat import rank_major_to_batch_major
 
-        result = torch.cat(
-            [
-                output.view(B_local, dim)
-                for output, dim in zip(outputs_by_rank, final_dim_sum_per_rank)
-            ],
-            dim=1,
-        )
+            result = rank_major_to_batch_major(
+                # pyrefly: ignore[bad-argument-type]
+                sharded_output_embeddings,
+                B_local,
+                padded_dim_sum_per_rank,
+                dim_sum_per_rank,
+            )
+        else:
+            # pyrefly: ignore[missing-attribute]
+            outputs_by_rank = sharded_output_embeddings.split(
+                [B_local * D_rank_sum for D_rank_sum in padded_dim_sum_per_rank]
+            )
+            final_dim_sum_per_rank = padded_dim_sum_per_rank
+            if (
+                myreq.qcomm_ctx is not None
+                and myreq.qcomm_ctx.padded_dim_sum_per_rank is not None
+            ):
+                outputs_by_rank = [
+                    output.view(B_local, -1)[:, :dim_sum]
+                    for output, dim_sum in zip(outputs_by_rank, dim_sum_per_rank)
+                ]
+                final_dim_sum_per_rank = dim_sum_per_rank
+
+            result = torch.cat(
+                [
+                    output.view(B_local, dim)
+                    for output, dim in zip(outputs_by_rank, final_dim_sum_per_rank)
+                ],
+                dim=1,
+            )
         # pyrefly: ignore[missing-attribute]
         if a2ai.column_permute is not None:
             result = _apply_column_permute(a2ai.column_permute, result)
