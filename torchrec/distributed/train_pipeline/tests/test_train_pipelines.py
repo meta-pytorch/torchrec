@@ -633,6 +633,7 @@ class TrainPipelineBaseTest(unittest.TestCase):
         optimizer = optim.SGD(model.parameters(), lr=0.01, foreach=True)
         pipeline = TrainPipelineBase(model, optimizer, device)
 
+        # pyrefly: ignore [invalid-cast]
         pipeline._connect(iter([cast(ModelInputSimple, None)]))
 
         self.assertFalse(pipeline._data_iter_stopped)
