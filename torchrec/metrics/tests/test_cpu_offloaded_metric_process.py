@@ -1546,9 +1546,10 @@ class DefaultStoreRendezvousTest(unittest.TestCase):
     def test_mixed_backend_rendezvous_through_its_store(self) -> None:
         # Only a group that is fake on every device runs the single local worker.
         for backend in ("cpu:gloo,cuda:fake", "cpu:fake,cuda:gloo"):
-            with self.subTest(
-                backend=backend
-            ), tempfile.TemporaryDirectory() as directory:
+            with (
+                self.subTest(backend=backend),
+                tempfile.TemporaryDirectory() as directory,
+            ):
                 path = os.path.join(directory, "store")
                 dist.init_process_group(
                     backend=backend,
