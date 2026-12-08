@@ -882,6 +882,21 @@ class MaglevModuleListTest(unittest.TestCase):
         ):
             reject_unsplit_layers([layer])
 
+    def test_maglev_layer_compiles_dense_net_or_whole_layer(self) -> None:
+        class Layer(MaglevLayer):
+            def in_activation_specs(self) -> Tuple[ActivationSpec, ...]:
+                return ()
+
+            def out_activation_specs(self) -> Tuple[ActivationSpec, ...]:
+                return ()
+
+        dense = torch.nn.Linear(3, 3)
+        split = Layer(sparse=torch.nn.Identity(), dense=dense)
+        unsplit = Layer()
+
+        self.assertEqual(split.pt2_compile_targets(), (dense,))
+        self.assertEqual(unsplit.pt2_compile_targets(), (unsplit,))
+
     def test_maglev_test_layer_nets_partition_parameters(self) -> None:
         layer = cast(MaglevTestLayer, self._model(num_layers=2)[1])
         sparse = layer.sparse
