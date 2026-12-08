@@ -129,6 +129,7 @@ class ExperimentalDecoratorTest(unittest.TestCase):
             warnings.simplefilter("always")
             obj = ExperimentalClass(42)
 
+        # pyrefly: ignore [bad-argument-type]
         self.assertIsInstance(obj, ExperimentalClass)
         self.assertEqual(obj.get_value(), 42)
 
@@ -237,6 +238,7 @@ class ExperimentalDecoratorTest(unittest.TestCase):
             def __init__(self, x: int) -> None:
                 self.x = x
 
+        # pyrefly: ignore [invalid-inheritance, not-a-type]
         class DerivedClass(BaseExperimental):
             __slots__ = ("y",)
 
