@@ -411,6 +411,8 @@ class SessionPairwiseAUCMetric(RecMetric):
             cast(str, kwargs.get("session_key", DEFAULT_SESSION_KEY))
         )
         if (score_key := kwargs.get("score_key")) is not None:
+            # pyrefly: ignore [invalid-cast]
             self._required_inputs.add(cast(str, score_key))
         if (pairwise_weight_key := kwargs.get("pairwise_weight_key")) is not None:
+            # pyrefly: ignore [invalid-cast]
             self._required_inputs.add(cast(str, pairwise_weight_key))
