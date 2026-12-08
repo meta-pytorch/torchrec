@@ -179,6 +179,7 @@ class GridShardOptimizerMetadataTest(unittest.TestCase):
         # Unbound: the method never touches `self`.
         _, rowwise_md = (
             KeyValueEmbeddingFusedOptimizer.get_optimizer_rowwise_shard_metadata_and_global_metadata(
+                # pyrefly: ignore [invalid-cast]
                 cast(KeyValueEmbeddingFusedOptimizer, None),
                 table_md,
                 torch.empty(0),
@@ -251,6 +252,7 @@ class GridShardPlannerLayoutTest(unittest.TestCase):
         )
         _, rowwise_md = (
             KeyValueEmbeddingFusedOptimizer.get_optimizer_rowwise_shard_metadata_and_global_metadata(
+                # pyrefly: ignore [invalid-cast]
                 cast(KeyValueEmbeddingFusedOptimizer, None),
                 table_md,
                 torch.empty(0),

@@ -31,7 +31,10 @@ def _divisor(
     follow; `sharded_keys` is the order after the input dist permute.
     """
     inverse_keys = (
-        cast(list[str], tuple(input_keys)) if inverse_keys_as_tuple else input_keys
+        # pyrefly: ignore [invalid-cast]
+        cast(list[str], tuple(input_keys))
+        if inverse_keys_as_tuple
+        else input_keys
     )
     lengths = torch.tensor([n for k in sharded_keys for n in LENGTHS[k]])
     key_to_inverse_index = {k: i for i, k in enumerate(input_keys)}
