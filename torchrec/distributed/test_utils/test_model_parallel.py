@@ -960,6 +960,7 @@ class _ModelParallelBase(ModelParallelTestShared):
         )
 
 
+# pyrefly: ignore [invalid-inheritance]
 class _ModelParallelNonGlooBase(_ModelParallelBase):
     """
     Sharding tests that Gloo does not support: the Gloo `reduce_scatter_base`

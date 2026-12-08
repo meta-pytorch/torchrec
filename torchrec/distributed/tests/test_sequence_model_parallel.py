@@ -655,11 +655,13 @@ class DedupIndicesWeightAccumulationTest(unittest.TestCase):
         self.assertAlmostEqual(acc_weights[idx_2_pos, 0].item(), 4.0, places=5)
 
 
+# pyrefly: ignore [bad-specialization]
 @unittest.skipIf(
     sys.version_info >= (3, 15),
     "TensorDict sequence model parallel tests do not support Python 3.15+",
 )
 @skip_if_asan_class
+# pyrefly: ignore [invalid-inheritance]
 class TDSequenceModelParallelTest(SequenceModelParallelTest):
 
     def test_sharding_variable_batch(self) -> None:
