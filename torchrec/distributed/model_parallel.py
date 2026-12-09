@@ -26,7 +26,7 @@ from torch.distributed.algorithms.ddp_comm_hooks import (
 from torch.distributed.device_mesh import BackendConfig
 from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.distributed.remote_device import _remote_device
-from torch.distributed.tensor import DeviceMesh
+from torch.distributed.tensor import DeviceMesh, DTensor
 from torch.nn.modules.module import _IncompatibleKeys
 from torch.nn.parallel import DistributedDataParallel
 from torchrec.distributed.collective_utils import (
@@ -137,6 +137,36 @@ def _populate_updatable_modules(
     return wrapper
 
 
+def estimate_ddp_bucket_bytes(
+    module: nn.Module,
+    sharders: List[ModuleSharder[nn.Module]],
+    params_to_ignore: Set[str],
+) -> int:
+    """Count reducer payload bytes for replicated dense parameters before sharding.
+
+    Exclude shardable modules, sparse gradients and DTensors. Parameter iteration
+    deduplicates shared weights; buffers and frozen weights do not have buckets.
+    Tensor metadata suffices, including for models constructed on meta.
+    """
+    shardable_types = {sharder.module_type for sharder in sharders}
+    excluded_parameters = {
+        id(parameter)
+        for child in module.modules()
+        if type(child) in shardable_types
+        or isinstance(child, ShardedModule)
+        or (isinstance(child, (nn.Embedding, nn.EmbeddingBag)) and child.sparse)
+        for parameter in child.parameters()
+    }
+    return sum(
+        parameter.numel() * parameter.element_size()
+        for name, parameter in module.named_parameters()
+        if parameter.requires_grad
+        and name not in params_to_ignore
+        and id(parameter) not in excluded_parameters
+        and not isinstance(parameter, DTensor)
+    )
+
+
 class DataParallelWrapper(abc.ABC):
     """
     Interface implemented by custom data parallel wrappers.
@@ -170,6 +200,12 @@ class DataParallelWrapper(abc.ABC):
             "This data parallel wrapper does not support forward-only initialization"
         )
 
+    def estimate_forward_only_ddp_bucket_bytes(
+        self, module: nn.Module, sharders: List[ModuleSharder[nn.Module]]
+    ) -> int:
+        """Return known omitted bucket bytes, or zero for an unsupported wrapper."""
+        return 0
+
     @abc.abstractmethod
     def wrap(
         self,
@@ -184,6 +220,20 @@ class DefaultDataParallelWrapper(DataParallelWrapper):
     """
     Default data parallel wrapper, which applies data parallel to all unsharded modules.
     """
+
+    def estimate_forward_only_ddp_bucket_bytes(
+        self, module: nn.Module, sharders: List[ModuleSharder[nn.Module]]
+    ) -> int:
+        """Estimate eager DDP bucket payload omitted by forward-only initialization."""
+        if (
+            isinstance(module, (DistributedDataParallel, FullyShardedDataParallel))
+            or self._ddp_kwargs.get("lazy_bucket_allocation")
+            or self._ddp_kwargs.get("mixed_precision")
+        ):
+            return 0
+        return estimate_ddp_bucket_bytes(
+            module, sharders, self._additional_params_to_ignore
+        )
 
     def wrap_forward_only(
         self,

@@ -142,6 +142,16 @@ def _reserve_storage_absolute(topology: Topology, hbm_bytes: int) -> None:
         device.storage.hbm = max(0, device.storage.hbm - hbm_bytes)
 
 
+def _credit_hbm(original: Topology, reserved: Topology, credit_bytes: int) -> None:
+    """Return up to ``credit_bytes`` of reserved accelerator HBM per rank, capped at capacity."""
+    if not credit_bytes or original.compute_device not in {"cuda", "mtia"}:
+        return
+    for device, reserved_device in zip(original.devices, reserved.devices):
+        reserved_device.storage.hbm = min(
+            device.storage.hbm, reserved_device.storage.hbm + credit_bytes
+        )
+
+
 def _get_batch_inputs_and_shardable_parameters(
     module: nn.Module,
     sharders: List[ModuleSharder[nn.Module]],
@@ -195,11 +205,19 @@ def _get_batch_inputs_and_shardable_parameters(
 
 
 class FixedPercentageStorageReservation(StorageReservation):
-    def __init__(self, percentage: float) -> None:
+    """Reserve a capacity fraction, less an optional per-rank HBM byte credit."""
+
+    def __init__(self, percentage: float, hbm_credit_bytes: int = 0) -> None:
         assert percentage >= 0 and percentage <= 1
+        assert hbm_credit_bytes >= 0
         self._percentage: float = percentage
+        self._hbm_credit_bytes: int = hbm_credit_bytes
         self._last_reserved_topology: Optional[Topology] = None
         self._kjt_storage: Optional[Storage] = None
+
+    def request_hash_extension(self) -> Optional[Tuple[object, ...]]:
+        """Distinguish credits even when HBM rounding would hide the difference."""
+        return (self._hbm_credit_bytes,) if self._hbm_credit_bytes else None
 
     def reserve(
         self,
@@ -211,6 +229,7 @@ class FixedPercentageStorageReservation(StorageReservation):
     ) -> Topology:
         reserved_topology = copy.deepcopy(topology)
         _reserve_storage_percentage(reserved_topology, self._percentage)
+        _credit_hbm(topology, reserved_topology, self._hbm_credit_bytes)
         self._last_reserved_topology = reserved_topology
         # save the estimated kjt size (no memory reservation)
         batch_inputs, _ = _get_batch_inputs_and_shardable_parameters(
@@ -319,6 +338,9 @@ class SKUAwareStorageReservation(StorageReservation):
             FixedPercentageStorageReservation, whose percentage is the WHOLE reservation - for
             such a model the configured percentage already covers dense and kjt, so adding them
             double-counts and can exceed the device.
+        hbm_credit_bytes (int): per-rank HBM returned after the reservation, e.g. eager DDP
+            buckets that forward-only DMP never allocates. Capped at device capacity.
+            Defaults to 0.
     """
 
     def __init__(
@@ -329,10 +351,13 @@ class SKUAwareStorageReservation(StorageReservation):
         model_base_bytes: Optional[int] = None,
         dense_tensor_estimate: Optional[int] = None,
         reserve_module_terms: bool = True,
+        hbm_credit_bytes: int = 0,
     ) -> None:
         assert margin_bytes >= 0
         assert runtime_overhead_bytes >= 0
         assert model_base_bytes is None or model_base_bytes >= 0
+        assert hbm_credit_bytes >= 0
+        self._hbm_credit_bytes: int = hbm_credit_bytes
         self._margin_bytes: int = margin_bytes
         self._runtime_overhead_bytes: int = runtime_overhead_bytes
         self._parameter_multiplier: float = parameter_multiplier
@@ -354,6 +379,10 @@ class SKUAwareStorageReservation(StorageReservation):
                 "terms are skipped, so the reservation is model_base_bytes + "
                 "runtime_overhead_bytes; the configured percentage is not applied."
             )
+
+    def request_hash_extension(self) -> Optional[Tuple[object, ...]]:
+        """Distinguish credits even when HBM rounding would hide the difference."""
+        return (self._hbm_credit_bytes,) if self._hbm_credit_bytes else None
 
     def reserve(
         self,
@@ -405,6 +434,7 @@ class SKUAwareStorageReservation(StorageReservation):
                 # 2 pipelined batches each with 10 internal copies
                 multiplier=20,
             )
+        _credit_hbm(topology, reserved_topology, self._hbm_credit_bytes)
 
         # <= 0 (not < 0): the static base + overhead are flooring absolutes, so at the
         # exact-capacity boundary (they consume all hbm and the module terms add 0) the
@@ -486,6 +516,8 @@ class HeuristicalStorageReservation(StorageReservation):
         parameter_multiplier (float): heuristic multiplier for total parameter storage.
         dense_tensor_estimate (Optional[int]): storage estimate for dense tensors, uses
             default heuristic estimate if not provided.
+        hbm_credit_bytes (int): per-rank HBM returned after the reservation, e.g. eager
+            DDP buckets that forward-only DMP never allocates. Capped at device capacity.
     """
 
     def __init__(
@@ -495,6 +527,7 @@ class HeuristicalStorageReservation(StorageReservation):
         # parameter + optimizer (~2x parameter) + ddp (~3x parameter)
         parameter_multiplier: float = 6.0,
         dense_tensor_estimate: Optional[int] = None,
+        hbm_credit_bytes: int = 0,
     ) -> None:
         warnings.warn(
             "HeuristicalStorageReservation is known to cause issues, particularly "
@@ -506,13 +539,19 @@ class HeuristicalStorageReservation(StorageReservation):
             stacklevel=2,
         )
         assert percentage >= 0 and percentage <= 1
+        assert hbm_credit_bytes >= 0
         self._percentage: float = percentage
         self._parameter_multiplier = parameter_multiplier
         self._dense_tensor_estimate = dense_tensor_estimate
+        self._hbm_credit_bytes: int = hbm_credit_bytes
 
         self._dense_storage: Optional[Storage] = None
         self._kjt_storage: Optional[Storage] = None
         self._last_reserved_topology: Optional[Topology] = None
+
+    def request_hash_extension(self) -> Optional[Tuple[object, ...]]:
+        """Distinguish credits even when HBM rounding would hide the difference."""
+        return (self._hbm_credit_bytes,) if self._hbm_credit_bytes else None
 
     def reserve(
         self,
@@ -547,6 +586,7 @@ class HeuristicalStorageReservation(StorageReservation):
             # 2 pipelined batches each with 10 internal copies
             multiplier=20,
         )
+        _credit_hbm(topology, reserved_topology, self._hbm_credit_bytes)
 
         if reserved_topology.devices[0].storage.hbm < 0:
             negative_storage_solution = (
