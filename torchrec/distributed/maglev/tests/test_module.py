@@ -620,6 +620,7 @@ class MaglevModuleListTest(unittest.TestCase):
     def test_1f1b_reduces_once_after_the_pass(self) -> None:
         stage = MagicMock(spec=StageWrapper)
         stage.module = torch.nn.Linear(1, 1)
+        stage.device = torch.device("cpu")
         stage.num_stages = 2
         stage.stage_index = 0
         stage.is_first = True
@@ -740,6 +741,7 @@ class MaglevModuleListTest(unittest.TestCase):
     def test_1f1b_split_uses_direction_specific_handoffs(self) -> None:
         stage = MagicMock(spec=StageWrapper)
         stage.module = torch.nn.Linear(1, 1)
+        stage.device = torch.device("cpu")
         stage.num_stages = 2
         stage.stage_index = 0
         stage.is_first = True
