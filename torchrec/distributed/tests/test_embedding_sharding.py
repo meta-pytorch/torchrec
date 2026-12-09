@@ -5,6 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import os
 import random
 import unittest
 from typing import Any, Dict, List, Optional
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import hypothesis.strategies as st
 import torch
+import torch.distributed as dist
 
 try:
     from fbgemm_gpu.tbe.ssd import BackendType, EnrichmentPolicy, EnrichmentType
@@ -42,11 +44,13 @@ from torchrec.distributed.embedding import (
 from torchrec.distributed.embedding_lookup import (
     EmbeddingComputeKernel,
     GroupedEmbeddingsLookup,
+    GroupedPooledEmbeddingsLookup,
 )
 from torchrec.distributed.embedding_sharding import (
     _get_compute_kernel_type,
     _get_grouping_fused_params,
     _get_weighted_avg_cache_load_factor,
+    _MaxFeaturesPerTBE,
     _prefetch_and_cached,
     _set_sharding_context_post_a2a,
     group_tables,
@@ -1062,3 +1066,316 @@ class EmbeddingCollectionAwaitableUseGatherSelectTest(unittest.TestCase):
             call.kwargs["use_gather_select"] for call in mock_construct.call_args_list
         ]
         self.assertEqual(selected, [True])
+
+
+_MARKER: str = "EVENT_BASED"
+
+
+def _cap_test_tables(
+    num_tables: int,
+    features_per_table: int = 1,
+    marked: bool = True,
+    name_prefix: str = "t",
+    cache_load_factors: Optional[List[float]] = None,
+) -> List[ShardedEmbeddingTable]:
+    """Tables identical in every grouping-key field, so they form one group."""
+    feature_prefix = f"F3_{_MARKER}_" if marked else "F3_FIR_"
+    return [
+        ShardedEmbeddingTable(
+            name=f"{name_prefix}{i}",
+            data_type=DataType.FP16,
+            pooling=PoolingType.SUM,
+            has_feature_processor=False,
+            fused_params=(
+                {"cache_load_factor": cache_load_factors[i]}
+                if cache_load_factors is not None
+                else {}
+            ),
+            compute_kernel=EmbeddingComputeKernel.FUSED_UVM_CACHING,
+            embedding_dim=64,
+            local_cols=64,
+            num_embeddings=10,
+            feature_names=[
+                f"{feature_prefix}{name_prefix}{i}_f{j}"
+                for j in range(features_per_table)
+            ],
+        )
+        for i in range(num_tables)
+    ]
+
+
+def _feature_names_by_group(
+    tables: List[ShardedEmbeddingTable],
+) -> List[List[str]]:
+    return [group.feature_names() for group in group_tables([tables])[0]]
+
+
+def _feature_cap(cap: Optional[int], marker: str = _MARKER) -> Any:
+    """Patch the per-TBE feature cap that `group_tables` applies."""
+    return patch(
+        "torchrec.distributed.embedding_sharding._max_features_per_tbe_override",
+        return_value=None if cap is None else _MaxFeaturesPerTBE(cap, marker),
+    )
+
+
+class TestMaxFeaturesPerTBE(unittest.TestCase):
+    """Covers the per-TBE feature cap in `group_tables`."""
+
+    def test_disabled_by_default(self) -> None:
+        tables = _cap_test_tables(7)
+        with _feature_cap(None):
+            groups = group_tables([tables])[0]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].num_features(), 7)
+
+    def test_marked_group_is_split_to_cap(self) -> None:
+        tables = _cap_test_tables(7)
+        with _feature_cap(3):
+            groups = group_tables([tables])[0]
+        self.assertEqual([g.num_features() for g in groups], [3, 3, 1])
+        for group in groups:
+            self.assertLessEqual(group.num_features(), 3)
+
+    def test_unmarked_group_untouched(self) -> None:
+        tables = _cap_test_tables(7, marked=False)
+        with _feature_cap(3):
+            groups = group_tables([tables])[0]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].num_features(), 7)
+
+    def test_feature_order_is_preserved(self) -> None:
+        tables = _cap_test_tables(7)
+        expected = [name for t in tables for name in t.feature_names]
+        with _feature_cap(3):
+            split = [n for group in _feature_names_by_group(tables) for n in group]
+        self.assertEqual(split, expected)
+
+    def test_counts_features_not_tables(self) -> None:
+        # 3 tables x 2 features = 6 features; cap 3 must give 2 groups, not 1.
+        tables = _cap_test_tables(3, features_per_table=2)
+        with _feature_cap(3):
+            groups = group_tables([tables])[0]
+        self.assertEqual([g.num_features() for g in groups], [2, 2, 2])
+
+    def test_single_table_over_cap_is_not_dropped(self) -> None:
+        tables = _cap_test_tables(1, features_per_table=5)
+        with _feature_cap(3):
+            groups = group_tables([tables])[0]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].num_features(), 5)
+
+    def test_mixed_marked_and_unmarked_group_is_split(self) -> None:
+        # Mirrors rank 5 of the failing job: DataFM traits fused with FIR
+        # features into one T=7 group.
+        tables = _cap_test_tables(5, name_prefix="dfm") + _cap_test_tables(
+            2, marked=False, name_prefix="fir"
+        )
+        with _feature_cap(3):
+            groups = group_tables([tables])[0]
+        self.assertEqual([g.num_features() for g in groups], [3, 3, 1])
+
+    def test_cache_load_factor_recomputed_per_chunk(self) -> None:
+        tables = _cap_test_tables(4, cache_load_factors=[0.2, 0.4, 0.6, 0.8])
+        with _feature_cap(2):
+            groups = group_tables([tables])[0]
+        self.assertEqual(len(groups), 2)
+        for group, expected in zip(groups, (0.3, 0.7)):
+            assert group.fused_params is not None
+            self.assertAlmostEqual(
+                group.fused_params["cache_load_factor"], expected, places=6
+            )
+
+    def test_custom_marker(self) -> None:
+        tables = _cap_test_tables(4, marked=False)
+        with _feature_cap(2, marker="F3_FIR_"):
+            groups = group_tables([tables])[0]
+        self.assertEqual([g.num_features() for g in groups], [2, 2])
+
+
+class TestMaxFeaturesPerTBEEndToEnd(unittest.TestCase):
+    """
+    Instantiates real TBEs from the grouped configs and runs a lookup.
+
+    Builds one `GroupedPooledEmbeddingsLookup` from the uncapped grouping and
+    one from the capped grouping, copies the same weights into both, and
+    asserts the pooled output is identical. This is what exercises the
+    multi-TBE path that the cap newly activates: `_feature_splits` goes from
+    `[T]` to several smaller splits, so the KJT is split across several TBEs
+    and their outputs reassembled.
+    """
+
+    _NUM_TABLES: int = 6
+    _DIM: int = 4
+    _ROWS: int = 8
+
+    @staticmethod
+    def _free_port() -> int:
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("localhost", 0))
+            return sock.getsockname()[1]
+
+    def setUp(self) -> None:
+        super().setUp()
+        if not dist.is_initialized():
+            os.environ["MASTER_ADDR"] = "localhost"
+            os.environ["MASTER_PORT"] = str(self._free_port())
+            dist.init_process_group(backend="gloo", rank=0, world_size=1)
+        # VBE across several TBEs needs a pre-allocated vbe_output, which
+        # fbgemm supports only on CUDA, so prefer a GPU when there is one.
+        self.device: torch.device = (
+            torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        )
+        pg = dist.group.WORLD
+        assert pg is not None
+        self.pg: dist.ProcessGroup = pg
+
+    def _tables(
+        self, compute_kernel: EmbeddingComputeKernel = EmbeddingComputeKernel.FUSED
+    ) -> List[ShardedEmbeddingTable]:
+        tables = _cap_test_tables(self._NUM_TABLES)
+        for table in tables:
+            table.embedding_dim = self._DIM
+            table.local_cols = self._DIM
+            table.num_embeddings = self._ROWS
+            table.local_rows = self._ROWS
+            table.compute_kernel = compute_kernel
+            table.fused_params = {}
+            # BatchedFusedEmbeddingBag builds an EmbeddingFusedOptimizer, which
+            # requires shard metadata. Single unsharded shard on rank 0.
+            table.local_metadata = ShardMetadata(
+                shard_offsets=[0, 0],
+                shard_sizes=[self._ROWS, self._DIM],
+                placement=(
+                    "rank:0/cuda:0" if torch.cuda.is_available() else "rank:0/cpu"
+                ),
+            )
+            table.global_metadata = ShardedTensorMetadata(
+                shards_metadata=[table.local_metadata],
+                size=torch.Size([self._ROWS, self._DIM]),
+            )
+        return tables
+
+    def _lookup(
+        self, configs: List[GroupedEmbeddingConfig]
+    ) -> GroupedPooledEmbeddingsLookup:
+        return GroupedPooledEmbeddingsLookup(
+            grouped_configs=configs,
+            device=self.device,
+            pg=self.pg,
+        )
+
+    def _seed_weights(
+        self,
+        lookup: GroupedPooledEmbeddingsLookup,
+        weights_by_table: Dict[str, torch.Tensor],
+    ) -> None:
+        """Copy the same per-table weights into every TBE of the lookup.
+
+        A batched kernel keeps all of its tables in one flat tensor, so the
+        per-table views come from `split_embedding_weights()`, in
+        `embedding_specs` order (i.e. `config.embedding_tables` order).
+        """
+        with torch.no_grad():
+            for emb_op in lookup._emb_modules:
+                # pyre-ignore[29]
+                names = [t.name for t in emb_op.config.embedding_tables]
+                # pyre-ignore[29]
+                shards = emb_op.emb_module.split_embedding_weights()
+                self.assertEqual(
+                    len(shards),
+                    len(names),
+                    f"expected one weight shard per table, got {len(shards)} "
+                    f"for {names}",
+                )
+                for name, shard in zip(names, shards):
+                    shard.copy_(weights_by_table[name])
+
+    def _kjt(self, feature_names: List[str], variable_stride: bool) -> Any:
+        """One bag per (feature, sample), 2 ids each, deterministic values."""
+        strides = (
+            [2 + (i % 3) for i in range(len(feature_names))]
+            if variable_stride
+            else [3] * len(feature_names)
+        )
+        lengths: List[int] = []
+        values: List[int] = []
+        for f_idx, stride in enumerate(strides):
+            for b in range(stride):
+                lengths.append(2)
+                values.extend([(f_idx + b) % self._ROWS, (f_idx + 2 * b) % self._ROWS])
+        kwargs: Dict[str, Any] = {}
+        if variable_stride:
+            kwargs["stride_per_key_per_rank"] = [[s] for s in strides]
+        return KeyedJaggedTensor(
+            keys=feature_names,
+            values=torch.tensor(values, dtype=torch.int64),
+            lengths=torch.tensor(lengths, dtype=torch.int64),
+            **kwargs,
+        )
+
+    def _run(
+        self,
+        variable_stride: bool,
+        compute_kernel: EmbeddingComputeKernel = EmbeddingComputeKernel.FUSED,
+    ) -> None:
+        tables = self._tables(compute_kernel)
+        feature_names = [n for t in tables for n in t.feature_names]
+
+        torch.manual_seed(0)
+        weights_by_table = {t.name: torch.rand(self._ROWS, self._DIM) for t in tables}
+
+        uncapped = group_tables([self._tables(compute_kernel)])[0]
+        with _feature_cap(2):
+            capped = group_tables([self._tables(compute_kernel)])[0]
+
+        # Precondition: the cap really did split the group.
+        self.assertEqual([g.num_features() for g in uncapped], [self._NUM_TABLES])
+        self.assertEqual([g.num_features() for g in capped], [2, 2, 2])
+
+        lookup_uncapped = self._lookup(uncapped)
+        lookup_capped = self._lookup(capped)
+        self.assertEqual(len(lookup_uncapped._emb_modules), 1)
+        self.assertEqual(len(lookup_capped._emb_modules), 3)
+        self.assertEqual(lookup_uncapped._feature_splits, [self._NUM_TABLES])
+        self.assertEqual(lookup_capped._feature_splits, [2, 2, 2])
+
+        self._seed_weights(lookup_uncapped, weights_by_table)
+        self._seed_weights(lookup_capped, weights_by_table)
+
+        kjt = self._kjt(feature_names, variable_stride).to(self.device)
+        out_uncapped = lookup_uncapped(kjt)
+        out_capped = lookup_capped(kjt)
+
+        self.assertEqual(out_uncapped.shape, out_capped.shape)
+        torch.testing.assert_close(out_uncapped, out_capped, rtol=0, atol=0)
+
+    def test_lookup_matches_uniform_stride_dense(self) -> None:
+        self._run(variable_stride=False, compute_kernel=EmbeddingComputeKernel.DENSE)
+
+    def test_lookup_matches_uniform_stride_fused(self) -> None:
+        self._run(variable_stride=False)
+
+    def test_lookup_matches_variable_stride(self) -> None:
+        """VBE equivalence across several TBEs. Requires a GPU.
+
+        VBE with more than one TBE routes through `_forward_with_vbe_merging`,
+        which needs a pre-allocated `vbe_output`; fbgemm asserts against that on
+        CPU ("[TBE API v2] Using pre-allocated vbe_output is not supported on
+        CPU", `split_table_batched_embeddings_ops_training.py:4201`).
+
+        This target runs on `gpu-remote-execution`, but not every host that
+        picks it up reports CUDA, and a silent skip reads as a green run. Set
+        `TORCHREC_REQUIRE_VBE_TEST=1` to turn a missing GPU into a failure so
+        the result cannot be mistaken for a pass.
+        """
+        if not torch.cuda.is_available():
+            message = (
+                "VBE across multiple TBEs needs CUDA; fbgemm does not support a "
+                "pre-allocated vbe_output on CPU."
+            )
+            if os.environ.get("TORCHREC_REQUIRE_VBE_TEST"):
+                self.fail(f"{message} TORCHREC_REQUIRE_VBE_TEST is set.")
+            self.skipTest(message)
+        self._run(variable_stride=True)
