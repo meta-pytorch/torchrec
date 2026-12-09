@@ -454,6 +454,9 @@ class StageWrapper(nn.Module):
             they exchange.
     """
 
+    #: Set by :meth:`to`; ``None`` until the stage is placed.
+    device: Optional[torch.device] = None
+
     # ---- Stage: cut and bind ----
 
     def __init__(
