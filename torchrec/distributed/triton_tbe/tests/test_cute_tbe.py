@@ -239,6 +239,373 @@ class CuteTbeBackwardTest(unittest.TestCase):
                         outs[1][2], outs[0][2], rtol=1e-4, atol=1e-9
                     )
 
+    def test_short_bag_vbe_transpose_matches_cooperative(self):
+        device = torch.device("cuda")
+        # Include an empty bag, the short-path cutoff, and a multi-warp-length bag.
+        lengths = [0, 1, 4, 37] + [1] * 29
+        offsets = torch.tensor([0, *lengths], device=device, dtype=torch.int64).cumsum(
+            0
+        )
+        indices = torch.arange(sum(lengths), device=device) % 11
+        hash_sizes = torch.tensor([0, 11, 22], device=device)
+        features = torch.tensor([0] * 17 + [1] * 16, device=device, dtype=torch.int32)
+        bags = torch.tensor(
+            list(range(17)) + list(range(16)), device=device, dtype=torch.int32
+        )
+        bag_map = (features << 26) | bags
+        args = (hash_sizes, 5, indices, offsets)
+        kwargs = {
+            "vbe_b_t_map": bag_map,
+            "info_B_num_bits": 26,
+            "info_B_mask": (1 << 26) - 1,
+        }
+        with mock.patch.dict(os.environ, {"TBE_CUDA_VBE_SHORT_BAGS": "0"}):
+            base = torch.ops.fbgemm.transpose_embedding_input(*args, **kwargs)
+        with mock.patch.dict(os.environ, {"TBE_CUDA_VBE_SHORT_BAGS": "1"}):
+            actual = torch.ops.fbgemm.transpose_embedding_input(*args, **kwargs)
+        n = int(base[5].item())
+        for expected, result in zip(base[:3], actual[:3]):
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        for idx, end in ((3, n), (4, n), (5, 1), (6, n + 1)):
+            torch.testing.assert_close(
+                actual[idx][:end], base[idx][:end], rtol=0, atol=0
+            )
+
+    def test_short_backward_on_unaligned_narrow_table(self):
+        # The D=8 table starts at 37 * 36 = 1332 FP16 elements, so the
+        # table base is 8-byte aligned but not 16-byte aligned.
+        args = ([37, 1024], [36, 8], [0, 1], [1, 1], 2048)
+        ref_w, ref_m = _train_step(*args, False)
+        got_w, got_m = _train_step(*args, True)
+        torch.testing.assert_close(got_w, ref_w, rtol=0, atol=1e-3)
+        torch.testing.assert_close(got_m, ref_m, rtol=1e-5, atol=1e-8)
+
+    def test_long_backward_shared_table_uses_original_gradient(self):
+        from torchrec.distributed.triton_tbe import cute_tbe
+
+        dev = torch.device("cuda")
+        dout = torch.ones((128, 16), device=dev)
+        dout[:, 8:] = 2
+        # One hot row spans two features. Only the first meets the compact
+        # copy threshold; the second contributes 64 times its value of 2.
+        infos = torch.tensor([0] * 192 + [256] * 64, device=dev, dtype=torch.int32)
+        starts = torch.zeros(1, device=dev, dtype=torch.int32)
+        ends = torch.full_like(starts, 256)
+        count = torch.ones_like(starts)
+        dims = torch.full((2,), 8, device=dev, dtype=torch.int32)
+        columns = torch.tensor([0, 8], device=dev, dtype=torch.int32)
+        for weighted in (False, True):
+            with self.subTest(weighted=weighted):
+                grad = torch.zeros((1, 8), device=dev)
+                sample_weights = torch.ones(256, device=dev) if weighted else None
+                cute_tbe.tbe_long_run(
+                    dout,
+                    infos,
+                    starts,
+                    ends,
+                    starts,
+                    grad,
+                    dims,
+                    columns,
+                    count,
+                    16,
+                    8,
+                    255,
+                    per_sample_weights=sample_weights,
+                )
+                torch.testing.assert_close(grad, torch.full_like(grad, 320))
+
+    def test_long_backward_on_unaligned_table_falls_back(self):
+        args = ([3, 3], [5, 16], [0, 1], [8, 8], 1024)
+        for weighted in (False, True):
+            with self.subTest(weighted=weighted):
+                ref_w, ref_m = _train_step(*args, False, weighted=weighted)
+                got_w, got_m = _train_step(*args, True, weighted=weighted)
+                torch.testing.assert_close(got_w, ref_w, rtol=0, atol=1e-3)
+                torch.testing.assert_close(got_m, ref_m, rtol=1e-4, atol=1e-8)
+
+    def test_launch_scratch_does_not_alias_across_streams(self):
+        from torchrec.distributed.triton_tbe import cute_tbe
+
+        dev = torch.device("cuda")
+        streams = (torch.cuda.Stream(), torch.cuda.Stream())
+        with torch.cuda.stream(streams[0]):
+            first = cute_tbe._zero_ctr(dev).fill_(17)
+            first_tile = cute_tbe._workspace(dev, 64, 64)["zero"].fill_(17)
+        with torch.cuda.stream(streams[1]):
+            second = cute_tbe._zero_ctr(dev)
+            second_tile = cute_tbe._workspace(dev, 64, 64)["zero"].zero_()
+        for stream in streams:
+            stream.synchronize()
+        self.assertNotEqual(first.data_ptr(), second.data_ptr())
+        self.assertEqual(first.item(), 17)
+        self.assertEqual(second.item(), 0)
+        self.assertNotEqual(first_tile.data_ptr(), second_tile.data_ptr())
+        torch.testing.assert_close(first_tile, torch.full_like(first_tile, 17))
+        torch.testing.assert_close(second_tile, torch.zeros_like(second_tile))
+
+    def test_pooled_transpose_narrows_only_supported_keys(self):
+        if not hasattr(torch.ops.fbgemm, "transpose_embedding_input_pooled"):
+            self.skipTest("Native pooled transpose is not available in this build")
+
+        dev = torch.device("cuda")
+        # A physical table shared by two features, with repeated rows and a
+        # pruned lookup. Sorted bag info and weights must keep the same ties.
+        indices = torch.tensor([2, 0, -1, 2, 0, 2, 0, 2, 2], device=dev)
+        offsets = torch.tensor([0, 3, 4, 6, 9], device=dev)
+        bag_map = torch.tensor([0, 1, 16, 17], device=dev, dtype=torch.int32)
+        weights = torch.arange(9, device=dev, dtype=torch.float32) + 1
+        op = torch.ops.fbgemm.transpose_embedding_input_pooled
+        for key_bits in (31, 32):
+            base = 0 if key_bits == 31 else 1 << 31
+            hash_sizes = torch.tensor([base, base, base + 8], device=dev)
+            for sample_weights in (weights, None):
+                with self.subTest(
+                    key_bits=key_bits, weighted=sample_weights is not None
+                ):
+                    args = (
+                        hash_sizes,
+                        key_bits,
+                        indices,
+                        offsets,
+                        sample_weights,
+                        bag_map,
+                        4,
+                        15,
+                    )
+                    wide = op(*args, False)
+                    narrow = op(*args, True)
+                    n = int(wide[2].item())
+                    self.assertEqual(
+                        narrow[1].dtype, torch.int32 if key_bits == 31 else torch.int64
+                    )
+                    for i, end in (
+                        (0, indices.numel()),
+                        (1, n),
+                        (2, 1),
+                        (3, n + 1),
+                        (4, indices.numel()),
+                    ):
+                        torch.testing.assert_close(
+                            narrow[i][:end],
+                            wide[i][:end],
+                            rtol=0,
+                            atol=0,
+                            check_dtype=False,
+                        )
+                    if sample_weights is not None:
+                        with mock.patch.object(
+                            ttbe, "hasattr", return_value=False, create=True
+                        ):
+                            legacy = ttbe._transpose_pooled_inputs(
+                                hash_sizes,
+                                key_bits,
+                                indices,
+                                offsets,
+                                bag_map,
+                                4,
+                                15,
+                                sample_weights,
+                            )
+                        torch.testing.assert_close(legacy[0], wide[0], rtol=0, atol=0)
+                        torch.testing.assert_close(legacy[4], wide[4], rtol=0, atol=0)
+
+    def test_pooled_transpose_radix_bit_widths_and_extract_tiles(self):
+        if not hasattr(torch.ops.fbgemm, "transpose_embedding_input_pooled"):
+            self.skipTest("transpose_embedding_input_pooled not built")
+        dev = torch.device("cuda")
+        op = torch.ops.fbgemm.transpose_embedding_input_pooled
+        gen = torch.Generator(device=dev)
+        gen.manual_seed(17)
+        # Exercise 1/2/3/4-pass 7-bit and 4-pass 8-bit radix paths, pruned -1
+        # keys, and run-extraction tile boundaries (kExtractTile = 5120).
+        cases = [
+            (7, 0),
+            (7, 1),
+            (12, 5119),
+            (18, 5120),
+            (26, 5121),
+            (29, 10243),
+        ]
+        for key_bits, n in cases:
+            e = min(1 << (key_bits - 1), 1 << 20)
+            hash_sizes = torch.tensor([0, e, 2 * e], device=dev, dtype=torch.int64)
+            if n == 0:
+                indices = torch.empty(0, device=dev, dtype=torch.int64)
+                offsets = torch.tensor([0, 0, 0], device=dev, dtype=torch.int64)
+                weights = torch.empty(0, device=dev, dtype=torch.float32)
+            else:
+                indices = torch.randint(
+                    0, e, (n,), generator=gen, device=dev, dtype=torch.int64
+                )
+                indices[0] = -1
+                if n > 3:
+                    indices[n // 2] = indices[1]
+                    indices[-1] = -1
+                split = n // 2
+                offsets = torch.tensor(
+                    [0, split // 2, split, split + (n - split) // 2, n],
+                    device=dev,
+                    dtype=torch.int64,
+                )
+                weights = torch.rand((n,), generator=gen, device=dev) + 0.25
+            for sample_weights in (None, weights):
+                with self.subTest(
+                    key_bits=key_bits, n=n, weighted=sample_weights is not None
+                ):
+                    wide = op(
+                        hash_sizes,
+                        key_bits,
+                        indices,
+                        offsets,
+                        sample_weights,
+                        None,
+                        20,
+                        (1 << 20) - 1,
+                        False,
+                    )
+                    narrow = op(
+                        hash_sizes,
+                        key_bits,
+                        indices,
+                        offsets,
+                        sample_weights,
+                        None,
+                        20,
+                        (1 << 20) - 1,
+                        True,
+                    )
+                    n_runs = int(wide[2].item())
+                    self.assertEqual(int(narrow[2].item()), n_runs)
+                    for i, end in (
+                        (0, n),
+                        (1, n_runs),
+                        (3, n_runs + 1),
+                        (4, n if sample_weights is not None else 0),
+                    ):
+                        torch.testing.assert_close(
+                            narrow[i][:end],
+                            wide[i][:end],
+                            rtol=0,
+                            atol=0,
+                            check_dtype=False,
+                        )
+
+    def test_pooled_transpose_cuda_graph_capture_and_replay(self):
+        if not hasattr(torch.ops.fbgemm, "transpose_embedding_input_pooled"):
+            self.skipTest("transpose_embedding_input_pooled not built")
+        dev = torch.device("cuda")
+        op = torch.ops.fbgemm.transpose_embedding_input_pooled
+        gen = torch.Generator(device=dev)
+        gen.manual_seed(29)
+        n = 12345
+        for key_bits in (27, 30):
+            hash_sizes = torch.tensor([0, 4096, 8192], device=dev, dtype=torch.int64)
+            offsets = torch.tensor(
+                [0, 3000, 6172, 9200, n], device=dev, dtype=torch.int64
+            )
+            bag_map = torch.tensor([0, 1, 16, 17], device=dev, dtype=torch.int32)
+            for weighted in (False, True):
+                with self.subTest(key_bits=key_bits, weighted=weighted):
+                    idx_buf = torch.randint(
+                        0, 4096, (n,), generator=gen, device=dev, dtype=torch.int64
+                    )
+                    w_buf = (
+                        torch.rand((n,), generator=gen, device=dev)
+                        if weighted
+                        else None
+                    )
+                    # Warm up allocator on a side stream, then capture the
+                    # pooled transpose directly into a CUDA graph and replay
+                    # with refreshed inputs.
+                    s = torch.cuda.Stream(device=dev)
+                    s.wait_stream(torch.cuda.current_stream(dev))
+                    with torch.cuda.stream(s):
+                        op(
+                            hash_sizes,
+                            key_bits,
+                            idx_buf,
+                            offsets,
+                            w_buf,
+                            bag_map,
+                            4,
+                            15,
+                            True,
+                        )
+                    torch.cuda.current_stream(dev).wait_stream(s)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        g_out = op(
+                            hash_sizes,
+                            key_bits,
+                            idx_buf,
+                            offsets,
+                            w_buf,
+                            bag_map,
+                            4,
+                            15,
+                            True,
+                        )
+                    # Mutate inputs in-place and verify replay matches eager.
+                    idx_buf.copy_(
+                        torch.randint(
+                            0, 4096, (n,), generator=gen, device=dev, dtype=torch.int64
+                        )
+                    )
+                    idx_buf[7] = -1
+                    if w_buf is not None:
+                        w_buf.copy_(torch.rand((n,), generator=gen, device=dev))
+                    graph.replay()
+                    ref = op(
+                        hash_sizes,
+                        key_bits,
+                        idx_buf,
+                        offsets,
+                        w_buf,
+                        bag_map,
+                        4,
+                        15,
+                        False,
+                    )
+                    n_runs = int(ref[2].item())
+                    self.assertEqual(int(g_out[2].item()), n_runs)
+                    for i, end in (
+                        (0, n),
+                        (1, n_runs),
+                        (3, n_runs + 1),
+                        (4, n if weighted else 0),
+                    ):
+                        torch.testing.assert_close(
+                            g_out[i][:end],
+                            ref[i][:end],
+                            rtol=0,
+                            atol=0,
+                            check_dtype=False,
+                        )
+
+    def test_weighted_transpose_keeps_tied_rows_in_order(self):
+        device = torch.device("cuda")
+        indices = torch.arange(32, dtype=torch.int32, device=device) % 4
+        offsets = torch.arange(33, dtype=torch.int32, device=device)
+        sample_weights = torch.arange(1, 33, dtype=torch.float32, device=device) / 32
+        grad = sample_weights[:, None].expand(-1, 8).contiguous()
+        expected = (sample_weights.square().view(-1, 4).sum(dim=0)).square()
+        for cute, hoist in ((False, False), (True, False), (True, True)):
+            with self.subTest(cute=cute, hoist=hoist):
+                module = ttbe.TritonTableBatchedEmbeddingBags(
+                    [(4, 8)],
+                    weights_precision=torch.float16,
+                    output_dtype=torch.float32,
+                    optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+                    device=device,
+                    stochastic_rounding=False,
+                    cute_kernels=cute,
+                    hoist_transpose_to_forward=hoist,
+                    enable_triton_tbe_optimizations=True,
+                )
+                module(indices, offsets, sample_weights).backward(grad)
+                torch.testing.assert_close(module.momentum, expected)
+
     def test_unsupported_optimizer_falls_back_to_triton(self):
         # SGD: the CuTe backward launchers hand every launch back to Triton.
         args = ([2000, 50], [256, 8], [0, 1], [8, 5], 8192)
@@ -395,6 +762,194 @@ class CuteTbeForwardTest(unittest.TestCase):
         self.assertTrue(torch.equal(got_idx, ref_idx))
         self.assertEqual(got_warn, ref_warn)
         torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-4)
+
+    def test_pooled_transpose_adaptive_direct_low_and_cuda_graph(self):
+        if not hasattr(torch.ops.fbgemm, "transpose_embedding_input_pooled"):
+            self.skipTest("transpose_embedding_input_pooled not built")
+        dev = torch.device("cuda")
+        n = 1_050_000
+        off = torch.arange(0, n + 1, dtype=torch.int32, device=dev)
+        bits_b, mask_b = 21, (1 << 21) - 1
+        # Exercise both odd (3 passes: 18 bits) and even (4 passes: 27 bits)
+        # under skewed (<128) and uniform distributions, plus cross-regime
+        # CUDA graph capture (uniform) -> replay (skewed) with zero re-capture.
+        for total_bits in (18, 27):
+            high_max = (1 << (total_bits - 1)) - 1
+            hsc = torch.tensor([0, high_max], dtype=torch.int64, device=dev)
+            gen = torch.Generator(device=dev).manual_seed(100 + total_bits)
+            unif = torch.randint(
+                0, high_max, (n,), dtype=torch.int32, device=dev, generator=gen
+            )
+            skew = torch.empty(n, dtype=torch.int32, device=dev)
+            split = int(n * 0.85)
+            skew[:split] = torch.randint(
+                0, 64, (split,), dtype=torch.int32, device=dev, generator=gen
+            )
+            skew[split:] = torch.randint(
+                128,
+                high_max,
+                (n - split,),
+                dtype=torch.int32,
+                device=dev,
+                generator=gen,
+            )
+
+            buf = unif.clone()
+            # Warmup + capture graph on uniform regime
+            for _ in range(2):
+                torch.ops.fbgemm.transpose_embedding_input_pooled(
+                    hsc, total_bits, buf, off, None, None, bits_b, mask_b, False
+                )
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                g_inf, g_run, g_nruns, g_cum, _ = (
+                    torch.ops.fbgemm.transpose_embedding_input_pooled(
+                        hsc, total_bits, buf, off, None, None, bits_b, mask_b, False
+                    )
+                )
+
+            for label, inp in (("unif", unif), ("skew", skew)):
+                with self.subTest(bits=total_bits, regime=label):
+                    buf.copy_(inp)
+                    g.replay()
+                    ref = torch.ops.fbgemm.transpose_embedding_input(
+                        hsc, total_bits, inp, off, False, None, bits_b, mask_b
+                    )
+                    nr = int(ref[5].item())
+                    self.assertEqual(int(g_nruns.item()), nr)
+                    self.assertTrue(torch.equal(g_inf, ref[2]))
+                    self.assertTrue(torch.equal(g_run[:nr], ref[3][:nr]))
+                    self.assertTrue(torch.equal(g_cum[: nr + 1], ref[6][: nr + 1]))
+
+    def test_vbe_zero_metadata_and_bofs_transpose_parity(self):
+        if not hasattr(torch.ops.fbgemm, "transpose_embedding_input_pooled"):
+            self.skipTest("transpose_embedding_input_pooled not built")
+        dev = torch.device("cuda")
+        # Verify vbe_B_offsets path in transpose_embedding_input_pooled matches vbe_b_t_map bitwise.
+        bs_per_feat = [[64, 32, 48, 16], [20, 80, 12, 44], [55, 25, 35, 65]]
+        T = len(bs_per_feat)
+        B_per_feat = [sum(r) for r in bs_per_feat]
+        B_offsets = torch.tensor(
+            [0] + [sum(B_per_feat[: i + 1]) for i in range(T)],
+            dtype=torch.int32,
+            device=dev,
+        )
+        total_B = sum(B_per_feat)
+        bits_b, mask_b = 12, (1 << 12) - 1
+        b_t_map = torch.cat(
+            [
+                (torch.full((bf,), t, dtype=torch.int32, device=dev) << bits_b)
+                | torch.arange(bf, dtype=torch.int32, device=dev)
+                for t, bf in enumerate(B_per_feat)
+            ]
+        )
+        gen = torch.Generator(device=dev).manual_seed(77)
+        lens = torch.randint(
+            0, 8, (total_B,), dtype=torch.int64, device=dev, generator=gen
+        )
+        offsets = torch.zeros(total_B + 1, dtype=torch.int64, device=dev)
+        offsets[1:] = lens.cumsum(0)
+        n = int(offsets[-1].item())
+        indices = torch.randint(
+            0, 5000, (n,), dtype=torch.int64, device=dev, generator=gen
+        )
+        hsc = torch.tensor([0, 5000, 10000, 15000], dtype=torch.int64, device=dev)
+
+        ref = torch.ops.fbgemm.transpose_embedding_input_pooled(
+            hsc, 15, indices, offsets, None, b_t_map, bits_b, mask_b, True, None
+        )
+        got = torch.ops.fbgemm.transpose_embedding_input_pooled(
+            hsc, 15, indices, offsets, None, None, bits_b, mask_b, True, B_offsets
+        )
+        nr = int(ref[2].item())
+        self.assertEqual(int(got[2].item()), nr)
+        self.assertTrue(torch.equal(got[0], ref[0]))
+        self.assertTrue(torch.equal(got[1][:nr], ref[1][:nr]))
+        self.assertTrue(torch.equal(got[3][: nr + 1], ref[3][: nr + 1]))
+
+        # Verify full TritonTableBatchedEmbeddingBags VBE forward+backward skips
+        # generate_vbe_metadata when cute_kernels=True and matches Triton across
+        # narrow D=8 + wide D=128, R=1 and R=4, short and long runs.
+        for ranks in (1, 4):
+            for weighted in (False, True):
+                with self.subTest(ranks=ranks, weighted=weighted):
+                    specs = [(2000, 8), (3000, 32), (500, 128)]
+                    bs = [
+                        [64 + 13 * ((t + r) % 3) for r in range(ranks)]
+                        for t in range(3)
+                    ]
+                    tot_b = sum(sum(x) for x in bs)
+                    g = torch.Generator(device=dev).manual_seed(
+                        17 + ranks + int(weighted)
+                    )
+                    bag_lens = torch.randint(
+                        0, 6, (tot_b,), dtype=torch.int64, device=dev, generator=g
+                    )
+                    offs = torch.zeros(tot_b + 1, dtype=torch.int64, device=dev)
+                    offs[1:] = bag_lens.cumsum(0)
+                    idxs = torch.randint(
+                        0,
+                        400,
+                        (int(offs[-1].item()),),
+                        dtype=torch.int32,
+                        device=dev,
+                        generator=g,
+                    )
+                    # Force a long run (>256) in feature 2 (D=128)
+                    idxs[-min(320, idxs.numel()) :] = 7
+                    psw = (
+                        torch.rand(
+                            idxs.numel(), dtype=torch.float32, device=dev, generator=g
+                        )
+                        if weighted
+                        else None
+                    )
+                    m_ref = ttbe.TritonTableBatchedEmbeddingBags(
+                        embedding_specs=specs,
+                        weights_precision=torch.float16,
+                        output_dtype=torch.float32,
+                        stochastic_rounding=False,
+                        learning_rate=0.05,
+                        eps=0.1,
+                        optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+                        fused_bounds_check=True,
+                        device=dev,
+                        cute_kernels=False,
+                    )
+                    m_got = ttbe.TritonTableBatchedEmbeddingBags(
+                        embedding_specs=specs,
+                        weights_precision=torch.float16,
+                        output_dtype=torch.float32,
+                        stochastic_rounding=False,
+                        learning_rate=0.05,
+                        eps=0.1,
+                        optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+                        fused_bounds_check=True,
+                        device=dev,
+                        cute_kernels=True,
+                    )
+                    m_ref.weight.data.normal_(0.0, 0.1, generator=g)
+                    m_got.weight.data.copy_(m_ref.weight.data)
+                    m_got.momentum.data.copy_(m_ref.momentum.data)
+
+                    out_ref = m_ref(idxs, offs, psw, batch_size_per_feature_per_rank=bs)
+                    dout = torch.randn_like(out_ref)
+                    out_ref.backward(dout)
+
+                    meta_t = m_got._generate_vbe_metadata_for_bounds_check(offs, bs)
+                    self.assertEqual(meta_t[1].numel(), 0)
+                    self.assertEqual(meta_t[2].numel(), 0)
+                    out_got = m_got(idxs, offs, psw, batch_size_per_feature_per_rank=bs)
+                    out_got.backward(dout)
+
+                    torch.testing.assert_close(out_got, out_ref, rtol=1e-5, atol=1e-4)
+                    torch.testing.assert_close(
+                        m_got.weight, m_ref.weight, rtol=1e-3, atol=2e-3
+                    )
+                    torch.testing.assert_close(
+                        m_got.momentum, m_ref.momentum, rtol=1e-4, atol=1e-4
+                    )
 
 
 if __name__ == "__main__":
