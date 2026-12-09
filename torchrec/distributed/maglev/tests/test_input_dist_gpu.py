@@ -273,3 +273,43 @@ class InputDistStreamOwnershipTest(unittest.TestCase):
             self._input_dist([source], source)
 
         self.assertNotIn(current, waited_on)
+
+    def test_copy_waits_for_inputs_already_on_the_device(self) -> None:
+        device = torch.device("cuda")
+        current = torch.cuda.current_stream(device)
+        host = _make_carrier(src=0, dst=0)
+        source = _Batch(
+            dense=host.dense.to(device, non_blocking=True),
+            features=host.features.to(device, non_blocking=True),
+            label=host.label.to(device, non_blocking=True),
+            extras=[extra.to(device, non_blocking=True) for extra in host.extras],
+            meta={k: v.to(device, non_blocking=True) for k, v in host.meta.items()},
+            ids=host.ids.to(device, non_blocking=True),
+            tag=host.tag,
+        )
+        source_ptrs = {tensor.data_ptr() for tensor in flatten_to_tensors(source)}
+        original_wait_stream = torch.cuda.Stream.wait_stream
+        original_record_stream = torch.Tensor.record_stream
+        waited_on: list[torch.cuda.Stream] = []
+        recorded_sources: dict[int, torch.cuda.Stream] = {}
+
+        def _wait(stream: torch.cuda.Stream, other: torch.cuda.Stream) -> None:
+            waited_on.append(other)
+            original_wait_stream(stream, other)
+
+        def _record(tensor: torch.Tensor, stream: torch.cuda.Stream) -> None:
+            if tensor.data_ptr() in source_ptrs:
+                recorded_sources[tensor.data_ptr()] = stream
+            original_record_stream(tensor, stream)
+
+        with (
+            patch.object(torch.cuda.Stream, "wait_stream", _wait),
+            patch.object(torch.Tensor, "record_stream", _record),
+        ):
+            received = self._input_dist([source], source)
+
+        self.assertIn(current, waited_on)
+        self.assertEqual(set(recorded_sources), source_ptrs)
+        self.assertNotIn(current, recorded_sources.values())
+        for want, got in zip(flatten_to_tensors(host), flatten_to_tensors(received)):
+            torch.testing.assert_close(got.cpu(), want)
