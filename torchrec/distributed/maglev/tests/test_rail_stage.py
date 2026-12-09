@@ -36,7 +36,7 @@ from torchrec.distributed.maglev.module import (
     StructuredActivationsLayout,
 )
 from torchrec.distributed.maglev.pipeline import MaglevRail1F1B, MaglevRailZB
-from torchrec.distributed.maglev.stage import StageWrapper
+from torchrec.distributed.maglev.stage import _PendingMicrobatch, StageWrapper
 from torchrec.distributed.maglev.tests.utils import (
     maglev_test_inputs,
     maglev_test_model,
@@ -771,3 +771,112 @@ class StageHandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "gradient send is still in flight"):
             stage._start_send_grad((received,))
         stage._finish_send_grad()
+
+
+@patch("torchrec.distributed.maglev.stage.dist.irecv")
+@patch("torchrec.distributed.maglev.stage.InputDistDriver")
+class InputPrefetchPlacementTest(unittest.TestCase):
+    def _driver(self, stage: StageWrapper, opens: int = 0) -> MagicMock:
+        driver = cast(MagicMock, stage._input_driver)
+        driver.opens_needed.return_value = opens
+        return driver
+
+    def _recorded(self, stage: StageWrapper, irecv: MagicMock) -> MagicMock:
+        stage.to(torch.device("cpu"))
+        driver = self._driver(stage)
+        order = MagicMock()
+        order.attach_mock(driver.prepare, "prepare")
+        order.attach_mock(driver.launch, "launch")
+        order.attach_mock(irecv, "irecv")
+        return order
+
+    def _names(self, order: MagicMock) -> List[str]:
+        return [name for name, _args, _kwargs in order.mock_calls]
+
+    def test_a_later_stage_stages_at_its_first_receive_and_launches_at_its_first_backward(
+        self, _driver: Any, irecv: MagicMock
+    ) -> None:
+        stage = _handoff_stage(1)
+        order = self._recorded(stage, irecv)
+        stage.arm_input_prefetch(iter([]), 2)
+        with patch.object(stage, "_activation_batch_size", return_value=3):
+            stage.start_recv_act()
+            stage.start_recv_act()
+        stage.start_recv_grad()
+        stage.start_recv_grad()
+        stage.finish_input_prefetch()
+        self.assertEqual(self._names(order), ["prepare", "irecv", "irecv", "launch"])
+
+    def test_stage_zero_stages_and_launches_at_its_first_gradient_receive(
+        self, _driver: Any, irecv: MagicMock
+    ) -> None:
+        stage = _handoff_stage(0)
+        order = self._recorded(stage, irecv)
+        stage.arm_input_prefetch(iter([]), 2)
+        stage.start_recv_act()
+        self.assertEqual(self._names(order), [])
+        output = torch.ones(3, 2, dtype=torch.bfloat16, requires_grad=True)
+        for microbatch_id in range(2):
+            stage._pending_microbatches.append(
+                _PendingMicrobatch((), (output,), microbatch_id, ())
+            )
+        stage.start_recv_grad()
+        stage.start_recv_grad()
+        self.assertEqual(self._names(order), ["prepare", "launch", "irecv", "irecv"])
+
+    def test_finish_launches_only_what_no_receive_launched(
+        self, _driver: Any, irecv: MagicMock
+    ) -> None:
+        stage = _handoff_stage(1)
+        order = self._recorded(stage, irecv)
+        with patch.object(stage, "_activation_batch_size", return_value=3):
+            stage.start_recv_act()
+            stage.arm_input_prefetch(iter([]), 2)
+            stage.finish_input_prefetch()
+            stage.start_recv_act()
+        stage.start_recv_grad()
+        stage.finish_input_prefetch()
+        self.assertEqual(self._names(order), ["irecv", "prepare", "launch", "irecv"])
+
+    def test_an_exhausted_iterator_still_launches_the_staged_rounds(
+        self, _driver: Any, _irecv: MagicMock
+    ) -> None:
+        stage = _handoff_stage(1)
+        driver = self._driver(stage, opens=2)
+        driver.prepare.side_effect = lambda next_send, n: next_send()
+        stage.arm_input_prefetch(iter([]), 2)
+        stage.finish_input_prefetch()
+        driver.prepare.assert_called_once()
+        driver.launch.assert_called_once()
+
+    def test_arming_reads_every_batch_the_staging_will_send(
+        self, _driver: Any, _irecv: MagicMock
+    ) -> None:
+        stage = _handoff_stage(1)
+        driver = self._driver(stage, opens=2)
+        sent: List[Any] = []
+        driver.prepare.side_effect = lambda next_send, n: sent.extend(
+            [next_send(), next_send(), n]
+        )
+        batches = iter(["b1", "b2", "b3"])
+        with patch.object(
+            stage, "_split_batch_per_stage", side_effect=lambda batch: [batch]
+        ):
+            stage.arm_input_prefetch(batches, 4)
+            driver.opens_needed.assert_called_once_with(4)
+            self.assertEqual(next(batches), "b3")
+            stage.finish_input_prefetch()
+        self.assertEqual(sent, [["b1"], ["b2"], 4])
+
+    def test_an_abandoned_pass_starts_nothing_and_refuses_to_arm(
+        self, _driver: Any, _irecv: MagicMock
+    ) -> None:
+        stage = _handoff_stage(1)
+        driver = self._driver(stage)
+        stage.arm_input_prefetch(iter([]), 2)
+        stage.abandon_pass()
+        stage.finish_input_prefetch()
+        driver.prepare.assert_not_called()
+        driver.launch.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "out of step"):
+            stage.arm_input_prefetch(iter([]), 2)

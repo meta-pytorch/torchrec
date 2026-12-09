@@ -17,6 +17,7 @@ from torchrec.distributed.maglev.input_dist import (
     input_data_dist,
     input_dist,
     input_size_dist,
+    InputDistDriver,
 )
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 from torchrec.test_utils.gpu import require_cuda_devices
@@ -273,3 +274,37 @@ class InputDistStreamOwnershipTest(unittest.TestCase):
             self._input_dist([source], source)
 
         self.assertNotIn(current, waited_on)
+
+    def test_prepared_rounds_receive_what_a_plain_take_does(self) -> None:
+        pg = dist.group.WORLD
+        assert pg is not None
+        device = torch.device("cuda")
+        sources = [_make_carrier(src=i, dst=0) for i in range(4)]
+        sends = iter([[source] for source in sources])
+        driver: InputDistDriver[_Batch] = InputDistDriver(pg, pg, self_index=0)
+        driver.set_device(device)
+
+        with patch(
+            "torchrec.distributed.maglev.input_dist.dist.all_to_all_single",
+            side_effect=_loopback_all_to_all,
+        ) as all_to_all:
+
+            def data_collectives() -> int:
+                return sum(c.args[0].is_cuda for c in all_to_all.call_args_list)
+
+            received = driver.take(lambda: next(sends), 1)
+            for _ in range(2):
+                before = data_collectives()
+                driver.prepare(lambda: next(sends), 1)
+                self.assertEqual(data_collectives(), before)
+                driver.launch()
+                self.assertGreater(data_collectives(), before)
+                received += driver.take(lambda: next(sends), 1)
+        torch.cuda.synchronize(device)
+
+        self.assertEqual(len(received), 3)
+        for source, got in zip(sources, received):
+            for want, tensor in zip(
+                flatten_to_tensors(source), flatten_to_tensors(got)
+            ):
+                torch.testing.assert_close(tensor.cpu(), want)

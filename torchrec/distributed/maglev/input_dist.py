@@ -18,7 +18,8 @@ async, returning a
 
 import math
 from collections import deque
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
+from itertools import islice
 from typing import (
     Any,
     Callable,
@@ -613,15 +614,47 @@ def input_size_dist(
     """
     if device.type != "cuda":
         raise ValueError(f"input_size_dist requires a CUDA device, got {device}")
+    source_flat_send = _flatten_send(send, pg_gloo)
+    in_bufs, in_splits_by_bucket, bucket_dtypes, copy_done_event = (
+        copy_inputs_to_device(source_flat_send, device, memcpy_stream)
+    )
+    size_awaitable, example_flat = start_input_size_exchange(
+        send, source_flat_send, example, pg_gloo, batch_id
+    )
+    return (
+        in_bufs,
+        in_splits_by_bucket,
+        size_awaitable,
+        example_flat,
+        bucket_dtypes,
+        copy_done_event,
+    )
 
+
+def _flatten_send(
+    send: List[T], pg_gloo: dist.ProcessGroup
+) -> List[List[torch.Tensor]]:
     world_size = dist.get_world_size(pg_gloo)
     if len(send) != world_size:
         raise ValueError(
             f"expected one carrier per rank: got {len(send)} for world size "
             f"{world_size}"
         )
+    return [flatten_to_tensors(item) for item in send]
 
-    source_flat_send = [flatten_to_tensors(item) for item in send]
+
+def start_input_size_exchange(
+    send: List[T],
+    source_flat_send: List[List[torch.Tensor]],
+    example: T,
+    pg_gloo: dist.ProcessGroup,
+    batch_id: int = 0,
+) -> Tuple[_InputSizeAwaitable, List[torch.Tensor]]:
+    """Start, unwaited, the gloo exchange of ``send``'s sizes and KJT host metadata.
+
+    Returns:
+        The size awaitable and the flattened example tensors.
+    """
     send_kjt_metadata: List[List[int]] = []
     for item in send:
         metadata: List[int] = []
@@ -630,6 +663,29 @@ def input_size_dist(
     example_kjt_metadata: List[int] = []
     _flatten_kjt_metadata(example, example_kjt_metadata)
     example_flat = flatten_to_tensors(example)
+    awaitable = _InputSizeAwaitable(
+        source_flat_send,
+        send_kjt_metadata,
+        len(example_flat),
+        len(example_kjt_metadata),
+        dist.get_world_size(pg_gloo),
+        pg_gloo,
+        batch_id,
+    )
+    return awaitable, example_flat
+
+
+def copy_inputs_to_device(
+    source_flat_send: List[List[torch.Tensor]],
+    device: torch.device,
+    memcpy_stream: torch.Stream,
+) -> Tuple[List[torch.Tensor], List[List[int]], List[torch.dtype], Any]:
+    """Copy the flattened send set into fused GPU buffers on ``memcpy_stream``.
+
+    Returns:
+        The fused buffers, their per-destination split sizes, the dtype-bucket
+        order, and the copy-completion event.
+    """
     # The send buffers come from the memcpy stream's pool, so the copy need not
     # wait for the current stream, which may be queued behind work the input never
     # reads (e.g. an optimizer tail).
@@ -650,26 +706,9 @@ def input_size_dist(
         memcpy_stream,
         wait_for_current_stream=False,
     )
-    device_module = torch.get_device_module(device)
-    copy_done_event = device_module.Event()
+    copy_done_event = torch.get_device_module(device).Event()
     copy_done_event.record(memcpy_stream)
-
-    return (
-        in_bufs,
-        in_splits_by_bucket,
-        _InputSizeAwaitable(
-            source_flat_send,
-            send_kjt_metadata,
-            len(example_flat),
-            len(example_kjt_metadata),
-            world_size,
-            pg_gloo,
-            batch_id,
-        ),
-        example_flat,
-        bucket_dtypes,
-        copy_done_event,
-    )
+    return in_bufs, in_splits_by_bucket, bucket_dtypes, copy_done_event
 
 
 def prepare_input_buffers(
@@ -911,6 +950,25 @@ def input_dist(
     )
 
 
+@dataclass
+class _Round(Generic[T]):
+    """One input-distribution round opened ahead of its pass.
+
+    Opened with its size exchange issued, then staged (copied to the device),
+    then launched (data all-to-all enqueued). Each step runs once.
+    """
+
+    send: List[T]
+    batch_id: int
+    source_flat_send: List[List[torch.Tensor]]
+    sizes: _InputSizeAwaitable
+    example_flat: List[torch.Tensor]
+    staged: Optional[
+        Tuple[List[torch.Tensor], List[List[int]], List[torch.dtype], Any]
+    ] = None
+    data: Optional[LazyAwaitable[List[T]]] = None
+
+
 class InputDistDriver(Generic[T]):
     """Feeds a pipeline schedule with carriers produced by :func:`input_dist`.
 
@@ -928,8 +986,8 @@ class InputDistDriver(Generic[T]):
     .. warning::
         :func:`input_dist` is a collective over the cascade, so **every rank in
         that cascade must run the same number of rounds**. The refill count here
-        is a deterministic function of ``(queue length, n)`` and the queue starts
-        empty everywhere, which is what keeps them in lock-step. Never make a
+        is a deterministic function of ``(queue length, open rounds, n)`` and both
+        start empty everywhere, which is what keeps them in lock-step. Never make a
         refill depend on rank-local data -- a stage that decides to fetch one
         extra round hangs the whole cascade.
 
@@ -959,11 +1017,15 @@ class InputDistDriver(Generic[T]):
         self._pg_nccl = pg_nccl
         self._self_index = self_index
         self._queue: Deque[T] = deque()
+        # Rounds opened by prepare(), oldest first, not yet waited.
+        self._rounds: Deque[_Round[T]] = deque()
         self._device: Optional[torch.device] = None
         self._memcpy_stream: Optional[torch.Stream] = None
         self._pp_data_dist_stream: Optional[torch.Stream] = None
         # Monotonic round counter, tagging the profiler ranges.
         self._batch_id = 0
+        # Carriers per round: the cascade's size, learned from the first round.
+        self._round_size: Optional[int] = None
 
     def set_device(self, device: torch.device) -> None:
         """Create the copy and data-distribution streams for future exchanges."""
@@ -991,13 +1053,8 @@ class InputDistDriver(Generic[T]):
         """
         batch_id = self._batch_id
         self._batch_id += 1
-        device = self._device
-        if device is None:
-            raise ValueError("call set_device() before input distribution")
-        memcpy_stream = self._memcpy_stream
-        pp_data_dist_stream = self._pp_data_dist_stream
-        if memcpy_stream is None or pp_data_dist_stream is None:
-            raise ValueError("CUDA input distribution streams are not initialized")
+        self._round_size = len(send)
+        device, memcpy_stream, pp_data_dist_stream = self._streams()
         return input_dist(
             send,
             send[self._self_index],
@@ -1009,8 +1066,130 @@ class InputDistDriver(Generic[T]):
             pp_data_dist_stream=pp_data_dist_stream,
         )
 
+    def _streams(self) -> Tuple[torch.device, torch.Stream, torch.Stream]:
+        device = self._device
+        if device is None:
+            raise ValueError("call set_device() before input distribution")
+        memcpy_stream = self._memcpy_stream
+        pp_data_dist_stream = self._pp_data_dist_stream
+        if memcpy_stream is None or pp_data_dist_stream is None:
+            raise ValueError("CUDA input distribution streams are not initialized")
+        return device, memcpy_stream, pp_data_dist_stream
+
+    def open_round(self, send: List[T]) -> _Round[T]:
+        """Start ``send``'s size exchange, unwaited, as a new round."""
+        batch_id = self._batch_id
+        self._batch_id += 1
+        self._round_size = len(send)
+        source_flat_send = _flatten_send(send, self._pg_gloo)
+        sizes, example_flat = start_input_size_exchange(
+            send, source_flat_send, send[self._self_index], self._pg_gloo, batch_id
+        )
+        return _Round(send, batch_id, source_flat_send, sizes, example_flat)
+
+    def stage_round(self, round_: _Round[T]) -> None:
+        """Copy a round's send set to the device, once."""
+        if round_.staged is not None:
+            return
+        device, memcpy_stream, _ = self._streams()
+        round_.staged = copy_inputs_to_device(
+            round_.source_flat_send, device, memcpy_stream
+        )
+
+    def launch_round(self, round_: _Round[T]) -> LazyAwaitable[List[T]]:
+        """Enqueue a staged round's data all-to-all, once, and return its awaitable.
+
+        Waits for the round's size exchange, which has completed already when
+        every rank of the cascade opened the round a pass earlier.
+        """
+        if round_.data is not None:
+            return round_.data
+        staged = round_.staged
+        if staged is None:
+            raise ValueError(f"round {round_.batch_id} is launched before it is staged")
+        _, _, pp_data_dist_stream = self._streams()
+        in_bufs, in_splits_by_bucket, bucket_dtypes, copy_done_event = staged
+        recv_sizes, recv_kjt_metadata = round_.sizes.wait()
+        round_.data = input_data_dist(
+            in_bufs,
+            in_splits_by_bucket,
+            recv_sizes,
+            round_.send[self._self_index],
+            round_.example_flat,
+            bucket_dtypes,
+            self._pg_nccl,
+            pp_data_dist_stream,
+            copy_done_event,
+            round_.batch_id,
+            recv_kjt_metadata,
+        )
+        return round_.data
+
+    def _plan(self, n: int) -> Tuple[int, int, int]:
+        """What :meth:`prepare` does for ``n``: how many open rounds it stages,
+        how many it opens and stages, and how many it opens ahead."""
+        if n <= 0:
+            raise ValueError(f"carrier count must be positive, got {n}")
+        staged = len(self._queue)
+        to_stage = 0
+        for round_ in self._rounds:
+            if staged >= n:
+                break
+            to_stage += 1
+            staged += len(round_.send)
+        ahead = sum(len(r.send) for r in islice(self._rounds, to_stage, None))
+        if staged >= n and staged + ahead >= 2 * n:
+            return to_stage, 0, 0
+        round_size = self._round_size
+        if round_size is None:
+            # No round has run through this driver yet, so nothing sizes new ones.
+            return to_stage, 0, 0
+        open_staged = max(0, -(-(n - staged) // round_size))
+        covered = staged + open_staged * round_size + ahead
+        open_ahead = max(0, -(-(2 * n - covered) // round_size))
+        return to_stage, open_staged, open_ahead
+
+    def opens_needed(self, n: int) -> int:
+        """How many times :meth:`prepare` will call ``next_send`` for ``n``."""
+        _, open_staged, open_ahead = self._plan(n)
+        return open_staged + open_ahead
+
+    def prepare(self, next_send: Callable[[], List[T]], n: int) -> None:
+        """Stage the rounds the next ``take(n)`` needs, and open the next take's.
+
+        The rounds the next take needs are copied to the device, opening any not
+        yet open; the rounds the take after it needs are opened, so their size
+        exchange completes a pass ahead of their :meth:`launch`. Every rank of the
+        cascade must call it in the same order relative to :meth:`launch` and
+        :meth:`take`, though not at the same point of its schedule: the counts
+        stay a deterministic function of ``(queue length, open rounds, n)``,
+        and :meth:`opens_needed` says beforehand how many sends it reads.
+
+        Args:
+            next_send: as :meth:`take`.
+            n: the carrier count each later :meth:`take` asks for.
+        """
+        to_stage, open_staged, open_ahead = self._plan(n)
+        for round_ in list(islice(self._rounds, to_stage)):
+            self.stage_round(round_)
+        for _ in range(open_staged):
+            round_ = self.open_round(next_send())
+            self._rounds.append(round_)
+            self.stage_round(round_)
+        for _ in range(open_ahead):
+            self._rounds.append(self.open_round(next_send()))
+
+    def launch(self) -> None:
+        """Enqueue the data all-to-all of every staged round, unwaited."""
+        for round_ in self._rounds:
+            if round_.staged is not None:
+                self.launch_round(round_)
+
     def take(self, next_send: Callable[[], List[T]], n: int) -> List[T]:
         """Hand out ``n`` carriers, running whole rounds as needed.
+
+        Open rounds are drained first, in order, staging and launching any that
+        :meth:`prepare` and :meth:`launch` did not.
 
         Args:
             next_send: produces one round's send set (one carrier per rank of the
@@ -1026,7 +1205,14 @@ class InputDistDriver(Generic[T]):
         if n <= 0:
             raise ValueError(f"carrier count must be positive, got {n}")
         while len(self._queue) < n:
-            self._queue.extend(self.exchange(next_send()).wait())
+            if self._rounds:
+                round_ = self._rounds[0]
+                self.stage_round(round_)
+                data = self.launch_round(round_)
+                self._rounds.popleft()
+                self._queue.extend(data.wait())
+            else:
+                self._queue.extend(self.exchange(next_send()).wait())
         # Oldest first: the remainder of the last round stays queued for the
         # next call.
         return [self._queue.popleft() for _ in range(n)]

@@ -241,7 +241,10 @@ class Maglev1F1B(MaglevPipelineBase):
     and any lookups an override runs there, overlap the dense optimizer. An
     override of :meth:`_take_inputs` must therefore read only parameters that
     are final by then: tables updated in the backward or in
-    :meth:`_finish_sparse_pass`.
+    :meth:`_finish_sparse_pass`. Right after taking them, a pass reads the
+    batches for the next pass's input distribution, which each stage starts in
+    its first wait on another stage. It reads two passes ahead from the
+    iterator, so a round's sizes are exchanged a pass before its data.
 
     Args:
         stage: this rank's :class:`StageWrapper`.
@@ -363,6 +366,7 @@ class Maglev1F1B(MaglevPipelineBase):
                 microbatch_inputs = self._take_inputs(
                     dataloader_iter, self.num_microbatches
                 )
+                stage.arm_input_prefetch(dataloader_iter, self.num_microbatches)
         except StopIteration:
             raise
         except BaseException:
@@ -379,6 +383,7 @@ class Maglev1F1B(MaglevPipelineBase):
                 self.optimizer.zero_grad()
             with reduction.accumulate():
                 self._run_microbatches(microbatch_inputs)
+                stage.finish_input_prefetch()
                 stage.drain_sends()
             with record_function("## torchrec_maglev:finish_sparse_pass ##"):
                 self._finish_sparse_pass()

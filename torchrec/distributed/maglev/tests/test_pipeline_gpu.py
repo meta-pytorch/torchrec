@@ -16,8 +16,9 @@ import ctypes
 import os
 import threading
 import unittest
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -463,3 +464,33 @@ class InputStreamRealStageTest(unittest.TestCase):
             serial.stage.module.parameters(),
         ):
             torch.testing.assert_close(actual, expected, msg=name)
+
+    def test_the_next_inputs_are_staged_and_launched_on_the_input_stream(
+        self,
+    ) -> None:
+        schedule = self._schedule(Maglev1F1B)
+        driver = schedule.stage._input_driver
+        used: list[tuple[str, torch.cuda.Stream]] = []
+
+        def recorded(name: str, step: Callable[..., None]) -> Callable[..., None]:
+            def record(*args: Any) -> None:
+                used.append((name, torch.cuda.current_stream(self.device)))
+                step(*args)
+
+            return record
+
+        batches = _batches()
+        with (
+            patch.object(driver, "prepare", recorded("prepare", driver.prepare)),
+            patch.object(driver, "launch", recorded("launch", driver.launch)),
+        ):
+            for _ in range(2):
+                schedule.progress(batches)
+        torch.cuda.synchronize(self.device)
+
+        input_stream = schedule._input_stream
+        self.assertIsNotNone(input_stream)
+        self.assertNotEqual(input_stream, torch.cuda.current_stream(self.device))
+        self.assertEqual(
+            used, [("prepare", input_stream), ("launch", input_stream)] * 2
+        )
