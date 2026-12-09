@@ -57,6 +57,7 @@ def stage_mock() -> MagicMock:
     """A mock one-stage :class:`StageWrapper` around a plain module."""
     stage = MagicMock(spec=StageWrapper)
     stage.module = torch.nn.Linear(1, 1)
+    stage.device = torch.device("cpu")
     stage.num_stages = 1
     stage.stage_index = 0
     stage.is_first = True

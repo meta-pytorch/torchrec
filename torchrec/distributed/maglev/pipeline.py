@@ -38,7 +38,19 @@ from torchrec.distributed.maglev.data_parallel import (
     PassReduction,
     reject_model_trackers,
 )
+from torchrec.distributed.maglev.input_dist import flatten_to_tensors
 from torchrec.distributed.maglev.stage import MaglevPassState, StageWrapper
+
+
+def _on_stream(stream: Optional[torch.cuda.Stream]) -> ContextManager[Any]:
+    return contextlib.nullcontext() if stream is None else torch.cuda.stream(stream)
+
+
+def _read_on(inputs: Any, stream: torch.cuda.Stream) -> None:
+    """Keep ``inputs``' storage, allocated on other streams, until ``stream`` reads it."""
+    for tensor in flatten_to_tensors(inputs):
+        if tensor.is_cuda:
+            tensor.record_stream(stream)
 
 
 class MaglevPipelineBase:
@@ -223,6 +235,14 @@ class Maglev1F1B(MaglevPipelineBase):
     ZeRO-2 FSDP2 reduce once per pass; ZeRO-3 reduce-scatters per microbatch
     (:mod:`~torchrec.distributed.maglev.data_parallel`).
 
+    On CUDA, a pass takes its inputs (:meth:`_take_inputs`) on its own stream,
+    which waits for the previous pass's :meth:`_finish_sparse_pass` but not its
+    gradient reduction or optimizer step, so the next pass's input distribution,
+    and any lookups an override runs there, overlap the dense optimizer. An
+    override of :meth:`_take_inputs` must therefore read only parameters that
+    are final by then: tables updated in the backward or in
+    :meth:`_finish_sparse_pass`.
+
     Args:
         stage: this rank's :class:`StageWrapper`.
         optimizer: the stage's optimizer.
@@ -274,7 +294,35 @@ class Maglev1F1B(MaglevPipelineBase):
         self._tracker_owners: List[nn.Module] = [
             m for m in stage.module.modules() if hasattr(m, "model_trackers")
         ]
+        self._input_stream: Optional[torch.cuda.Stream] = None
+        # Recorded on the dense stream after a pass's _finish_sparse_pass, before
+        # its reduction and optimizer step.
+        self._sparse_ready: Optional[torch.cuda.Event] = None
         self._configure_stage()
+
+    def _input_stream_for_pass(self) -> Optional[torch.cuda.Stream]:
+        """The stream this pass takes its inputs on; ``None`` off CUDA."""
+        device = self.stage.device
+        if device is None or device.type != "cuda":
+            return None
+        dense_stream = torch.cuda.current_stream(device)
+        stream = self._input_stream
+        if stream is None:
+            stream = torch.cuda.Stream(device=device)
+            self._input_stream = stream
+        if self._sparse_ready is None:
+            stream.wait_stream(dense_stream)
+        else:
+            stream.wait_event(self._sparse_ready)
+        return stream
+
+    def _finish_sparse_pass(self) -> None:
+        """Hook run after the pass's backwards, before its reduction and step.
+
+        The next pass's :meth:`_take_inputs` waits for the work enqueued here and
+        not for the optimizer step, so a schedule that defers a sparse update to
+        the end of the pass applies it here.
+        """
 
     def _configure_stage(self) -> None:
         """Refuse a model tracker, or a stage module rewrapped since the schedule
@@ -309,15 +357,21 @@ class Maglev1F1B(MaglevPipelineBase):
             be measuring.
         """
         stage = self.stage
+        input_stream = self._input_stream_for_pass()
         try:
-            microbatch_inputs = self._take_inputs(
-                dataloader_iter, self.num_microbatches
-            )
+            with _on_stream(input_stream):
+                microbatch_inputs = self._take_inputs(
+                    dataloader_iter, self.num_microbatches
+                )
         except StopIteration:
             raise
         except BaseException:
             stage.abandon_pass()
             raise
+        if input_stream is not None:
+            dense_stream = torch.cuda.current_stream(input_stream.device)
+            dense_stream.wait_stream(input_stream)
+            _read_on(microbatch_inputs, dense_stream)
         reduction = self._reduction
         with stage.pass_scope():
             self._configure_stage()
@@ -326,6 +380,12 @@ class Maglev1F1B(MaglevPipelineBase):
             with reduction.accumulate():
                 self._run_microbatches(microbatch_inputs)
                 stage.drain_sends()
+            with record_function("## torchrec_maglev:finish_sparse_pass ##"):
+                self._finish_sparse_pass()
+            if input_stream is not None:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(input_stream.device))
+                self._sparse_ready = ready
             # Outside the context: a pass that raised reduces nothing.
             with record_function("## torchrec_maglev:reduce_gradients ##"):
                 reduction.reduce()

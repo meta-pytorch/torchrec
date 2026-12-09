@@ -657,6 +657,54 @@ class ScheduleConstructionTest(unittest.TestCase):
             pipeline._configure_stage()
 
 
+class _RecordingFinish(Maglev1F1B):
+    """Records when ``_finish_sparse_pass`` runs and how far the pass had got."""
+
+    def __init__(
+        self, *args: Any, order: list[str], sparse: _FusedSparse, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.order = order
+        self.sparse = sparse
+
+    def _finish_sparse_pass(self) -> None:
+        self.order.append(f"finish after {len(self.sparse.updates)} updates")
+
+
+@patch("torchrec.distributed.maglev.stage.InputDistDriver")
+@patch("torchrec.distributed.maglev.stage.dist.get_rank", return_value=0)
+class FinishSparsePassTest(unittest.TestCase):
+    def test_runs_after_the_backwards_and_before_the_step(self, *_mocks: Any) -> None:
+        model = _Model([_Layer()])
+        stage = StageWrapper(model, [1], 1, process_groups=mock_groups())
+        optimizer = torch.optim.SGD(
+            _layer(model).require_dense().parameters(), lr=0.1, foreach=True
+        )
+        order: list[str] = []
+        pipeline = _RecordingFinish(
+            stage, optimizer, MICROBATCHES, order=order, sparse=_sparse(model)
+        )
+        parts = list(torch.randn(ROWS, WIDTH).chunk(MICROBATCHES))
+        with (
+            patch.object(stage, "take_inputs", return_value=[[p] for p in parts]),
+            patch.object(optimizer, "step", side_effect=lambda: order.append("step")),
+        ):
+            pipeline.progress(iter([]))
+            pipeline.progress(iter([]))
+
+        self.assertEqual(
+            order,
+            [
+                f"finish after {MICROBATCHES} updates",
+                "step",
+                f"finish after {2 * MICROBATCHES} updates",
+                "step",
+            ],
+        )
+        # Off CUDA the inputs are taken on the current stream.
+        self.assertIsNone(pipeline._input_stream)
+
+
 @patch("torchrec.distributed.maglev.stage.InputDistDriver")
 @patch("torchrec.distributed.maglev.stage.dist.get_rank", return_value=0)
 class PassFailureTest(unittest.TestCase):
