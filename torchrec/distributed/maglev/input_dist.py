@@ -630,9 +630,11 @@ def input_size_dist(
     example_kjt_metadata: List[int] = []
     _flatten_kjt_metadata(example, example_kjt_metadata)
     example_flat = flatten_to_tensors(example)
-    # The send buffers come from the memcpy stream's pool, so the copy need not
-    # wait for the current stream, which may be queued behind work the input never
-    # reads (e.g. an optimizer tail).
+    # The send buffers come from the memcpy stream's pool, so a copy from the host
+    # need not wait for the current stream, which may be queued behind work the
+    # input never reads (e.g. an optimizer tail). Inputs already on the device were
+    # written on the current stream, e.g. by a nonblocking move when the batch was
+    # read, so their copy waits for it.
     (
         in_bufs,
         in_splits_by_bucket,
@@ -644,12 +646,15 @@ def input_size_dist(
         device,
         alloc_stream=memcpy_stream,
     )
+    on_device = [tensor for tensor in source_tensors if tensor.is_cuda]
     inplace_copy_to_gpu(
         source_tensors,
         destination_tensors,
         memcpy_stream,
-        wait_for_current_stream=False,
+        wait_for_current_stream=bool(on_device),
     )
+    for tensor in on_device:
+        tensor.record_stream(memcpy_stream)
     device_module = torch.get_device_module(device)
     copy_done_event = device_module.Event()
     copy_done_event.record(memcpy_stream)
