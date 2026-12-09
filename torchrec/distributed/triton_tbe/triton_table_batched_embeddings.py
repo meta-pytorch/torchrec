@@ -90,6 +90,82 @@ def _cute_or(cute_kernels: bool) -> Any:
     return cute_tbe_launchers.launcher
 
 
+def _transpose_pooled_inputs(
+    hash_size_cumsum: torch.Tensor,
+    total_hash_size_bits: int,
+    indices: torch.Tensor,
+    offsets: torch.Tensor,
+    vbe_b_t_map: Optional[torch.Tensor],
+    info_B_num_bits: int,
+    info_B_mask: int,
+    per_sample_weights: Optional[torch.Tensor],
+    *,
+    narrow_sort_keys: bool = False,
+    vbe_B_offsets: Optional[torch.Tensor] = None,
+):
+    weighted = per_sample_weights is not None and per_sample_weights.numel() > 0
+    native_weights = per_sample_weights if weighted else None
+    if (native_weights is None or native_weights.dtype == torch.float32) and hasattr(
+        torch.ops.fbgemm, "transpose_embedding_input_pooled"
+    ):
+        use_bofs = (
+            vbe_b_t_map is not None
+            and vbe_b_t_map.numel() == 0
+            and vbe_B_offsets is not None
+        )
+        infos, runs, num_runs, cumulative, sorted_weights = (
+            torch.ops.fbgemm.transpose_embedding_input_pooled(
+                hash_size_cumsum,
+                total_hash_size_bits,
+                indices,
+                offsets,
+                native_weights,
+                None if use_bofs else vbe_b_t_map,
+                info_B_num_bits,
+                info_B_mask,
+                narrow_sort_keys,
+                vbe_B_offsets if use_bofs else None,
+            )
+        )
+        return infos, runs, num_runs, cumulative, sorted_weights if weighted else None
+    if (
+        weighted
+        and per_sample_weights is not None
+        and per_sample_weights.dtype == torch.float32
+        and hasattr(torch.ops.fbgemm, "transpose_embedding_input_weighted")
+    ):
+        return torch.ops.fbgemm.transpose_embedding_input_weighted(
+            hash_size_cumsum,
+            total_hash_size_bits,
+            indices,
+            offsets,
+            per_sample_weights,
+            vbe_b_t_map,
+            info_B_num_bits,
+            info_B_mask,
+        )
+    linear, _, infos, runs, _, num_runs, cumulative = (
+        torch.ops.fbgemm.transpose_embedding_input(
+            hash_size_cumsum,
+            total_hash_size_bits,
+            indices,
+            offsets,
+            nobag=False,
+            vbe_b_t_map=vbe_b_t_map,
+            info_B_num_bits=info_B_num_bits,
+            info_B_mask=info_B_mask,
+        )
+    )
+    # Match the native sort's stable order over just the low hash-key bits.
+    # Sorting full signed keys would place a first-table pruned (-1) row first.
+    sorted_weights = None
+    if weighted and per_sample_weights is not None:
+        if 0 < total_hash_size_bits < linear.element_size() * 8:
+            linear.bitwise_and_((1 << total_hash_size_bits) - 1)
+        sorted_weights = per_sample_weights[torch.argsort(linear, stable=True)]
+    return infos, runs, num_runs, cumulative, sorted_weights
+
+
 @lru_cache(maxsize=None)
 def _specialize_weight_ptrs(kernel: Any, num_weight_ptrs: int) -> Any:
     if hasattr(kernel, "specialize_weight_ptrs"):  # CuTe launcher, see _cute_or
@@ -3475,6 +3551,8 @@ class TritonTBE(torch.autograd.Function):
         ctx.feature_table_map = feature_table_map
         ctx.stochastic_rounding = stochastic_rounding
         ctx.vbe = vbe
+        ctx.vbe_brpf = vbe_metadata.B_offsets_rank_per_feature if vbe else None
+        ctx.vbe_oofr = vbe_metadata.output_offsets_feature_rank if vbe else None
         ctx.info_B_num_bits = info_B_num_bits
         ctx.info_B_mask = info_B_mask
         ctx.hoist_transpose_to_forward = hoist_transpose_to_forward
@@ -3484,6 +3562,15 @@ class TritonTBE(torch.autograd.Function):
         ctx.bwd_bucket_rows = bwd_bucket_rows
         ctx.enable_triton_tbe_optimizations = enable_triton_tbe_optimizations
         ctx.cute_kernels = cute_kernels
+        # The fused pooling path checks row IDs before backward. A nonnegative
+        # linearized key fits in int32 when the full hash space uses <= 31 bits.
+        # Keep wide keys for unchecked inputs and the pre-pooling transpose.
+        ctx.narrow_sort_keys = (
+            cute_kernels
+            and fused_bounds_check
+            and indices.dtype == torch.int64
+            and 0 < total_hash_size_bits <= 31
+        )
         ctx.bwd_bucket_rows_tensor = bwd_bucket_rows_tensor
 
         if hoist_transpose_to_forward:
@@ -3498,26 +3585,25 @@ class TritonTBE(torch.autograd.Function):
                 indices, B, T
             )
             (
-                bwd_linear_indices,
-                _bwd_linear_indices_sorted,
                 bwd_infos_sorted,
                 bwd_sorted_linear_indices_run,
-                _bwd_sorted_linear_indices_run_lengths,
                 bwd_sorted_linear_indices_num_runs,
                 bwd_sorted_linear_indices_cumulative_run_lengths,
-            ) = torch.ops.fbgemm.transpose_embedding_input(
+                bwd_sorted_weights,
+            ) = _transpose_pooled_inputs(
                 hash_size_cumsum,
                 total_hash_size_bits,
                 indices,
                 offsets,
-                nobag=False,
-                vbe_b_t_map=vbe_b_t_map if vbe else None,
-                info_B_num_bits=bwd_info_B_num_bits,
-                info_B_mask=bwd_info_B_mask,
+                vbe_b_t_map if vbe else None,
+                bwd_info_B_num_bits,
+                bwd_info_B_mask,
+                per_sample_weights,
+                vbe_B_offsets=vbe_B_offsets if vbe else None,
             )
             ctx.bwd_info_B_num_bits = bwd_info_B_num_bits
             ctx.bwd_info_B_mask = bwd_info_B_mask
-            ctx.bwd_linear_indices = bwd_linear_indices
+            ctx.bwd_sorted_weights = bwd_sorted_weights
             ctx.bwd_infos_sorted = bwd_infos_sorted
             ctx.bwd_sorted_linear_indices_run = bwd_sorted_linear_indices_run
             ctx.bwd_sorted_linear_indices_num_runs = bwd_sorted_linear_indices_num_runs
@@ -3540,6 +3626,19 @@ class TritonTBE(torch.autograd.Function):
             b_t_map if vbe else torch.empty(0, device=weight.device, dtype=torch.int32)
         )
         B_offsets_ptr = vbe_B_offsets
+        cute_vbe_kwargs = {}
+        if (
+            cute_kernels
+            and batch_size_per_feature_per_rank is not None
+            and len(weight_ptrs) == 1
+        ):
+            cute_vbe_kwargs = {
+                "cute_vbe_feature_batches": tuple(
+                    map(sum, batch_size_per_feature_per_rank)
+                ),
+                "cute_vbe_brpf": vbe_metadata.B_offsets_rank_per_feature,
+                "cute_vbe_oofr": vbe_metadata.output_offsets_feature_rank,
+            }
 
         if weighted:
             if active_forward_block_limit > 0:
@@ -3603,6 +3702,8 @@ class TritonTBE(torch.autograd.Function):
                     cute_or(table_batched_embedding_bag_forward_weighted_kernel),
                     len(weight_ptrs),
                 )
+                if cute_vbe_kwargs:
+                    cute_vbe_kwargs["cute_vbe_B_offsets"] = B_offsets_ptr
                 forward_weighted_kernel[(total_B,)](
                     output,
                     indices,
@@ -3628,6 +3729,7 @@ class TritonTBE(torch.autograd.Function):
                     FUSED_BOUNDS_CHECK=fused_bounds_check,
                     ENABLE_TRITON_TBE_OPTIMIZATIONS=enable_triton_tbe_optimizations,
                     num_warps=num_warps,
+                    **cute_vbe_kwargs,
                 )
         else:
             empty_histogram_counts = torch.empty(
@@ -3893,6 +3995,7 @@ class TritonTBE(torch.autograd.Function):
                             FUSED_BOUNDS_CHECK=fused_bounds_check,
                             ENABLE_TRITON_TBE_OPTIMIZATIONS=enable_triton_tbe_optimizations,
                             num_warps=num_warps,
+                            **cute_vbe_kwargs,
                         )
                 else:
                     weight_ptr_addresses = tuple(
@@ -4217,7 +4320,7 @@ class TritonTBE(torch.autograd.Function):
             # recomputing.
             info_B_num_bits = ctx.bwd_info_B_num_bits
             info_B_mask = ctx.bwd_info_B_mask
-            linear_indices = ctx.bwd_linear_indices
+            sorted_per_sample_weights = ctx.bwd_sorted_weights
             infos_sorted = ctx.bwd_infos_sorted
             sorted_linear_indices_run = ctx.bwd_sorted_linear_indices_run
             sorted_linear_indices_num_runs = ctx.bwd_sorted_linear_indices_num_runs
@@ -4230,22 +4333,22 @@ class TritonTBE(torch.autograd.Function):
                 indices, B, T
             )
             (
-                linear_indices,
-                _,
                 infos_sorted,
                 sorted_linear_indices_run,
-                _,
                 sorted_linear_indices_num_runs,
                 sorted_linear_indices_cumulative_run_lengths,
-            ) = torch.ops.fbgemm.transpose_embedding_input(
+                sorted_per_sample_weights,
+            ) = _transpose_pooled_inputs(
                 hash_size_cumsum,
                 total_hash_size_bits,
                 indices,
                 offsets,
-                nobag=False,
-                vbe_b_t_map=(vbe_b_t_map if vbe else None),
-                info_B_num_bits=info_B_num_bits,
-                info_B_mask=info_B_mask,
+                vbe_b_t_map if vbe else None,
+                info_B_num_bits,
+                info_B_mask,
+                per_sample_weights,
+                narrow_sort_keys=ctx.narrow_sort_keys,
+                vbe_B_offsets=vbe_B_offsets if vbe else None,
             )
 
         # Debug: validate shapes and values
@@ -4259,11 +4362,7 @@ class TritonTBE(torch.autograd.Function):
                 f"info_B_mask={info_B_mask}"
             )
 
-        if weighted:
-            # linear_indices and per_sample_weights need to be sorted together so they matchs
-            perm = torch.argsort(linear_indices)
-            sorted_per_sample_weights = per_sample_weights[perm]
-        else:
+        if sorted_per_sample_weights is None:
             sorted_per_sample_weights = torch.empty(0, device=weight.device)
 
         cfg = resolve_backward_config(weight.device)
@@ -4362,6 +4461,7 @@ class TritonTBE(torch.autograd.Function):
                 short_run_capacity=short_run_capacity,
                 num_buckets=num_buckets,
                 info_B_num_bits=info_B_num_bits,
+                skip_empty=ctx.cute_kernels,
             )
 
         temp_grad_buffer = torch.zeros(
@@ -4406,6 +4506,9 @@ class TritonTBE(torch.autograd.Function):
                     "BUFFER_SIZE": cfg.short_run_buffer_size_weighted,
                 }
             )
+            if ctx.cute_kernels and not _use_amd and vbe:
+                short_run_weighted_kwargs["cute_vbe_brpf"] = ctx.vbe_brpf
+                short_run_weighted_kwargs["cute_vbe_oofr"] = ctx.vbe_oofr
             for _b, _bucket_bs in enumerate(
                 bucket_block_sizes if use_dim_buckets else (block_size,)
             ):
@@ -4505,6 +4608,21 @@ class TritonTBE(torch.autograd.Function):
                     USE_TMA_REDUCE=use_tma_reduce,
                     vbe=vbe,
                     BUFFER_SIZE=cfg.long_run_fused_buffer_size_weighted,
+                    **(
+                        {
+                            "cute_num_long_runs": num_long_runs_t,
+                            **(
+                                {
+                                    "cute_vbe_brpf": ctx.vbe_brpf,
+                                    "cute_vbe_oofr": ctx.vbe_oofr,
+                                }
+                                if vbe
+                                else {}
+                            ),
+                        }
+                        if ctx.cute_kernels
+                        else {}
+                    ),
                 )
             else:
                 # Non-CLC path: separate grad accumulation + apply kernels
@@ -4541,7 +4659,17 @@ class TritonTBE(torch.autograd.Function):
                     **(
                         {}
                         if _use_amd
-                        else {"BUFFER_SIZE": cfg.long_run_accum_buffer_size_weighted}
+                        else {
+                            "BUFFER_SIZE": cfg.long_run_accum_buffer_size_weighted,
+                            **(
+                                {
+                                    "cute_vbe_brpf": ctx.vbe_brpf,
+                                    "cute_vbe_oofr": ctx.vbe_oofr,
+                                }
+                                if ctx.cute_kernels and vbe
+                                else {}
+                            ),
+                        }
                     ),
                 )
                 # Kernel 3: apply optimizer (reuse unweighted — weight-independent)
@@ -4596,6 +4724,9 @@ class TritonTBE(torch.autograd.Function):
                     "BUFFER_SIZE": cfg.short_run_buffer_size_unweighted,
                 }
             )
+            if ctx.cute_kernels and not _use_amd and vbe:
+                short_run_unweighted_kwargs["cute_vbe_brpf"] = ctx.vbe_brpf
+                short_run_unweighted_kwargs["cute_vbe_oofr"] = ctx.vbe_oofr
             for _b, _bucket_bs in enumerate(
                 bucket_block_sizes if use_dim_buckets else (block_size,)
             ):
@@ -4693,6 +4824,21 @@ class TritonTBE(torch.autograd.Function):
                     USE_TMA_REDUCE=use_tma_reduce,
                     vbe=vbe,
                     BUFFER_SIZE=cfg.long_run_fused_buffer_size_unweighted,
+                    **(
+                        {
+                            "cute_num_long_runs": num_long_runs_t,
+                            **(
+                                {
+                                    "cute_vbe_brpf": ctx.vbe_brpf,
+                                    "cute_vbe_oofr": ctx.vbe_oofr,
+                                }
+                                if vbe
+                                else {}
+                            ),
+                        }
+                        if ctx.cute_kernels
+                        else {}
+                    ),
                 )
             else:
                 # Non-CLC path: separate grad accumulation + apply kernels
@@ -4713,6 +4859,14 @@ class TritonTBE(torch.autograd.Function):
                             enable_triton_tbe_optimizations
                         ),
                         "BUFFER_SIZE": cfg.long_run_accum_buffer_size_unweighted,
+                        **(
+                            {
+                                "cute_vbe_brpf": ctx.vbe_brpf,
+                                "cute_vbe_oofr": ctx.vbe_oofr,
+                            }
+                            if ctx.cute_kernels and vbe
+                            else {}
+                        ),
                     }
                 )
                 bwd_long_accum_uw[(long_accum_grid_size,)](
@@ -4858,9 +5012,14 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
         feature_dims = [table_embedding_dims[t] for t in feature_table_map]
         feature_embedding_offsets = lengths_to_offsets(feature_dims)
         self.total_embedding_dim = sum(feature_dims)
+        table_offsets_cpu = lengths_to_offsets(table_sizes)
         self.table_offsets = torch.tensor(
-            lengths_to_offsets(table_sizes), dtype=torch.int64, device=device
+            table_offsets_cpu, dtype=torch.int64, device=device
         )
+        self._cute_vbe_shapes_ok: bool = all(
+            0 < d <= 256 and d % 4 == 0 and (d <= 128 or d % 8 == 0)
+            for d in feature_dims
+        ) and all(o % 4 == 0 for o in table_offsets_cpu)
         self.embedding_offsets = torch.tensor(
             feature_embedding_offsets, dtype=torch.int64, device=device
         )
@@ -5112,10 +5271,47 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
 
         return indices, offsets, per_sample_weights
 
+    def _can_skip_vbe_row_tables(
+        self,
+        weight_ptrs: Optional[Tuple[torch.Tensor, ...]] = None,
+        per_sample_weights: Optional[torch.Tensor] = None,
+    ) -> bool:
+        w_dtype = weight_ptrs[0].dtype if weight_ptrs is not None else self.weight.dtype
+        if (
+            not self.cute_kernels
+            or is_amd()
+            or not self._cute_vbe_shapes_ok
+            or w_dtype not in (torch.float16, torch.bfloat16)
+            or (self.stochastic_rounding and w_dtype != torch.float16)
+            or self.output_dtype != torch.float32
+            or self.optimizer != OptimType.EXACT_ROWWISE_ADAGRAD
+            or not hasattr(torch.ops.fbgemm, "transpose_embedding_input_pooled")
+        ):
+            return False
+        if weight_ptrs is not None:
+            if len(weight_ptrs) != 1 or weight_ptrs[0].data_ptr() % 16 != 0:
+                return False
+        elif self.weight.data_ptr() % 16 != 0:
+            return False
+        if (
+            per_sample_weights is not None
+            and per_sample_weights.numel() > 0
+            and per_sample_weights.dtype != torch.float32
+        ):
+            return False
+        bounds_check_mode, _ = self._bounds_check_config()
+        use_fused = (
+            self.fused_bounds_check
+            and bounds_check_mode == BoundsCheckMode.WARNING
+            and not self.hoist_transpose_to_forward
+        )
+        return bounds_check_mode == BoundsCheckMode.NONE or use_fused
+
     def _generate_vbe_metadata_for_bounds_check(
         self,
         offsets: torch.Tensor,
         batch_size_per_feature_per_rank: List[List[int]],
+        skip_row_tables: Optional[bool] = None,
     ) -> Tuple[Any, torch.Tensor, torch.Tensor, int, int, int, int]:
         """Generate VBE metadata for bounds_check_indices and kernels."""
         vbe_metadata = generate_vbe_metadata(
@@ -5135,17 +5331,34 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
         assert vbe_metadata.B_offsets is not None
         assert vbe_metadata.B_offsets_rank_per_feature is not None
         assert vbe_metadata.output_offsets_feature_rank is not None
-        row_output_offsets, b_t_map = torch.ops.fbgemm.generate_vbe_metadata(
-            vbe_metadata.B_offsets,
-            vbe_metadata.B_offsets_rank_per_feature,
-            vbe_metadata.output_offsets_feature_rank,
-            self._D_offsets,
-            self._max_D,
-            False,
-            vbe_metadata.max_B_feature_rank,
-            info_B_num_bits,
-            total_B,
-        )
+        if skip_row_tables is None:
+            skip_row_tables = self._can_skip_vbe_row_tables()
+        if skip_row_tables:
+            # CuTe VBE kernels resolve per-bag output offsets from the L1-sized
+            # (B_offsets_rank_per_feature, output_offsets_feature_rank) tables
+            # and transpose_embedding_input_pooled maps b_t from B_offsets.
+            row_output_offsets = torch.empty(
+                (0,),
+                dtype=vbe_metadata.output_offsets_feature_rank.dtype,
+                device=self.weight.device,
+            )
+            b_t_map = torch.empty(
+                (0,),
+                dtype=vbe_metadata.B_offsets.dtype,
+                device=self.weight.device,
+            )
+        else:
+            row_output_offsets, b_t_map = torch.ops.fbgemm.generate_vbe_metadata(
+                vbe_metadata.B_offsets,
+                vbe_metadata.B_offsets_rank_per_feature,
+                vbe_metadata.output_offsets_feature_rank,
+                self._D_offsets,
+                self._max_D,
+                False,
+                vbe_metadata.max_B_feature_rank,
+                info_B_num_bits,
+                total_B,
+            )
         return (
             vbe_metadata,
             row_output_offsets,
@@ -5299,7 +5512,11 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
                 total_B,
                 max_B,
             ) = self._generate_vbe_metadata_for_bounds_check(
-                offsets, batch_size_per_feature_per_rank
+                offsets,
+                batch_size_per_feature_per_rank,
+                skip_row_tables=self._can_skip_vbe_row_tables(
+                    weight_ptrs, per_sample_weights
+                ),
             )
 
         bounds_check_mode, bounds_check_version = self._bounds_check_config()
