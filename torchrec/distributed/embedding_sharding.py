@@ -8,10 +8,22 @@
 
 import abc
 import copy
+import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import filterfalse
-from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Dict,
+    Generic,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 import torch
 from torch import distributed as dist, nn
@@ -115,6 +127,20 @@ TRITON_UVM_ONLY_FUSED_PARAMS: frozenset[str] = frozenset(
         "vbe_forward_block_limit",
     }
 )
+
+logger: logging.Logger = logging.getLogger(__name__)
+
+
+# Cap on features (T) per TBE for grouping buckets that hold a marked feature.
+#
+# T fixes the (B, T) int32 split in FBGEMM's TBE at construction:
+# bits_for_B = 32 - (floor(log2(T)) + 1). Under VBE, B for an event-based
+# feature is a global row count rather than a batch size, so a small T is what
+# keeps it in range. Capping T at 3 yields 30 bits (max_B = 1,073,741,823)
+# instead of 29 at T in [4, 7] or 28 at T in [8, 15].
+class _MaxFeaturesPerTBE(NamedTuple):
+    cap: int
+    marker: str
 
 
 # torch.Tensor.to can not be fx symbolic traced as it does not go through __torch_dispatch__ => fx.wrap it
@@ -586,6 +612,47 @@ def _get_grouped_bag_size_hints(
     return grouped_bag_size_hints
 
 
+def _max_features_per_tbe_override() -> Optional[_MaxFeaturesPerTBE]:
+    """
+    Per-TBE feature cap applied by `group_tables`, or None to leave grouping
+    unchanged.
+    """
+    return None
+
+
+def _split_group_on_feature_cap(
+    tables: List[ShardedEmbeddingTable],
+    cap: int,
+    marker: str,
+) -> Iterator[List[ShardedEmbeddingTable]]:
+    """
+    Split one grouping bucket into sub-groups of at most `cap` features.
+
+    Buckets with no marked feature are yielded whole, so unrelated TBEs keep
+    their current fusion. Table order is preserved, so the concatenated feature
+    order — and hence the input dist permutation and `_feature_splits` — is
+    identical to the unsplit case.
+
+    A single table with more features than `cap` cannot be split further and is
+    emitted on its own, above the cap.
+    """
+    if not any(marker in name for t in tables for name in t.feature_names):
+        yield tables
+        return
+
+    chunk: List[ShardedEmbeddingTable] = []
+    chunk_features = 0
+    for table in tables:
+        num_features = table.num_features()
+        if chunk and chunk_features + num_features > cap:
+            yield chunk
+            chunk, chunk_features = [], 0
+        chunk.append(table)
+        chunk_features += num_features
+    if chunk:
+        yield chunk
+
+
 # group tables by `DataType`, `PoolingType`, and `EmbeddingComputeKernel`.
 def group_tables(
     tables_per_rank: List[List[ShardedEmbeddingTable]],
@@ -600,6 +667,8 @@ def group_tables(
     Returns:
         List[List[GroupedEmbeddingConfig]]: per rank list of GroupedEmbeddingConfig for features.
     """
+
+    feature_cap = _max_features_per_tbe_override()
 
     def _group_tables_per_rank(
         embedding_tables: List[ShardedEmbeddingTable],
@@ -690,30 +759,48 @@ def group_tables(
                     or k not in TRITON_UVM_ONLY_FUSED_PARAMS
                 )
             }
-            cache_load_factor = _get_weighted_avg_cache_load_factor(grouped_tables)
-            if cache_load_factor is not None:
-                per_tbe_fused_params[CACHE_LOAD_FACTOR_STR] = cache_load_factor
+            table_chunks = (
+                [grouped_tables]
+                if feature_cap is None
+                else _split_group_on_feature_cap(
+                    grouped_tables, feature_cap.cap, feature_cap.marker
+                )
+            )
+            for tables_chunk in table_chunks:
+                # Per-TBE params are derived from the tables that share the TBE.
+                chunk_fused_params = dict(per_tbe_fused_params)
+                cache_load_factor = _get_weighted_avg_cache_load_factor(tables_chunk)
+                if cache_load_factor is not None:
+                    chunk_fused_params[CACHE_LOAD_FACTOR_STR] = cache_load_factor
 
-            if compute_kernel_type in {
-                EmbeddingComputeKernel.FUSED_TRITON,
-                EmbeddingComputeKernel.TRITON_UVM,
-            }:
-                grouped_bag_size_hints = _get_grouped_bag_size_hints(grouped_tables)
-                if grouped_bag_size_hints is not None:
-                    per_tbe_fused_params["bag_size_hints"] = grouped_bag_size_hints
-            grouped_embedding_configs.append(
-                GroupedEmbeddingConfig(
+                if compute_kernel_type in {
+                    EmbeddingComputeKernel.FUSED_TRITON,
+                    EmbeddingComputeKernel.TRITON_UVM,
+                }:
+                    grouped_bag_size_hints = _get_grouped_bag_size_hints(tables_chunk)
+                    if grouped_bag_size_hints is not None:
+                        chunk_fused_params["bag_size_hints"] = grouped_bag_size_hints
+
+                config = GroupedEmbeddingConfig(
                     # pyrefly: ignore[bad-argument-type]
                     data_type=data_type,
                     pooling=pooling,
                     is_weighted=is_weighted,
                     has_feature_processor=has_feature_processor,
                     compute_kernel=compute_kernel_type,
-                    embedding_tables=grouped_tables,
-                    fused_params=per_tbe_fused_params,
+                    embedding_tables=tables_chunk,
+                    fused_params=chunk_fused_params,
                     enable_embedding_update=enable_embedding_update,
                 )
-            )
+                if feature_cap is not None and config.num_features() > feature_cap.cap:
+                    logger.warning(
+                        "TBE group exceeds max features per TBE %d with T=%d; a "
+                        "single table cannot be split further. Tables: %s",
+                        feature_cap.cap,
+                        config.num_features(),
+                        [t.name for t in tables_chunk],
+                    )
+                grouped_embedding_configs.append(config)
         return grouped_embedding_configs
 
     table_weightedness = [
