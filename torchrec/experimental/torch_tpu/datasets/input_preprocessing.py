@@ -420,7 +420,7 @@ class SparseCoreInputPreprocessor:
                         peak.observed_max_unique_ids if peak is not None else 0,
                     ]
                 )
-            stats_tensor = torch.tensor(rows, dtype=torch.int64, device=target_device)
+            stats_tensor = torch.tensor(rows, dtype=torch.int32, device=target_device)
             dist.all_reduce(stats_tensor, op=dist.ReduceOp.MAX)
             synced_rows = stats_tensor.cpu().tolist()
             synced_stats = KeyedSparseCoreInputStats(
