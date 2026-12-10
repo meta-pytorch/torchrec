@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+import os
+import unittest
+from typing import cast, List
+from unittest.mock import patch
+
+import torch
+import torch.distributed as dist
+from pyre_extensions import none_throws
+from torchrec.distributed.dist_data import KJTAllToAllTensorsAwaitable
+from torchrec.distributed.embedding_sharding import (
+    FusedKJTListSplitsAwaitable,
+    KJTListSplitsAwaitable,
+)
+from torchrec.distributed.test_utils.multi_process import MultiProcessTestBase
+from torchrec.distributed.train_pipeline.runtime_forwards import KJTAllToAllForward
+from torchrec.distributed.types import Awaitable, NullShardingContext
+from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
+
+_FLAG = "TORCHREC_KJT_ASYNC_LENGTH_PER_KEY"
+
+
+def _kjt(num_keys: int, stride: int, seed: int, weighted: bool) -> KeyedJaggedTensor:
+    generator = torch.Generator().manual_seed(seed)
+    lengths = torch.randint(0, 4, (num_keys * stride,), generator=generator)
+    num_values = int(lengths.sum())
+    return KeyedJaggedTensor(
+        keys=[f"f{i}" for i in range(num_keys)],
+        values=torch.randint(0, 100, (num_values,), generator=generator),
+        lengths=lengths,
+        weights=torch.rand(num_values, generator=generator) if weighted else None,
+        stride=stride,
+    )
+
+
+def _fused_tensors_awaitables(
+    rank: int,
+    device: torch.device,
+    splits: List[int],
+    weighted: bool,
+    variable_batch: bool,
+    flag: str,
+) -> List[KJTAllToAllTensorsAwaitable]:
+    """Runs the pipelined (fused) input dist up to the KJT tensors awaitables."""
+    pg = none_throws(dist.group.WORLD)
+    stride = 2 + rank if variable_batch else 3
+    kjt = _kjt(sum(splits), stride, seed=rank, weighted=weighted).to(device)
+    metas = [KJTAllToAllForward(pg=pg, splits=splits)(kjt) for _ in range(2)]
+    fused = FusedKJTListSplitsAwaitable(
+        requests=[
+            KJTListSplitsAwaitable(
+                awaitables=cast(List[Awaitable[Awaitable[KeyedJaggedTensor]]], metas),
+                ctx=NullShardingContext(),
+            )
+        ],
+        contexts=[NullShardingContext()],
+        pg=pg,
+    )
+    with patch.dict(os.environ, {_FLAG: flag}):
+        kjt_list_awaitable = fused.wait()[0]
+    return cast(List[KJTAllToAllTensorsAwaitable], kjt_list_awaitable.awaitables)
+
+
+def _assert_kjt_equal(actual: KeyedJaggedTensor, expected: KeyedJaggedTensor) -> None:
+    assert actual.keys() == expected.keys()
+    assert actual.stride() == expected.stride()
+    assert torch.equal(actual.lengths(), expected.lengths())
+    assert torch.equal(actual.values(), expected.values())
+    actual_weights = actual.weights_or_none()
+    expected_weights = expected.weights_or_none()
+    assert (actual_weights is None) == (expected_weights is None)
+    if actual_weights is not None:
+        assert torch.equal(actual_weights, none_throws(expected_weights))
+    assert actual.length_per_key() == expected.length_per_key()
+    assert actual.offset_per_key() == expected.offset_per_key()
+
+
+def _run_cpu_is_noop(rank: int, world_size: int) -> None:
+    dist.init_process_group(rank=rank, world_size=world_size, backend="gloo")
+    try:
+        for flag in ("0", "1"):
+            awaitables = _fused_tensors_awaitables(
+                rank, torch.device("cpu"), [2, 2], False, False, flag
+            )
+            for awaitable in awaitables:
+                assert awaitable._prefetched is None
+                assert len(awaitable._output_tensors) == 2
+                assert len(awaitable._awaitables) == 2
+                awaitable.wait()
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_gpu_matches_flag_off(rank: int, world_size: int) -> None:
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    dist.init_process_group(rank=rank, world_size=world_size, backend="nccl")
+    try:
+        for splits in ([2, 2], [1, 3], [0, 4]):
+            for weighted in (False, True):
+                for variable_batch in (False, True):
+                    for wait_on_other_stream in (False, True):
+                        expected = _fused_tensors_awaitables(
+                            rank, device, splits, weighted, variable_batch, "0"
+                        )
+                        actual = _fused_tensors_awaitables(
+                            rank, device, splits, weighted, variable_batch, "1"
+                        )
+                        for a, e in zip(actual, expected):
+                            assert e._prefetched is None
+                            if splits[rank] == 0:
+                                # No local features, so no recat to prefetch.
+                                assert a._prefetched is None
+                            else:
+                                assert a._prefetched is not None
+                                # The prefetch releases the received buffers.
+                                assert a._output_tensors == []
+                                assert a._awaitables == []
+                            stream = (
+                                torch.cuda.Stream(device)
+                                if wait_on_other_stream
+                                else torch.cuda.current_stream(device)
+                            )
+                            with torch.cuda.stream(stream):
+                                actual_kjt = a.wait()
+                            assert a._prefetched is None
+                            _assert_kjt_equal(actual_kjt, e.wait())
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_counts_prefetch(rank: int, world_size: int) -> None:
+    dist.init_process_group(rank=rank, world_size=world_size, backend="gloo")
+    try:
+        for flag, expected_calls in (("0", 0), ("1", 2)):
+            with patch.object(
+                KJTAllToAllTensorsAwaitable,
+                "prefetch_length_per_key",
+                autospec=True,
+            ) as prefetch:
+                awaitables = _fused_tensors_awaitables(
+                    rank, torch.device("cpu"), [2, 2], False, False, flag
+                )
+            assert prefetch.call_count == expected_calls, prefetch.call_count
+            if expected_calls:
+                assert [call.args[0] for call in prefetch.call_args_list] == awaitables
+            for awaitable in awaitables:
+                awaitable.wait()
+    finally:
+        dist.destroy_process_group()
+
+
+class KJTAsyncLengthPerKeyTest(MultiProcessTestBase):
+    def __init__(self, methodName: str = "runTest") -> None:
+        # A forkserver (the default from Python 3.14) keeps the environment it
+        # started with, so env flags patched in a test would not reach the ranks.
+        super().__init__(methodName, mp_init_mode="spawn")
+
+    def test_cpu_is_noop(self) -> None:
+        self._run_multi_process_test(callable=_run_cpu_is_noop, world_size=2)
+
+    def test_fused_wait_prefetches_each_kjt_all_to_all_with_flag(self) -> None:
+        self._run_multi_process_test(callable=_run_counts_prefetch, world_size=2)
+
+    @unittest.skipIf(
+        torch.cuda.device_count() <= 1,
+        "Not enough GPUs, this test requires at least two GPUs",
+    )
+    def test_gpu_matches_flag_off(self) -> None:
+        self._run_multi_process_test(callable=_run_gpu_matches_flag_off, world_size=2)
