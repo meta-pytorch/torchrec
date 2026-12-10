@@ -12,11 +12,15 @@ This file contains utilities for constructing collective based control flows.
 
 import logging
 import os
+from collections.abc import Mapping
 from functools import wraps
 from typing import Any, Callable, cast, List, Optional, Tuple, TypeVar
 
 import torch
 import torch.distributed as dist
+from torchrec.distributed.collective_validation_default import (
+    VALIDATE_COLLECTIVES_BY_DEFAULT,
+)
 
 _USE_COLLECTIVE_VALIDATION: bool = False
 _INITIALIZED: bool = False
@@ -218,55 +222,30 @@ def create_on_rank_and_share_result(
     return constructor(shared_tensors)
 
 
-def _resolve_enablement_on_leader() -> bool:
-    """Determine if collective validation is enabled on rank 0.
+def resolve_collective_validation(environ: Mapping[str, str]) -> bool:
+    """Whether collective validation is on for a process with this environment.
 
-    Fail-closed on JK errors so a flaky JK service can't hang peers waiting in
-    broadcast_object_list.
+    TORCHREC_VALIDATE_COLLECTIVES set to "1" turns validation on and "0" turns it
+    off. Any other value, or no value, uses VALIDATE_COLLECTIVES_BY_DEFAULT.
     """
-    enable_via_env = os.environ.get("TORCHREC_VALIDATE_COLLECTIVES", "")
-    if enable_via_env == "0":
-        return False
-    elif enable_via_env == "1":
-        return True
-    try:
-        return torch._utils_internal.justknobs_check(
-            "pytorch/torchrec:enable_collective_validation", default=False
-        )
-    except Exception:
-        logger.exception(
-            "Failed to check JK for collective validation; defaulting to disabled"
-        )
-        return False
+    env_val = environ.get("TORCHREC_VALIDATE_COLLECTIVES", "")
+    if env_val in ("0", "1"):
+        return env_val == "1"
+    return VALIDATE_COLLECTIVES_BY_DEFAULT
 
 
 def init_collective_validation(pg: dist.ProcessGroup) -> None:
-    """Make all ranks in pg agree on whether collective validation is enabled.
+    """Decide once per process whether collective validation is enabled.
 
-    Call once on the world PG during DistributedModelParallel.__init__
-    so all ranks participate. If TORCHREC_VALIDATE_COLLECTIVES is "0" or "1",
-    each rank uses that value and no collective runs. Otherwise rank 0 checks
-    the JK and broadcasts the result to the other ranks.
+    See `resolve_collective_validation` for how the environment decides it. No
+    collective runs, so `pg` is unused; it is kept for API compatibility.
     """
     global _USE_COLLECTIVE_VALIDATION, _INITIALIZED
     if _INITIALIZED:
-        return  # prevents double-DMP / JK initialization
-    # Each rank reads its own environment here, so the variable must be set the
-    # same way on every rank. A rank without it would wait in the broadcast
-    # below for peers that never join.
-    enable_via_env = os.environ.get("TORCHREC_VALIDATE_COLLECTIVES", "")
-    if enable_via_env in ("0", "1"):
-        _USE_COLLECTIVE_VALIDATION = enable_via_env == "1"
-        _INITIALIZED = True
-        logger.info(
-            f"Collective validation initialized from env: {_USE_COLLECTIVE_VALIDATION}"
-        )
-        return
-    _USE_COLLECTIVE_VALIDATION = invoke_on_rank_and_broadcast_result(
-        pg=pg,
-        func=_resolve_enablement_on_leader,
-        rank=0,
-    )
+        return  # prevents double-DMP initialization
+    # Every rank must see the same value. Validation changes the size of the
+    # splits all-to-all, so ranks that disagree would hang.
+    _USE_COLLECTIVE_VALIDATION = resolve_collective_validation(os.environ)
     _INITIALIZED = True
     logger.info(f"Collective validation initialized: {_USE_COLLECTIVE_VALIDATION}")
 
