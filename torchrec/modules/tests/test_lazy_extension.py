@@ -23,36 +23,26 @@ def remove_comment(source_code: str) -> str:
 
 
 class TestLazyModuleExtensionMixin(unittest.TestCase):
-    @unittest.skip("Not forward compatiable, Fix with D36428528 after 5/20/22")
-    def test_source_code_parity_on_call_impl(self) -> None:
-        original_call_impl_src = inspect.getsource(torch.nn.Module._call_impl)
-        lazy_ext_call_impl_src = inspect.getsource(LazyModuleExtensionMixin._call_impl)
+    def test_first_forward_initializes_with_keyword_arguments(self) -> None:
+        initialization_sizes: list[int] = []
 
-        # remove comments
-        original_call_impl_src = remove_comment(original_call_impl_src)
-        lazy_ext_call_impl_src = remove_comment(lazy_ext_call_impl_src)
+        class LazyTestModule(LazyModuleExtensionMixin, torch.nn.Module):
+            def initialize_parameters(self, *args: object, **kwargs: int) -> None:
+                initialization_sizes.append(kwargs["size"])
 
-        # reproduce the only change:
-        old_code = """
-                result = hook(self, input)
-        """
-        new_code = """
-                if len(inspect.signature(hook).parameters) == 3:
-                    result = hook(self, input, kwargs)
-                else:
-                    result = hook(self, input)
-        """
-        expected_lazy_ext_call_impl_src = original_call_impl_src.replace(
-            old_code, new_code
-        )
+            def forward(self, *, size: int) -> torch.Tensor:
+                return torch.zeros(size)
 
-        self.assertEqual(
-            lazy_ext_call_impl_src,
-            expected_lazy_ext_call_impl_src,
-            "Please make sure `LazyModuleExtensionMixin._call_impl` has the same source code "
-            "as `torch.nn.Module._call_impl` except the expected difference that is checked "
-            "in this unit test.",
-        )
+        # PyTorch's _LazyProtocol still declares the old _infer_parameters signature.
+        # pyrefly: ignore[bad-argument-type]
+        module = LazyTestModule()
+        self.assertEqual(initialization_sizes, [])
+
+        torch.testing.assert_close(module(size=2), torch.zeros(2))
+        self.assertEqual(initialization_sizes, [2])
+
+        torch.testing.assert_close(module(size=3), torch.zeros(3))
+        self.assertEqual(initialization_sizes, [2])
 
     def test_source_code_parity_on_infer_parameters(self) -> None:
         original_infer_parameters_src = inspect.getsource(
