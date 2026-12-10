@@ -1593,7 +1593,9 @@ def table_batched_embedding_bag_forward_unweighted_parallel_bags_kernel(  # noqa
     PARALLEL_BAGS: tl.constexpr,
     ENABLE_TRITON_TBE_OPTIMIZATIONS: tl.constexpr = False,
 ) -> None:
-    base_b = tl.program_id(0).to(tl.int64) * BAGS_PER_PROGRAM
+    program_id = tl.program_id(0).to(tl.int64)
+    num_programs = tl.num_programs(0).to(tl.int64)
+    base_b = program_id * PARALLEL_BAGS
     bag_offsets = tl.arange(0, PARALLEL_BAGS)
     col_offsets = tl.arange(0, BLOCK_SIZE)
 
@@ -1608,7 +1610,7 @@ def table_batched_embedding_bag_forward_unweighted_parallel_bags_kernel(  # noqa
         )
 
         for bag_slot in tl.range(0, BAGS_PER_PROGRAM, PARALLEL_BAGS):
-            b = base_b + bag_slot + bag_offsets
+            b = base_b + bag_slot * num_programs + bag_offsets
             in_bounds = b < B
             b_t = t * B + b
             start = tl.load(
@@ -1757,6 +1759,28 @@ def table_batched_embedding_bag_forward_unweighted_vbe_kernel(  # noqa: TR001
         total_warnings = tl.sum(warning_count, axis=0)
         if total_warnings > 0:
             tl.atomic_add(bounds_check_warning_ptr, total_warnings.to(tl.int64))
+
+
+_BAGS_PER_PROGRAM_QUANTUM = 16
+
+
+def _parallel_bags_launch_shape(
+    bags_per_program: int, parallel_bags: int
+) -> tuple[int, int]:
+    """Return the grid's bags per program and the ``BAGS_PER_PROGRAM`` constexpr.
+
+    ``BAGS_PER_PROGRAM`` is rounded up to a multiple of
+    ``_BAGS_PER_PROGRAM_QUANTUM`` so that a shifting batch size reuses a few
+    compiled kernels instead of compiling one per distinct value. The kernel
+    stripes bags across programs, so the extra slots are masked instead of
+    leaving trailing programs idle.
+    """
+    grid_bags_per_program = triton.cdiv(bags_per_program, parallel_bags) * parallel_bags
+    quantum = max(_BAGS_PER_PROGRAM_QUANTUM, parallel_bags)
+    return (
+        grid_bags_per_program,
+        triton.cdiv(grid_bags_per_program, quantum) * quantum,
+    )
 
 
 def _vbe_forward_parallel_bags(block_size: int) -> int:
@@ -3869,11 +3893,11 @@ class TritonTBE(torch.autograd.Function):
                         ):
                             feature_end += 1
                         parallel_bags = min(16, max(1, 512 // feature_block_size))
-                        parallel_bags_per_program = (
-                            triton.cdiv(bags_per_program, parallel_bags) * parallel_bags
+                        grid_bags_per_program, launch_bags_per_program = (
+                            _parallel_bags_launch_shape(bags_per_program, parallel_bags)
                         )
                         table_batched_embedding_bag_forward_unweighted_parallel_bags_kernel[
-                            (triton.cdiv(B, parallel_bags_per_program),)
+                            (triton.cdiv(B, grid_bags_per_program),)
                         ](
                             output,
                             indices,
@@ -3889,7 +3913,7 @@ class TritonTBE(torch.autograd.Function):
                             BLOCK_SIZE=feature_block_size,
                             FEATURE_START=feature_start,
                             FEATURE_END=feature_end,
-                            BAGS_PER_PROGRAM=parallel_bags_per_program,
+                            BAGS_PER_PROGRAM=launch_bags_per_program,
                             PARALLEL_BAGS=parallel_bags,
                             ENABLE_TRITON_TBE_OPTIMIZATIONS=enable_triton_tbe_optimizations,
                             num_warps=16,
