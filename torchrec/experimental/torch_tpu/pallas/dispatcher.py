@@ -20,6 +20,11 @@ from torchrec.experimental.torch_tpu.pallas import (
     permute_1d,
     permute_2d,
 )
+from torchrec.experimental.torch_tpu.tpu_utils import (
+    bucket_capacity,
+    pad_1d_tpu,
+    tpu_defer_never,
+)
 
 
 _complete_cumsum = pallas.jax_op(
@@ -61,10 +66,26 @@ _permute_1d_sparse_data.register_autograd(
 lib = torch.library.Library("fbgemm", "IMPL")
 
 
+@tpu_defer_never
 def permute_2D_sparse_data(
     permute, lengths, values, weights=None, permuted_lengths_sum=None
 ):
     if permuted_lengths_sum is not None and weights is None:
+        if permuted_lengths_sum > 0 and not values.requires_grad:
+            cap_in = bucket_capacity(values.numel())
+            cap_out = bucket_capacity(permuted_lengths_sum)
+            vals_in = pad_1d_tpu(values, cap_in)
+            vals_in = (
+                vals_in.to(torch.int32) if vals_in.dtype == torch.int64 else vals_in
+            )
+            permuted_lengths, permuted_values = _permute_2d_sparse_data(
+                permute=permute.to(torch.int32),
+                lengths=lengths.to(torch.int32),
+                values=vals_in,
+                weights=None,
+                permuted_lengths_sum=cap_out,
+            )
+            return permuted_lengths, permuted_values, None
         values = values.to(torch.int32) if values.dtype == torch.int64 else values
         permuted_lengths, permuted_values = _permute_2d_sparse_data(
             permute=permute.to(torch.int32),
@@ -92,11 +113,25 @@ def permute_2D_sparse_data(
     return (permuted_lengths_after_sparse_data_all2all, sharded_input_embeddings, w)
 
 
+@tpu_defer_never
 def permute_1D_sparse_data(
     permute, lengths, indices, weights=None, permuted_lengths_sum=None
 ):
     # TODO: Re-evaluate the int32 path that is used.
     if permuted_lengths_sum is not None and weights is None:
+        if permuted_lengths_sum > 0 and not indices.requires_grad:
+            cap_in = bucket_capacity(indices.numel())
+            cap_out = bucket_capacity(permuted_lengths_sum)
+            idx_in = pad_1d_tpu(indices, cap_in)
+            idx_in = idx_in.to(torch.int32) if idx_in.dtype == torch.int64 else idx_in
+            permuted_lengths, permuted_indices = _permute_1d_sparse_data(
+                permute=permute.to(torch.int32),
+                lengths=lengths.to(torch.int32),
+                indices=idx_in,
+                weights=None,
+                permuted_lengths_sum=cap_out,
+            )
+            return permuted_lengths, permuted_indices[:permuted_lengths_sum], None
         indices = indices.to(torch.int32) if indices.dtype == torch.int64 else indices
         permuted_lengths, permuted_indices = _permute_1d_sparse_data(
             permute=permute.to(torch.int32),
@@ -217,13 +252,34 @@ def permute_pooled_embs_auto_grad_split(
     ).to("tpu")
 
 
+@tpu_defer_never
 def segment_sum_csr_tpu(
     batch_size: int, csr_seg: torch.Tensor, values: torch.Tensor
 ) -> torch.Tensor:
+    n = values.numel()
+    if batch_size == 1 and n > 0 and values.ndim == 1 and not values.requires_grad:
+        cap = bucket_capacity(n, min_capacity=1024)
+        values_in = pad_1d_tpu(values, cap)
+        values_i32 = (
+            values_in.to(torch.int32) if values_in.dtype == torch.int64 else values_in
+        )
+        csr_i32 = csr_seg.to(torch.int32) if csr_seg.dtype != torch.int32 else csr_seg
+        out = impl.segment_sum_csr_tpu(batch_size, csr_i32, values_i32)
+        return out.to(values.dtype) if values.dtype != values_i32.dtype else out
     return impl.segment_sum_csr_tpu(batch_size, csr_seg, values)
 
 
+@tpu_defer_never
 def asynchronous_complete_cumsum_tpu(array):
+    n = array.numel()
+    if n > 0 and array.ndim == 1 and not array.requires_grad:
+        cap = bucket_capacity(n, min_capacity=16384)
+        padded = pad_1d_tpu(array, cap)
+        padded_i32 = padded.to(torch.int32) if padded.dtype != torch.int32 else padded
+        out = _complete_cumsum(array=padded_i32)
+        res = out[: n + 1]
+        setattr(res, "_tpu_bucketed_cumsum", out)  # noqa: B010
+        return res
     return _complete_cumsum(array=array.to(torch.int32))
 
 

@@ -20,6 +20,7 @@ from torchrec.experimental.torch_tpu.pallas import (
     pooled_lookup_padded,
     segment_csr,
 )
+from torchrec.experimental.torch_tpu.tpu_utils import tpu_defer_never
 
 _fwd = pallas.jax_op("torchrec_pallas::embedding_lookup", lookup.embedding_lookup_jax)
 _bwd_tc = pallas.jax_op(
@@ -241,6 +242,7 @@ def embedding_pooled_batched_lookup_offset_fused_adagrad_tpu(
     )
 
 
+@tpu_defer_never
 def embedding_pooled_batched_lookup_offset_adagrad_update_tpu(
     grad_out,
     indices,
