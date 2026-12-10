@@ -8,6 +8,7 @@
 # pyre-strict
 
 import copy
+import os
 import unittest
 from concurrent.futures import Future
 from contextlib import contextmanager, ExitStack
@@ -17,6 +18,7 @@ from typing import (
     Any,
     Callable,
     cast,
+    Dict,
     Generator,
     Iterator,
     List,
@@ -29,6 +31,8 @@ from typing import (
 from unittest.mock import MagicMock, patch
 
 import torch
+import torchrec.distributed.dist_data as dist_data
+import torchrec.distributed.train_pipeline.runtime_forwards as runtime_forwards
 from hypothesis import assume, given, settings, strategies as st, Verbosity
 from torch import nn, optim
 from torch._dynamo.testing import reduce_to_scalar_loss
@@ -294,6 +298,18 @@ def _assert_exception_attribution(
     test_case.assertEqual(operation, attribution.operation)
     test_case.assertIs(metadata, attribution.metadata)
     test_case.assertEqual(batch_index, attribution.batch_index)
+
+
+class _RecordingCalls:
+    """Calls `fn` and records the positional arguments of each call."""
+
+    def __init__(self, fn: Callable[..., Any]) -> None:
+        self._fn = fn
+        self.calls: List[Tuple[Any, ...]] = []
+
+    def __call__(self, *args: Any) -> Any:
+        self.calls.append(args)
+        return self._fn(*args)
 
 
 class TestModule(nn.Module):
@@ -1698,6 +1714,54 @@ class TrainPipelineSparseDistTest(TrainPipelineSparseDistTestBase):
         """
         Checks that pipelined training is equivalent to non-pipelined training.
         """
+        self._check_equal_to_non_pipelined(
+            sharding_type, kernel_type, execute_all_batches
+        )
+
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_equal_to_non_pipelined_pinned_list_copy(self) -> None:
+        """
+        With TORCHREC_PINNED_LIST_COPY=1 for the pipeline only, the pipelined
+        input dist stages its split tensors in pinned memory, and training still
+        matches non-pipelined training with the flag off.
+        """
+        for sharding_type in (
+            ShardingType.TABLE_WISE.value,
+            ShardingType.COLUMN_WISE.value,
+        ):
+            pin_and_move = _RecordingCalls(dist_data._pin_and_move)
+            list_to_device = _RecordingCalls(runtime_forwards._list_to_device)
+            with (
+                self.subTest(sharding_type=sharding_type),
+                patch.object(dist_data, "_pin_and_move", pin_and_move),
+                patch.object(runtime_forwards, "_list_to_device", list_to_device),
+            ):
+                self._check_equal_to_non_pipelined(
+                    sharding_type,
+                    EmbeddingComputeKernel.FUSED.value,
+                    execute_all_batches=True,
+                    pipelined_env={dist_data.PINNED_LIST_COPY_ENV: "1"},
+                )
+            # The pipelined forward built its split tensors, and each pinned
+            # copy went from the CPU to the training GPU.
+            self.assertGreater(len(list_to_device.calls), 0)
+            self.assertGreaterEqual(len(pin_and_move.calls), len(list_to_device.calls))
+            for tensor, device in pin_and_move.calls:
+                self.assertEqual(tensor.device.type, "cpu")
+                self.assertEqual(device, self.device)
+
+    def _check_equal_to_non_pipelined(
+        self,
+        sharding_type: str,
+        kernel_type: str,
+        execute_all_batches: bool,
+        pipelined_env: Optional[Dict[str, str]] = None,
+    ) -> None:
+        pipelined_env = pipelined_env or {}
+        baseline_env = dict.fromkeys(pipelined_env, "0")
         data = self._generate_data(
             num_batches=12,
             batch_size=32,
@@ -1734,16 +1798,19 @@ class TrainPipelineSparseDistTest(TrainPipelineSparseDistTestBase):
         for batch in data:
             # Forward + backward w/o pipelining
             batch = batch.to(self.device)
-            optim.zero_grad()
-            loss, pred = sharded_model(batch)
-            loss.backward()
-            optim.step()
+            with patch.dict(os.environ, baseline_env):
+                optim.zero_grad()
+                loss, pred = sharded_model(batch)
+                loss.backward()
+                optim.step()
 
             # Forward + backward w/ pipelining
-            pred_pipeline = pipeline.progress(dataloader)
+            with patch.dict(os.environ, pipelined_env):
+                pred_pipeline = pipeline.progress(dataloader)
             torch.testing.assert_close(pred, pred_pipeline)
 
-        self.assertRaises(StopIteration, pipeline.progress, dataloader)
+        with patch.dict(os.environ, pipelined_env):
+            self.assertRaises(StopIteration, pipeline.progress, dataloader)
 
     @unittest.skipIf(
         not torch.cuda.is_available(),
@@ -5337,6 +5404,12 @@ class TrainPipelineSparseDistCompAutogradTest(TrainPipelineSparseDistTest):
         execute_all_batches: bool,
     ) -> None:
         super().test_equal_to_non_pipelined()
+
+    @unittest.skip(
+        "TORCHREC_PINNED_LIST_COPY is checked on the base TrainPipelineSparseDist; this variant's tearDown expects the compiled-autograd captures of a single run."
+    )
+    def test_equal_to_non_pipelined_pinned_list_copy(self) -> None:
+        super().test_equal_to_non_pipelined_pinned_list_copy()
 
     @unittest.skip(
         "async_inplace_copy is a base TrainPipelineSparseDist feature; the compiled-autograd variant uses a different pipeline class and hits the same hypothesis multi-executor HealthCheck as test_equal_to_non_pipelined. Threading x compiled autograd is validated separately."
