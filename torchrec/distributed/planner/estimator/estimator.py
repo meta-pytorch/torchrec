@@ -380,11 +380,11 @@ class EmbeddingShardingPerfEvaluator(ABC):
         Default forward using coefficient-based formula.
 
         Formula:
-            fwd_compute = (input_read_size * input_read_size_multiplier
+            fwd_compute = ((input_read_size * input_read_size_multiplier
+                           + fwd_output_write_size * embedding_output_multiplier
+                           + hash_size * hash_size_multiplier) / device_bw
                           + embedding_lookup_size * lookup_size_multiplier
-                          + fwd_output_write_size * embedding_output_multiplier
-                          + hash_size * hash_size_multiplier)
-                          * block_usage_penalty / device_bw
+                            / lookup_bw) * block_usage_penalty
 
         Args:
             ctx: Shard performance context
@@ -429,6 +429,7 @@ class EmbeddingShardingPerfEvaluator(ABC):
             fwd_output_write_size,
             ctx.hash_size,
             device_bw,
+            ctx.lookup_bw or device_bw,
             block_penalty,
         )
 
@@ -526,6 +527,7 @@ class EmbeddingShardingPerfEvaluator(ABC):
                 output_write_size,
                 ctx.hash_size,
                 device_bw,
+                ctx.lookup_bw or device_bw,
             )
         else:
             # Use default approach if backward coefficients are not defined
@@ -1720,6 +1722,8 @@ class EmbeddingPerfEstimator(ShardEstimator):
         )
         if self._use_linear_regression_prefetch_estimate:
             logger.info("use_linear_regression_prefetch_estimate is enabled.")
+        if self._config.split_triton_uvm_lookup_bw:
+            logger.info("split_triton_uvm_lookup_bw is enabled.")
 
     @property
     def config(self) -> HardwarePerfConfig:
@@ -1874,6 +1878,7 @@ class EmbeddingPerfEstimatorFactory:
         constraints: Optional[Dict[str, ParameterConstraints]] = None,
         use_batch_inputs_for_expected_cache_fetches: bool = False,
         use_linear_regression_prefetch_estimate: bool = False,
+        split_triton_uvm_lookup_bw: bool = False,
     ) -> EmbeddingPerfEstimator:
         """
         Create an EmbeddingPerfEstimatorV2 for the specified hardware.
@@ -1888,6 +1893,8 @@ class EmbeddingPerfEstimatorFactory:
                 If False (default), uses expected_miss_rate * expected_unique_lookups.
             use_linear_regression_prefetch_estimate: If True, enables linear regression
                 based prefetch time estimation using hardware-specific coefficients.
+            split_triton_uvm_lookup_bw: If True, turns on
+                HardwarePerfConfig.split_triton_uvm_lookup_bw for this estimator.
 
         Returns:
             EmbeddingPerfEstimator instance configured for the hardware
@@ -1906,6 +1913,8 @@ class EmbeddingPerfEstimatorFactory:
 
         config_cls = cls._registry[name_lower]
         config = config_cls()
+        if split_triton_uvm_lookup_bw:
+            config.split_triton_uvm_lookup_bw = True
         logger.info(
             f" EmbeddingPerfEstimatorFactory is creating the Perf Estimator for {hardware_name} "
         )
@@ -2039,16 +2048,22 @@ def _compute_time(
     output_write_size: float,
     hash_size: float,
     device_bw: float,
+    lookup_bw: float,
     block_penalty: float = 1.0,
 ) -> float:
-    """Weight each byte count by its coefficient and charge the total at device_bw."""
-    compute_size = (
-        coeff.input_read_size_multiplier * input_read_size
-        + coeff.lookup_size_multiplier * lookup_size
-        + coeff.embedding_output_multiplier * output_write_size
-        + coeff.hash_size_multiplier * hash_size
-    )
-    return compute_size * block_penalty / device_bw
+    """Charge embedding-row reads at lookup_bw and all other bytes at device_bw."""
+    input_size = coeff.input_read_size_multiplier * input_read_size
+    lookup_size = coeff.lookup_size_multiplier * lookup_size
+    output_size = coeff.embedding_output_multiplier * output_write_size
+    hash_size = coeff.hash_size_multiplier * hash_size
+    # One bandwidth keeps the original summation order, so estimates without a
+    # separate lookup bandwidth are bit-for-bit unchanged.
+    if lookup_bw == device_bw:
+        compute_size = input_size + lookup_size + output_size + hash_size
+        return compute_size * block_penalty / device_bw
+    return (
+        (input_size + output_size + hash_size) / device_bw + lookup_size / lookup_bw
+    ) * block_penalty
 
 
 def compute_block_usage_penalty(embedding_dim: int) -> float:

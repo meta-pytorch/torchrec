@@ -265,6 +265,19 @@ class HardwarePerfConfig:
 
     kernel_device_bandwidths: Dict[Tuple[str, str], float] = {}
 
+    # Price CUDA Triton UVM embedding-row reads (which cross PCIe) separately
+    # from its GPU-side work. Off keeps the single-bandwidth model.
+    split_triton_uvm_lookup_bw: bool = False
+
+    def _uses_triton_uvm_lookup_bw(
+        self, compute_device: str, compute_kernel: str
+    ) -> bool:
+        return (
+            self.split_triton_uvm_lookup_bw
+            and compute_device.lower() == "cuda"
+            and compute_kernel.lower() == EmbeddingComputeKernel.TRITON_UVM.value
+        )
+
     # Supported sharding types (None = all supported, set via @supported_sharding_types)
     _supported_sharding_types: Optional[FrozenSet[str]] = None
 
@@ -431,7 +444,10 @@ class HardwarePerfConfig:
         Priority order:
         1. kernel_device_bandwidths (specific device+kernel overrides)
         2. device_bw (general device bandwidth override)
-        3. kernel_bw_lookup() (computed from memory bandwidth)
+        3. For Triton UVM on CUDA with split_triton_uvm_lookup_bw: the
+           fused-kernel override if present, else hbm_mem_bw. Only its
+           embedding-row reads cross PCIe; those use get_lookup_bw().
+        4. kernel_bw_lookup() (computed from memory bandwidth)
 
         Args:
             compute_device: The compute device (e.g., "cuda", "cpu", "mtia")
@@ -464,7 +480,17 @@ class HardwarePerfConfig:
         if self.device_bw is not None:
             return self.device_bw
 
-        # Priority 3: Use kernel_bw_lookup (returns None for invalid kernels)
+        # Priority 3: Triton UVM's non-lookup work runs on the GPU.
+        if self._uses_triton_uvm_lookup_bw(compute_device, compute_kernel):
+            fused_key = (
+                compute_device.lower(),
+                EmbeddingComputeKernel.FUSED.value,
+            )
+            if fused_key in self.kernel_device_bandwidths:
+                return self.kernel_device_bandwidths[fused_key]
+            return hbm_mem_bw
+
+        # Priority 4: Use kernel_bw_lookup (returns None for invalid kernels)
         bw = kernel_bw_lookup(
             compute_device=compute_device,
             compute_kernel=compute_kernel,
@@ -479,6 +505,41 @@ class HardwarePerfConfig:
             raise ValueError(
                 f"Unrecognized or unsupported compute kernel: {compute_kernel} for hardware aware perf estimators."
             )
+        return bw
+
+    def get_lookup_bw(
+        self,
+        compute_device: str,
+        compute_kernel: str,
+        device_bw: float,
+        hbm_mem_bw: float,
+        ddr_mem_bw: float,
+        hbm_to_ddr_mem_bw: float,
+    ) -> float:
+        """Get the bandwidth used for embedding-row reads.
+
+        With split_triton_uvm_lookup_bw, CUDA Triton UVM reads rows at the
+        effective host-to-device rate from kernel_bw_lookup() (a Triton UVM
+        kernel_device_bandwidths override, if set, covers all of its bytes).
+        Everything else uses device_bw, i.e. the single-bandwidth model.
+        """
+        if not self._uses_triton_uvm_lookup_bw(compute_device, compute_kernel):
+            return device_bw
+        key = (compute_device.lower(), compute_kernel.lower())
+        if key in self.kernel_device_bandwidths:
+            return self.kernel_device_bandwidths[key]
+        bw = kernel_bw_lookup(
+            compute_device=compute_device,
+            compute_kernel=compute_kernel,
+            hbm_mem_bw=hbm_mem_bw,
+            ddr_mem_bw=ddr_mem_bw,
+            hbm_to_ddr_mem_bw=(
+                self.hbm_to_ddr_mem_bw
+                if self.hbm_to_ddr_mem_bw is not None
+                else hbm_to_ddr_mem_bw
+            ),
+        )
+        assert bw is not None, "kernel_bw_lookup has no Triton UVM entry"
         return bw
 
 
@@ -528,6 +589,7 @@ class ShardPerfContext:
 
     # Bandwidth values
     device_bw: float = HBM_MEM_BW
+    lookup_bw: Optional[float] = None
     hbm_to_ddr_mem_bw: float = HBM_MEM_BW
     intra_host_bw: float = 0.0
     inter_host_bw: float = 0.0
@@ -761,6 +823,15 @@ class ShardPerfContext:
                     f"{topology.intra_group_size}, got {len(shard_sizes)}."
                 )
 
+        lookup_bw = config.get_lookup_bw(
+            compute_device=topology.compute_device,
+            compute_kernel=sharding_option.compute_kernel,
+            device_bw=device_bw,
+            hbm_mem_bw=topology.hbm_mem_bw,
+            ddr_mem_bw=topology.ddr_mem_bw,
+            hbm_to_ddr_mem_bw=topology.hbm_to_ddr_mem_bw,
+        )
+
         # Build contexts
         contexts: List["ShardPerfContext"] = []
         for hash_size, emb_dim in shard_sizes:
@@ -784,6 +855,7 @@ class ShardPerfContext:
                 fwd_sr_comm_data_type_size=fwd_sr_comm_data_type_size,
                 bwd_sr_comm_data_type_size=bwd_sr_comm_data_type_size,
                 device_bw=device_bw,
+                lookup_bw=lookup_bw,
                 hbm_to_ddr_mem_bw=topology.hbm_to_ddr_mem_bw,
                 comms_bandwidths=topology.comms_bandwidths,
                 is_inference=is_inference,
