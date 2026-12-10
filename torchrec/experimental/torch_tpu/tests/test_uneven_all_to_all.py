@@ -531,8 +531,8 @@ class RaggedAllToAllHelperTest(unittest.TestCase):
         for size in (17, 100, 1025, 10_000, 100_000, 1_000_001, 20_000_000):
             bucket = _bucket_capacity(size, min_capacity=16)
             self.assertGreaterEqual(bucket, size)
-            # Sub-power-of-2 4-step bucketing keeps headroom strictly <= 25%.
-            self.assertLessEqual(bucket - size, size // 4 + 16)
+            # Sub-power-of-2 2-step bucketing keeps headroom strictly <= 50%.
+            self.assertLessEqual(bucket - size, size // 2 + 16)
 
     def test_pick_aligned_row_width(self) -> None:
         self.assertEqual(_pick_aligned_row_width(0), 128)
@@ -606,7 +606,7 @@ class RaggedAllToAllHelperTest(unittest.TestCase):
                     return_value=fake_op,
                 ),
                 patch(
-                    "torchrec.experimental.torch_tpu.uneven_all_to_all._sync_tpu_tensors",
+                    "torchrec.experimental.torch_tpu.tpu_utils.sync_tpu_tensors",
                 ),
             ):
                 UnevenAllToAllTest._assert_kjt_all_to_all(
