@@ -105,6 +105,7 @@ from torchrec.distributed.utils import (
     merge_fused_params,
     none_throws,
     optimizer_type_to_emb_opt_type,
+    zero_weight_skips_update,
 )
 from torchrec.modules.embedding_configs import (
     EmbeddingConfig,
@@ -1551,14 +1552,20 @@ class ShardedEmbeddingCollection(
                     input_feature.values().to(torch.int64),
                 )
                 acc_weights = None
-                if (
+                if input_feature.weights_or_none() is not None and (
                     self._enable_feature_score_weight_accumulation
-                    and input_feature.weights_or_none() is not None
+                    or zero_weight_skips_update()
                 ):
                     source_weights = input_feature.weights()
                     assert (
                         source_weights.dtype == torch.float32
                     ), "Only float32 weights are supported for feature score eviction weights."
+                    if zero_weight_skips_update():
+                        # Summing could cancel a negative weight to 0 and freeze a trained row.
+                        torch._assert_async(
+                            (source_weights >= 0).all(),
+                            "zero_weight_no_update() needs non-negative KJT weights",
+                        )
 
                     # Accumulate weights using scatter_add
                     acc_weights = torch.zeros(

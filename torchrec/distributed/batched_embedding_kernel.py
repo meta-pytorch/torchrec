@@ -135,6 +135,7 @@ from torchrec.distributed.utils import (
     append_prefix,
     infer_weight_chunk_sizes,
     none_throws,
+    zero_weight_skips_update,
 )
 from torchrec.modules.embedding_configs import (
     CountBasedEvictionPolicy,
@@ -2448,6 +2449,13 @@ def _gen_named_parameters_by_table_dense(
 SplitWeightType = TypeVar("SplitWeightType")
 
 
+def _reject_zero_weight_scope(features: KeyedJaggedTensor, tables: str) -> None:
+    """For kernels without the split lookup: a weighted lookup inside
+    zero_weight_no_update() would update weight-0 rows, so refuse it."""
+    if features.weights_or_none() is not None and zero_weight_skips_update():
+        raise NotImplementedError(f"zero_weight_no_update() does not support {tables}")
+
+
 class BaseBatchedEmbedding(BaseEmbedding, Generic[SplitWeightType]):
     def __init__(
         self,
@@ -2546,6 +2554,13 @@ class BaseBatchedEmbedding(BaseEmbedding, Generic[SplitWeightType]):
             if hash_zch_runtime_meta is not None:
                 forward_args["hash_zch_runtime_meta"] = hash_zch_runtime_meta
 
+        weights = features.weights_or_none()
+        if weights is not None and zero_weight_skips_update():
+            if len(forward_args) != 0:
+                raise NotImplementedError(
+                    "zero_weight_no_update() does not support hash-ZCH tables"
+                )
+            return self._forward_skipping_zero_weight_updates(features, weights)
         if len(forward_args) == 0:
             return self.emb_module(
                 indices=features.values().to(self._embedding_table_index_type),
@@ -2557,6 +2572,58 @@ class BaseBatchedEmbedding(BaseEmbedding, Generic[SplitWeightType]):
                 offsets=features.offsets().to(self._embedding_table_offset_type),
                 **forward_args,
             )
+
+    def _forward_skipping_zero_weight_updates(
+        self, features: KeyedJaggedTensor, weights: torch.Tensor
+    ) -> torch.Tensor:
+        """Look up weight-0 positions without autograd and the rest
+        with it: a row only weight-0 positions read gets no optimizer step. The
+        no-grad lookup runs first so the training lookup's TBE state is last."""
+        values = features.values().to(self._embedding_table_index_type)
+        lengths = features.lengths().to(torch.int64)
+        num_values = values.numel()
+        update = weights > 0
+        # Citrine C6 exception: both lookups' sizes must be known on the host;
+        # one sync per TBE group, about 3-4 ms per step in cotrain RSFT.
+        num_update, num_invalid = torch.stack(
+            [update.sum(), (~(weights >= 0)).sum()]
+        ).tolist()
+        if num_invalid:
+            raise ValueError("zero_weight_no_update() needs non-negative KJT weights")
+        if num_update == num_values:
+            return self.emb_module(
+                indices=values,
+                offsets=features.offsets().to(self._embedding_table_offset_type),
+            )
+        update_index = update.nonzero_static(size=num_update).squeeze(1)
+        frozen_index = (~update).nonzero_static(size=num_values - num_update).squeeze(1)
+        bags = torch.repeat_interleave(
+            torch.arange(lengths.numel(), device=values.device),
+            lengths,
+            output_size=num_values,
+        )
+
+        def offsets_of(index: torch.Tensor) -> torch.Tensor:
+            counts = torch.zeros_like(lengths).index_add_(
+                0, bags.index_select(0, index), torch.ones_like(index)
+            )
+            return torch.ops.fbgemm.asynchronous_complete_cumsum(counts).to(
+                self._embedding_table_offset_type
+            )
+
+        with torch.no_grad():
+            frozen = self.emb_module(
+                indices=values.index_select(0, frozen_index),
+                offsets=offsets_of(frozen_index),
+            )
+        updated = self.emb_module(
+            indices=values.index_select(0, update_index),
+            offsets=offsets_of(update_index),
+        )
+        output = frozen.new_zeros((num_values, frozen.size(1)))
+        return output.index_copy(0, frozen_index, frozen).index_copy(
+            0, update_index, updated
+        )
 
     # pyrefly: ignore [bad-override]
     def state_dict(
@@ -3187,6 +3254,7 @@ class ZeroCollisionKeyValueEmbedding(
         _drop_last_split_ids(self.emb_module)
 
     def forward(self, features: KeyedJaggedTensor) -> torch.Tensor:
+        _reject_zero_weight_scope(features, "KV-ZCH tables")
         # reset split weights during training
         self.invalidate_split_weights()
 
@@ -6534,6 +6602,7 @@ class BatchedTPUEmbedding(BaseBatchedEmbedding[torch.Tensor]):
             yield append_prefix(prefix, f"{table.name}.weight"), emb_module.weight
 
     def forward(self, features: KeyedJaggedTensor) -> torch.Tensor:
+        _reject_zero_weight_scope(features, "TPU tables")
         length_per_key = features.length_per_key()
         values = features.values().to(torch.int32)
         per_feature_values = (
