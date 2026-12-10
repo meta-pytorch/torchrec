@@ -8,7 +8,7 @@
 
 import unittest
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -299,3 +299,141 @@ class InputDistDriverTakeTest(unittest.TestCase):
         self.assertEqual(driver.pending, 1)
         with self.assertRaisesRegex(ValueError, "must be positive"):
             driver.take(lambda: next(sends), 0)
+
+    def _ahead_driver(self) -> Tuple[InputDistDriver[str], MagicMock]:
+        """A driver whose round steps are recorded: a round's sizes are a mock
+        named after its first carrier, and its data yields its send set."""
+        driver: InputDistDriver[str] = InputDistDriver(
+            MagicMock(), MagicMock(), self_index=0
+        )
+        driver._device = torch.device("cuda")
+        driver._memcpy_stream = MagicMock()
+        driver._pp_data_dist_stream = MagicMock()
+        driver._round_size = 2
+        steps = MagicMock()
+
+        def sizes(send: List[str], *_args: Any) -> Tuple[MagicMock, List[Any]]:
+            steps.sizes(send[0])
+            return MagicMock(wait=MagicMock(return_value=([], []))), []
+
+        def copy(flat: List[str], *_args: Any) -> Tuple[Any, ...]:
+            steps.copy(flat[0])
+            return flat, [], [], None
+
+        def data(in_bufs: List[str], *_args: Any) -> MagicMock:
+            steps.data(in_bufs[0])
+            return MagicMock(wait=MagicMock(return_value=list(in_bufs)))
+
+        module = "torchrec.distributed.maglev.input_dist"
+        for target, side_effect in [
+            ("_flatten_send", lambda send, _pg: send),
+            ("start_input_size_exchange", sizes),
+            ("copy_inputs_to_device", copy),
+            ("input_data_dist", data),
+        ]:
+            patcher = patch(f"{module}.{target}", side_effect=side_effect)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return driver, steps
+
+    @staticmethod
+    def _steps(steps: MagicMock) -> List[Tuple[str, str]]:
+        names = [(name, args[0]) for name, args, _kwargs in steps.mock_calls]
+        steps.reset_mock()
+        return names
+
+    def test_prepare_stages_the_next_take_and_opens_the_one_after(self) -> None:
+        driver, steps = self._ahead_driver()
+        sends = iter([["a0", "a1"], ["b0", "b1"], ["c0", "c1"]])
+
+        driver.prepare(lambda: next(sends), 2)
+        self.assertEqual(
+            self._steps(steps), [("sizes", "a0"), ("copy", "a0"), ("sizes", "b0")]
+        )
+        driver.launch()
+        self.assertEqual(self._steps(steps), [("data", "a0")])
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["a0", "a1"])
+        self.assertEqual(self._steps(steps), [])
+        driver.prepare(lambda: next(sends), 2)
+        self.assertEqual(self._steps(steps), [("copy", "b0"), ("sizes", "c0")])
+        driver.launch()
+        self.assertEqual(self._steps(steps), [("data", "b0")])
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["b0", "b1"])
+
+    def test_take_drains_open_rounds_in_order_before_a_new_round(self) -> None:
+        driver, steps = self._ahead_driver()
+        sends = iter([["a0", "a1"], ["b0", "b1"]])
+        driver.prepare(lambda: next(sends), 2)
+        steps.reset_mock()
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["a0", "a1"])
+        self.assertEqual(self._steps(steps), [("data", "a0")])
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["b0", "b1"])
+        self.assertEqual(self._steps(steps), [("copy", "b0"), ("data", "b0")])
+        with patch.object(
+            driver,
+            "exchange",
+            return_value=MagicMock(wait=MagicMock(return_value=["c0", "c1"])),
+        ) as exchange:
+            self.assertEqual(driver.take(lambda: ["c0", "c1"], 2), ["c0", "c1"])
+        exchange.assert_called_once_with(["c0", "c1"])
+
+    def test_prepare_counts_carriers_not_calls(self) -> None:
+        driver, steps = self._ahead_driver()
+        sends = iter([["a0", "a1"], ["b0", "b1"]])
+        rounds: List[List[str]] = []
+        for _ in range(3):
+            driver.prepare(lambda: next(sends), 1)
+            driver.launch()
+            rounds.append(driver.take(lambda: next(sends), 1))
+        self.assertEqual(rounds, [["a0"], ["a1"], ["b0"]])
+        self.assertEqual(
+            self._steps(steps),
+            [
+                ("sizes", "a0"),
+                ("copy", "a0"),
+                ("data", "a0"),
+                ("sizes", "b0"),
+                ("copy", "b0"),
+                ("data", "b0"),
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            driver.prepare(lambda: next(sends), 0)
+
+    def test_opens_needed_counts_the_sends_prepare_reads(self) -> None:
+        for n in (1, 2, 3, 4):
+            driver, _steps = self._ahead_driver()
+            reads = 0
+
+            def next_send() -> List[str]:
+                nonlocal reads
+                reads += 1
+                return [f"r{reads}a", f"r{reads}b"]
+
+            for _ in range(4):
+                expected = driver.opens_needed(n)
+                before = reads
+                driver.prepare(next_send, n)
+                self.assertEqual(reads - before, expected)
+                driver.launch()
+                driver.take(next_send, n)
+
+    def test_prepare_opens_nothing_before_a_round_sizes_new_ones(self) -> None:
+        driver: InputDistDriver[str] = InputDistDriver(
+            MagicMock(), MagicMock(), self_index=0
+        )
+        next_send = MagicMock()
+
+        driver.prepare(next_send, 1)
+        driver.launch()
+
+        self.assertEqual(driver.opens_needed(1), 0)
+        next_send.assert_not_called()
+
+    def test_a_round_is_launched_only_once_staged(self) -> None:
+        driver, _steps = self._ahead_driver()
+        round_ = driver.open_round(["a0", "a1"])
+        with self.assertRaisesRegex(ValueError, "before it is staged"):
+            driver.launch_round(round_)
+        driver.stage_round(round_)
+        self.assertIs(driver.launch_round(round_), driver.launch_round(round_))

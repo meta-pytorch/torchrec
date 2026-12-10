@@ -317,10 +317,13 @@ class FusedSparseUpdateTest(unittest.TestCase):
             for scale_grads in (False, True)
         ):
             reference = self._reference(batches, mean_loss=scale_grads)
-            with self.subTest(schedule=name, scale_grads=scale_grads), patch(
-                "torchrec.distributed.maglev.stage.stage_backward_input",
-                wraps=stage_backward_input,
-            ) as split:
+            with (
+                self.subTest(schedule=name, scale_grads=scale_grads),
+                patch(
+                    "torchrec.distributed.maglev.stage.stage_backward_input",
+                    wraps=stage_backward_input,
+                ) as split,
+            ):
                 model, updates = self._train(schedule, batches, scale_grads)
                 self.assertEqual(updates, [1, 1])
                 # 1F1B runs whole backwards; both zero-bubble arms split every
@@ -703,6 +706,41 @@ class FinishSparsePassTest(unittest.TestCase):
         )
         # Off CUDA the inputs are taken on the current stream.
         self.assertIsNone(pipeline._input_stream)
+
+
+@patch("torchrec.distributed.maglev.stage.InputDistDriver")
+@patch("torchrec.distributed.maglev.stage.dist.get_rank", return_value=0)
+class InputPrefetchTest(unittest.TestCase):
+    def test_each_pass_arms_the_next_inputs_after_taking_its_own_and_finishes_them(
+        self, *_mocks: Any
+    ) -> None:
+        model = _Model([_Layer()])
+        stage = StageWrapper(model, [1], 1, process_groups=mock_groups())
+        optimizer = torch.optim.SGD(
+            _layer(model).require_dense().parameters(), lr=0.1, foreach=True
+        )
+        pipeline = Maglev1F1B(stage, optimizer, MICROBATCHES)
+        parts = list(torch.randn(ROWS, WIDTH).chunk(MICROBATCHES))
+        calls = MagicMock()
+        calls.take.return_value = [[p] for p in parts]
+        data = iter([])
+        with (
+            patch.object(stage, "take_inputs", calls.take),
+            patch.object(stage, "arm_input_prefetch", calls.arm),
+            patch.object(optimizer, "zero_grad", side_effect=lambda: calls.zero_grad()),
+            patch.object(stage, "start_recv_grad", wraps=stage.start_recv_grad) as rg,
+            patch.object(stage, "finish_input_prefetch", calls.finish),
+            patch.object(stage, "drain_sends", calls.drain),
+        ):
+            calls.attach_mock(rg, "recv_grad")
+            pipeline.progress(data)
+        self.assertEqual(
+            [name for name, *_ in calls.mock_calls],
+            ["take", "arm", "zero_grad"]
+            + ["recv_grad"] * MICROBATCHES
+            + ["finish", "drain"],
+        )
+        calls.arm.assert_called_once_with(data, MICROBATCHES)
 
 
 @patch("torchrec.distributed.maglev.stage.InputDistDriver")

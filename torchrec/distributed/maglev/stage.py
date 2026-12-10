@@ -39,12 +39,13 @@ from __future__ import annotations
 
 import weakref
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
     cast,
+    ContextManager,
     Deque,
     Dict,
     Iterator,
@@ -563,6 +564,13 @@ class StageWrapper(nn.Module):
         self._layers: List[MaglevLayer] = list(layers)
         self._pass_active = False
         self._pass_failed = False
+        # The next pass's input distribution, armed for this pass and not yet
+        # launched: the batches read for it, and whether its rounds are staged.
+        self._input_prefetch_armed = False
+        self._input_prefetch_staged = False
+        self._input_prefetch_batches: Deque[Any] = deque()
+        self._input_prefetch_count = 0
+        self._input_prefetch_stream: Optional[torch.cuda.Stream] = None
         self._checks = DenseWeightChecks(
             stage_index,
             stage_size,
@@ -759,6 +767,87 @@ class StageWrapper(nn.Module):
                 lambda: self._split_batch_per_stage(next(dataloader_iter)), n
             )
 
+    def arm_input_prefetch(self, dataloader_iter: Iterator[Any], n: int) -> None:
+        r"""arm_input_prefetch(dataloader_iter, n) -> None
+
+        Start the next pass's input distribution in this pass's first wait on
+        another stage, so it overlaps this pass off the critical path.
+
+        The batches it needs are read here, where every rank arrives without
+        waiting on another stage: a dataloader read can be a collective over
+        every rank, so a stage must never read while another stage waits on it.
+        Its rounds are staged at the stage's first posted activation receive
+        (:meth:`start_recv_act`, not on the first stage) and launched at its
+        first gradient receive (:meth:`start_recv_grad`, called on the last stage
+        too), so each stage starts them in its own wait rather than at a common
+        point. Both run on the stream current here. :meth:`finish_input_prefetch`
+        launches them if neither came. An exhausted ``dataloader_iter`` starts
+        nothing; the next take raises.
+
+        Args:
+            dataloader_iter (Iterator[Any]): yields raw batches, one per round.
+            n (int): how many inputs the next :meth:`take_inputs` asks for.
+        """
+        self._refuse_out_of_step()
+        self._input_prefetch_armed = True
+        self._input_prefetch_staged = False
+        self._input_prefetch_batches.clear()
+        self._input_prefetch_count = n
+        device = self.device
+        self._input_prefetch_stream = (
+            torch.cuda.current_stream(device)
+            if device is not None and device.type == "cuda"
+            else None
+        )
+        with record_function("## torchrec_maglev:prefetch_read_inputs ##"):
+            try:
+                for _ in range(self._input_driver.opens_needed(n)):
+                    self._input_prefetch_batches.append(next(dataloader_iter))
+            except StopIteration:
+                pass
+
+    def finish_input_prefetch(self) -> None:
+        r"""finish_input_prefetch() -> None
+
+        Launch the armed input distribution if no receive in the pass did.
+        """
+        self._launch_input_prefetch()
+
+    def _on_input_prefetch_stream(self) -> ContextManager[Any]:
+        stream = self._input_prefetch_stream
+        return nullcontext() if stream is None else torch.cuda.stream(stream)
+
+    def _prefetched_send_set(self) -> List[List[Any]]:
+        if not self._input_prefetch_batches:
+            raise StopIteration
+        return self._split_batch_per_stage(self._input_prefetch_batches.popleft())
+
+    def _stage_input_prefetch(self) -> None:
+        if not self._input_prefetch_armed or self._input_prefetch_staged:
+            return
+        self._input_prefetch_staged = True
+        with record_function(
+            "## torchrec_maglev:prefetch_stage_inputs ##"
+        ), self._on_input_prefetch_stream():
+            try:
+                self._input_driver.prepare(
+                    self._prefetched_send_set, self._input_prefetch_count
+                )
+            except StopIteration:
+                pass
+
+    def _launch_input_prefetch(self) -> None:
+        if not self._input_prefetch_armed:
+            return
+        self._stage_input_prefetch()
+        self._input_prefetch_armed = False
+        self._input_prefetch_batches.clear()
+        with record_function(
+            "## torchrec_maglev:prefetch_launch_inputs ##"
+        ), self._on_input_prefetch_stream():
+            self._input_driver.launch()
+        self._input_prefetch_stream = None
+
     # ---- Stage: connect (cross-HSD hand-off) ----
     #
     # The stage owns the wire: its neighbours (_neighbor_rank), the handoff
@@ -779,6 +868,7 @@ class StageWrapper(nn.Module):
         """
         if self.is_first:
             return
+        self._stage_input_prefetch()
         batch_size = self._activation_batch_size(stage_input)
         act_pg, _ = self._handoff_pgs
         src = self._neighbor_rank(-1)
@@ -857,6 +947,7 @@ class StageWrapper(nn.Module):
         One receive per grad-carrying output slot. No-op on the last stage, whose
         gradient starts at its own loss. Each call queues another receive.
         """
+        self._launch_input_prefetch()
         if self.is_last:
             return
         _, grad_pg = self._handoff_pgs
@@ -996,6 +1087,9 @@ class StageWrapper(nn.Module):
         :meth:`pass_scope` refuses every later pass.
         """
         self._pass_failed = True
+        self._input_prefetch_armed = False
+        self._input_prefetch_batches.clear()
+        self._input_prefetch_stream = None
         self._send_act = []
         self._send_grad = []
         self._recv_act.clear()
