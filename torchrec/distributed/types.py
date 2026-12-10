@@ -776,10 +776,12 @@ class KeyValueParams:
     ps_max_key_per_request: Optional[int] = None
     ps_max_local_index_length: Optional[int] = None
     ssd_rocksdb_stats_dump_period_sec: Optional[int] = None
+    use_uvm_for_elementwise_optimizer_state: Optional[bool] = None
 
     def __hash__(self) -> int:
         return hash(
             (
+                self.use_uvm_for_elementwise_optimizer_state,
                 self.ssd_storage_directory,
                 self.ssd_rocksdb_write_buffer_size,
                 self.ssd_rocksdb_shards,
