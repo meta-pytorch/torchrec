@@ -25,7 +25,13 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
+from torchrec.experimental.torch_tpu.tpu_utils import (
+    bucket_capacity,
+    pad_1d_tpu,
+    pad_2d_rows_tpu,
+    sync_tpu_tensors,
+    tpu_defer_never,
+)
 from torchrec.pt2.checks import is_torchdynamo_compiling
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -37,12 +43,7 @@ _RAGGED_SUPPORTED_DTYPES = (torch.float32, torch.int32, torch.int64)
 
 
 def _bucket_capacity(size: int, min_capacity: int = 1024) -> int:
-    """Round ``size`` up to a 4-step sub-power-of-2 geometric bucket (<=25% headroom)."""
-    if size <= min_capacity:
-        return min_capacity
-    pow2 = 1 << (size - 1).bit_length()
-    step = max(1, pow2 >> 3)
-    return ((size + step - 1) // step) * step
+    return bucket_capacity(size, min_capacity=min_capacity, steps_per_pow2=2)
 
 
 def _pick_aligned_row_width(alignment: int) -> int:
@@ -78,12 +79,7 @@ def _get_gradient_division() -> bool:
     return bool(getter()) if callable(getter) else False
 
 
-def _sync_tpu_tensors(tensors: Sequence[torch.Tensor]) -> None:
-    import_module("torch_tpu._internal.sync.sync").synchronize(
-        list(tensors), wait=False
-    )
-
-
+@tpu_defer_never
 def _ragged_execute(
     operand: torch.Tensor,
     out_buf: torch.Tensor,
@@ -96,12 +92,7 @@ def _ragged_execute(
     op = _ragged_operator()
     if op is None:
         raise RuntimeError("TPU ragged_all_to_all operator is unavailable")
-    # Materialize buffers before dispatch to prevent SparseCore RDMA constant-fill races,
-    # and materialize the received buffer before slicing so the RDMA target stays alive.
-    _sync_tpu_tensors(
-        [operand, out_buf, input_offsets, send_sizes, output_offsets, recv_sizes]
-    )
-    received = op(
+    return op(
         operand,
         out_buf,
         input_offsets,
@@ -110,12 +101,11 @@ def _ragged_execute(
         recv_sizes,
         group.group_name,
     )
-    _sync_tpu_tensors([received])
-    return received
 
 
 class _RaggedAlignedAllToAll(torch.autograd.Function):
     @staticmethod
+    @tpu_defer_never
     def forward(  # type: ignore[override]
         ctx: Any,
         x_rows: torch.Tensor,
@@ -132,14 +122,11 @@ class _RaggedAlignedAllToAll(torch.autograd.Function):
         cap_out_rows: int,
         n_out_rows: int,
         gradient_division: bool,
+        keep_bucketed_out: bool = False,
     ) -> torch.Tensor:
         n_in_rows, row_w = x_rows.shape
         x_contig = x_rows.contiguous()
-        operand = (
-            F.pad(x_contig, (0, 0, 0, cap_in_rows - n_in_rows))
-            if cap_in_rows > n_in_rows
-            else x_contig
-        )
+        operand = pad_2d_rows_tpu(x_contig, cap_in_rows)
         out_buf = x_contig.new_zeros((cap_out_rows, row_w))
         received = _ragged_execute(operand, out_buf, in_off, send, out_off, recv, group)
         ctx.save_for_backward(bwd_in_off, bwd_send, bwd_out_off, bwd_recv)
@@ -148,21 +135,18 @@ class _RaggedAlignedAllToAll(torch.autograd.Function):
         ctx.cap_out_rows = cap_out_rows
         ctx.n_in_rows = n_in_rows
         ctx.gradient_division = gradient_division
-        return received[:n_out_rows]
+        return received if keep_bucketed_out else received[:n_out_rows]
 
     @staticmethod
+    @tpu_defer_never
     def backward(  # type: ignore[override]
         ctx: Any, *grad_outputs: Any
     ) -> tuple[torch.Tensor | None, ...]:
         (grad_out,) = grad_outputs
         bwd_in_off, bwd_send, bwd_out_off, bwd_recv = ctx.saved_tensors
-        n_out_rows, row_w = grad_out.shape
+        _, row_w = grad_out.shape
         grad_contig = grad_out.contiguous()
-        grad_operand = (
-            F.pad(grad_contig, (0, 0, 0, ctx.cap_out_rows - n_out_rows))
-            if ctx.cap_out_rows > n_out_rows
-            else grad_contig
-        )
+        grad_operand = pad_2d_rows_tpu(grad_contig, ctx.cap_out_rows)
         grad_in_buf = grad_contig.new_zeros((ctx.cap_in_rows, row_w))
         received = _ragged_execute(
             grad_operand,
@@ -173,10 +157,10 @@ class _RaggedAlignedAllToAll(torch.autograd.Function):
             bwd_recv,
             ctx.group,
         )
-        grad_in = received[: ctx.n_in_rows]
         if ctx.gradient_division:
-            grad_in = grad_in / ctx.group.size()
-        return (grad_in,) + (None,) * 13
+            received = received / ctx.group.size()
+        grad_in = received[: ctx.n_in_rows]
+        return (grad_in,) + (None,) * 14
 
 
 def _ragged_exchange_aligned_rows(
@@ -190,6 +174,7 @@ def _ragged_exchange_aligned_rows(
     *,
     use_autograd: bool = False,
     gradient_division: bool = False,
+    keep_bucketed_out: bool = False,
 ) -> torch.Tensor:
     rank = group.rank()
     row_prefix = torch.cumsum(all_sends_rows, dim=1, dtype=torch.int32) - all_sends_rows
@@ -223,18 +208,18 @@ def _ragged_exchange_aligned_rows(
             cap_out_rows,
             n_out_rows,
             gradient_division,
+            keep_bucketed_out,
         )
     else:
-        operand = (
-            F.pad(x_rows, (0, 0, 0, cap_in_rows - n_in_rows))
-            if cap_in_rows > n_in_rows
-            else x_rows
-        )
+        operand = pad_2d_rows_tpu(x_rows, cap_in_rows)
         out_buf = x_rows.new_zeros((cap_out_rows, row_w))
-        res_rows = _ragged_execute(
-            operand, out_buf, in_off, send, out_off, recv, group
-        )[:n_out_rows]
-    return res_rows.reshape(n_out_rows * row_w)
+        rec = _ragged_execute(operand, out_buf, in_off, send, out_off, recv, group)
+        res_rows = rec if keep_bucketed_out else rec[:n_out_rows]
+    return (
+        res_rows.reshape(-1)
+        if keep_bucketed_out
+        else res_rows.reshape(n_out_rows * row_w)
+    )
 
 
 def _pallas_permute_1d() -> Any | None:
@@ -264,10 +249,12 @@ def _unpack_kjt_chunks(
     world: int,
     cap_out_chunks: int,
     n_out_words: int,
+    *,
+    keep_bucketed: bool = False,
 ) -> torch.Tensor:
     """Compact chunk-128 received KJT segments into ``[n_out_words]`` without Python slices."""
     device = rec_flat.device
-    cap_out_words = _bucket_capacity(n_out_words, min_capacity=1024)
+    cap_out_words = bucket_capacity(n_out_words, min_capacity=16384)
     pallas_perm = _pallas_permute_1d() if device.type == "tpu" else None
     if pallas_perm is not None:
         # Each source's chunk span is [lead, real_data, trail] (3 * world segments total);
@@ -276,15 +263,17 @@ def _unpack_kjt_chunks(
         seg_lengths = torch.stack([recv_ld, recv_e, recv_trail], dim=1).reshape(-1)
         # Citrine C3: build segment selection directly on device.
         keep_permute = torch.arange(1, 3 * world, 3, dtype=torch.int32, device=device)
+        seg_lengths_i32 = seg_lengths.to(torch.int32)
+        sync_tpu_tensors([keep_permute, seg_lengths_i32, rec_flat])
         _, unpacked = pallas_perm(
             permute=keep_permute,
-            lengths=seg_lengths.to(torch.int32),
+            lengths=seg_lengths_i32,
             indices=rec_flat,
             weights=None,
             permuted_lengths_sum=cap_out_words,
         )
-        _sync_tpu_tensors([unpacked])
-        return unpacked[:n_out_words]
+        sync_tpu_tensors([unpacked])
+        return unpacked if keep_bucketed else unpacked[:n_out_words]
 
     # CPU/mock fallback: explicit ceil(log2(world)) binary search + single gather.
     recv_end = torch.cumsum(recv_e, dim=0, dtype=torch.int32)
@@ -304,7 +293,7 @@ def _unpack_kjt_chunks(
         min=0, max=cap_out_chunks * _RAGGED_ROW_WIDTH - 1
     )
     unpacked = rec_flat[src_pos]
-    _sync_tpu_tensors([unpacked])
+    sync_tpu_tensors([unpacked])
     return unpacked[:n_out_words]
 
 
@@ -316,6 +305,8 @@ def _ragged_exchange_kjt_tensor(
     cap_in_chunks: int,
     cap_out_chunks: int,
     n_out_logical: int,
+    *,
+    keep_bucketed: bool = False,
 ) -> torch.Tensor:
     """Exchange one KJT tensor (1-D or 2-D, int32/int64/float32) via chunk-128 ragged A2A."""
     world, rank = group.size(), group.rank()
@@ -332,7 +323,10 @@ def _ragged_exchange_kjt_tensor(
     if word_scale > 1:
         x_flat = x_flat.view(torch.int32)
     x_flat = x_flat.reshape(-1)
-    n_in_words = x_flat.numel()
+    target_words = cap_in_chunks * _RAGGED_ROW_WIDTH
+    if x_flat.numel() > target_words:
+        # Trim excess upstream KJT tail-padding beyond this collective's bucket.
+        x_flat = x_flat[:target_words]
 
     if aligned_128:
         all_rows = torch.div(
@@ -377,8 +371,7 @@ def _ragged_exchange_kjt_tensor(
         out_off_c = col_c[rank].contiguous()
         recv_c = all_sc[:, rank].contiguous()
 
-        pad_words = cap_in_chunks * _RAGGED_ROW_WIDTH - n_in_words
-        op_in = (F.pad(x_flat, (0, pad_words)) if pad_words > 0 else x_flat).reshape(
+        op_in = pad_1d_tpu(x_flat, target_words).reshape(
             cap_in_chunks, _RAGGED_ROW_WIDTH
         )
         out_buf = x_flat.new_zeros((cap_out_chunks, _RAGGED_ROW_WIDTH))
@@ -400,10 +393,13 @@ def _ragged_exchange_kjt_tensor(
                 world,
                 cap_out_chunks,
                 n_out_words,
+                keep_bucketed=keep_bucketed and not orig_trailing,
             )
 
     if word_scale > 1:
         res_words = res_words.contiguous().view(orig_dtype)
+    if not orig_trailing:
+        return res_words
     return res_words.reshape(n_out_logical, *orig_trailing)
 
 
@@ -469,8 +465,8 @@ def _maybe_kjt_a2a_ragged_tpu(
     outputs: list[torch.Tensor] = []
     for i, (tensor, out_split) in enumerate(zip(input_tensors, output_splits)):
         aligned_128 = bool(summary[1 + 3 * i])
-        cap_in_c = _bucket_capacity(int(summary[2 + 3 * i]), min_capacity=16)
-        cap_out_c = _bucket_capacity(int(summary[3 + 3 * i]), min_capacity=16)
+        cap_in_c = bucket_capacity(int(summary[2 + 3 * i]), min_capacity=16)
+        cap_out_c = bucket_capacity(int(summary[3 + 3 * i]), min_capacity=16)
         outputs.append(
             _ragged_exchange_kjt_tensor(
                 tensor.to(device),
@@ -480,6 +476,7 @@ def _maybe_kjt_a2a_ragged_tpu(
                 cap_in_c,
                 cap_out_c,
                 sum(out_split),
+                keep_bucketed=(i == 1 and device.type == "tpu"),
             )
         )
     return True, outputs
@@ -840,8 +837,8 @@ def maybe_variable_batch_all2all_pooled_uneven_tpu(
         if not uneven_flag:
             return None
         if int(max_in_val) < 2**31 and int(max_out_val) < 2**31:
-            cap_in_rows = _bucket_capacity(int(max_in_val), min_capacity=16)
-            cap_out_rows = _bucket_capacity(int(max_out_val), min_capacity=16)
+            cap_in_rows = bucket_capacity(int(max_in_val), min_capacity=16)
+            cap_out_rows = bucket_capacity(int(max_out_val) + 1, min_capacity=16)
             return _ragged_exchange_aligned_rows(
                 input_embeddings.reshape(-1),
                 group,
@@ -852,6 +849,7 @@ def maybe_variable_batch_all2all_pooled_uneven_tpu(
                 sum(output_split_sizes) // row_w,
                 use_autograd=True,
                 gradient_division=_get_gradient_division(),
+                keep_bucketed_out=(device.type == "tpu"),
             )
 
     local_maximum = max(1, *input_split_sizes, *output_split_sizes)
