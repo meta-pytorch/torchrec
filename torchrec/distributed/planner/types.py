@@ -1923,6 +1923,10 @@ class StorageReservation(abc.ABC):
     Reserves storage space for non-sharded parts of the model.
     """
 
+    def request_hash_extension(self) -> Optional[Tuple[object, ...]]:
+        """Return reservation inputs not captured by the rounded topology hash."""
+        return None
+
     @abc.abstractmethod
     def reserve(
         self,
@@ -2438,11 +2442,30 @@ class PlannerConfig:
     # pre-existing fields.)
     grid_rowwise_shards: Optional[int] = None
 
+    # Per-rank bytes returned to the FIXED_PERCENTAGE, SKU_AWARE or HEURISTICAL HBM
+    # reservation (HEURISTICAL is what SKU_AWARE resolves to while its ramp is off).
+    hbm_reservation_credit_bytes: int = 0
+
     def request_hash_extension(self) -> Optional[Tuple[object, ...]]:
         """Return package-specific planner config data for the request hash."""
         return None
 
     def __post_init__(self) -> None:
+        if self.hbm_reservation_credit_bytes < 0:
+            raise ValueError("hbm_reservation_credit_bytes must be non-negative")
+        if (
+            self.hbm_reservation_credit_bytes
+            and self.storage_reservation_policy
+            not in (
+                StorageReservationPolicy.FIXED_PERCENTAGE,
+                StorageReservationPolicy.SKU_AWARE,
+                StorageReservationPolicy.HEURISTICAL,
+            )
+        ):
+            raise ValueError(
+                "hbm_reservation_credit_bytes requires FIXED_PERCENTAGE, SKU_AWARE or "
+                "HEURISTICAL reservation"
+            )
         # proposer_type (OSS scalar selector) and proposer_config (structured form)
         # are mutually exclusive: both set would hash distinctly for the same intent
         # (spurious cache miss) and let the OSS vs fb builders pick differently.
@@ -2628,6 +2651,8 @@ class ShardingPlanRequest:
         uniqueness should scope by the context's model — mirroring
         DryRunRequest.fingerprint().
         """
+        extension = self.planner_config.request_hash_extension()
+        credit = self.planner_config.hbm_reservation_credit_bytes
         return format(
             hash_sha256_to_int(
                 [
@@ -2701,7 +2726,8 @@ class ShardingPlanRequest:
                         if (pc := self.planner_config.proposer_config) is not None
                         else None
                     ),
-                    self.planner_config.request_hash_extension(),
+                    # Credit 0 keeps the keys of uncredited requests unchanged.
+                    (extension, credit) if credit else extension,
                 ]
             ),
             "x",
@@ -3436,6 +3462,9 @@ def _build_hashable_list(
             else None
         ),
     ]
+    reservation_extension = storage_reservation.request_hash_extension()
+    if reservation_extension is not None:
+        hashable_list.append(reservation_extension)
     # The booking decides which plans are valid. PER_SHARD adds nothing, so the
     # keys of plans stored before the option existed stay the same.
     if key_value_l1_booking != KeyValueL1Booking.PER_SHARD:

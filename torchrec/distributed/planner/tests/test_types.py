@@ -602,6 +602,7 @@ class TestHashPlannerContextInputsRounding(unittest.TestCase):
     ) -> MagicMock:
         """Create a mock storage reservation with a real Topology."""
         storage_reservation = MagicMock()
+        storage_reservation.request_hash_extension.return_value = None
         if topology is None:
             topology = Topology(
                 world_size=2,
@@ -795,6 +796,7 @@ class TestHashPlannerContextInputsIntraGroupSize(unittest.TestCase):
     ) -> int:
         topology = self._topology(pod_size)
         storage_reservation = MagicMock()
+        storage_reservation.request_hash_extension.return_value = None
         # Same job, so the same pod_size.
         storage_reservation.last_reserved_topology = topology
         return hash_planner_context_inputs(
@@ -910,6 +912,7 @@ class TestHashPlannerContextInputsWithConstraints(unittest.TestCase):
     def _create_mock_storage_reservation(self) -> MagicMock:
         """Create a mock storage reservation with a real Topology."""
         storage_reservation = MagicMock()
+        storage_reservation.request_hash_extension.return_value = None
         storage_reservation.last_reserved_topology = Topology(
             world_size=2,
             compute_device="cuda",
@@ -1743,10 +1746,12 @@ class TestHashStabilityAcrossMachines(unittest.TestCase):
                 d.storage.hbm = int(0.7 * d.storage.hbm)
 
         sr_a = MagicMock()
+        sr_a.request_hash_extension.return_value = None
         sr_a.__class__.__name__ = "FixedPercentageStorageReservation"
         sr_a.last_reserved_topology = reserved_a
 
         sr_b = MagicMock()
+        sr_b.request_hash_extension.return_value = None
         sr_b.__class__.__name__ = "FixedPercentageStorageReservation"
         sr_b.last_reserved_topology = reserved_b
 
@@ -1792,8 +1797,10 @@ class TestHashStabilityAcrossMachines(unittest.TestCase):
         enumerator = self._create_mock_enumerator()
 
         sr_small = MagicMock()
+        sr_small.request_hash_extension.return_value = None
         sr_small.last_reserved_topology = deepcopy(topology_small)
         sr_large = MagicMock()
+        sr_large.request_hash_extension.return_value = None
         sr_large.last_reserved_topology = deepcopy(topology_large)
 
         hash_small = hash_planner_context_inputs(
@@ -1835,6 +1842,7 @@ class TestHashStabilityAcrossMachines(unittest.TestCase):
             )
             enumerator = self._create_mock_enumerator(with_real_shards=True)
             sr = MagicMock()
+            sr.request_hash_extension.return_value = None
             sr.last_reserved_topology = deepcopy(topo)
             h = hash_planner_context_inputs(
                 topology=topo,
@@ -2746,6 +2754,28 @@ class PlannerConfigTest(unittest.TestCase):
     def test_negative_bwd_multiplier_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "bwd_compute_multiplier must be"):
             PlannerConfig(bwd_compute_multiplier=-1.0)
+
+    def test_hbm_credit_policies(self) -> None:
+        for policy in (
+            StorageReservationPolicy.FIXED_PERCENTAGE,
+            StorageReservationPolicy.SKU_AWARE,
+            StorageReservationPolicy.HEURISTICAL,
+        ):
+            with self.subTest(policy=policy):
+                cfg = PlannerConfig(
+                    storage_reservation_policy=policy, hbm_reservation_credit_bytes=40
+                )
+                self.assertEqual(cfg.hbm_reservation_credit_bytes, 40)
+        for policy in (
+            StorageReservationPolicy.INFERENCE,
+            StorageReservationPolicy.UNSET,
+        ):
+            with self.subTest(policy=policy):
+                with self.assertRaisesRegex(ValueError, "hbm_reservation_credit_bytes"):
+                    PlannerConfig(
+                        storage_reservation_policy=policy,
+                        hbm_reservation_credit_bytes=40,
+                    )
 
 
 class PlanReportMetadataTest(unittest.TestCase):
