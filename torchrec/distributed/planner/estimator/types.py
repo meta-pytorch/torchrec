@@ -568,6 +568,9 @@ class ShardPerfContext:
     # Computed expected_miss_rate (computed once from cache_stats in build_shard_perf_contexts)
     expected_miss_rate: Optional[float] = None
 
+    # Sharded module type, for configs that price module kinds differently
+    module_type_key: str = ""
+
     # =========================================================================
     # Class method to build from ShardingOption
     # =========================================================================
@@ -800,6 +803,7 @@ class ShardPerfContext:
                 hash_size_for_clamping=sharding_option.tensor.shape[0],
                 cache_stats_expected_lookups=cache_stats_expected_lookups,
                 expected_miss_rate=expected_miss_rate,
+                module_type_key=sharding_option.module_type_key,
             )
             contexts.append(ctx)
 
