@@ -55,6 +55,18 @@ except ImportError:
         return False
 
 
+# Same for packages that predate `_prefetch_kjt_length_per_key`, which is opt-in.
+try:
+    from torchrec.distributed.dist_data import _prefetch_kjt_length_per_key
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.embedding_sharding.import_failure._prefetch_kjt_length_per_key"
+    )
+
+    def _prefetch_kjt_length_per_key(*args: object, **kwargs: object) -> None:  # type: ignore[misc]
+        return None
+
+
 from torchrec.distributed.embedding_dim_bucketer import (
     EmbDimBucketer,
     EmbDimBucketerPolicy,
@@ -956,6 +968,9 @@ class KJTSplitsAllToAllMeta:
     keys: List[str]
     device: torch.device
     stagger: int
+    # `splits_tensors` were computed on the device and `input_splits` is empty
+    # until the fused splits AlltoAll completes.
+    input_splits_are_tensors: bool = False
 
 
 class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
@@ -991,21 +1006,26 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
             )
             for awaitable in self._awaitables
         ]
-        splits_tensors = [
-            splits_tensor
-            for awaitable in self._awaitables
-            for splits_tensor in (
-                awaitable.splits_tensors
-                if isinstance(awaitable, KJTSplitsAllToAllMeta)
-                else []
-            )
-        ]
+        splits_tensors: List[torch.Tensor] = []
+        # Split tensors computed on the device are not read back below: that
+        # would block the host until the device catches up.
+        read_back: List[bool] = []
+        for awaitable in self._awaitables:
+            if isinstance(awaitable, KJTSplitsAllToAllMeta):
+                splits_tensors.extend(awaitable.splits_tensors)
+                read_back.extend(
+                    [not awaitable.input_splits_are_tensors]
+                    * len(awaitable.splits_tensors)
+                )
+        self._has_input_split_tensors: bool = not all(read_back)
 
         # Log the stride tensors being sent into the fused AllToAll.
         # These are the input values — if they are already corrupted,
         # the bug is upstream of the collective.
         if splits_tensors and pg is not None:
             for idx, t in enumerate(splits_tensors):
+                if not read_back[idx]:
+                    continue
                 t_list = _safe_tolist(t)
                 _check_int_overflow(
                     "FusedKJTListSplitsAwaitable",
@@ -1073,9 +1093,14 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
         )
 
     def _wait_impl(self) -> List[KJTListAwaitable]:
+        input_splits_per_awaitable: Optional[List[List[List[int]]]] = None
         if self._splits_awaitable:
             splits_list = self._splits_awaitable.wait()
             splits_per_awaitable = _split(splits_list, self._lengths)
+            if self._has_input_split_tensors:
+                input_splits_per_awaitable = _split(
+                    self._splits_awaitable.input_list(), self._lengths
+                )
         else:
             splits_per_awaitable = [[] for _ in range(len(self._lengths))]
         tensors_awaitables = []
@@ -1087,6 +1112,10 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
                 tensors_awaitables.append(awaitable.wait())
                 continue
             assert isinstance(awaitable, KJTSplitsAllToAllMeta)
+            if awaitable.input_splits_are_tensors:
+                # Device input splits imply a fixed stride: drop the stride row.
+                input_splits = none_throws(input_splits_per_awaitable)[idx]
+                awaitable.input_splits = input_splits[:-1]
             if awaitable._input.variable_stride_per_key():
                 output_splits = splits
                 stride_per_rank = None
@@ -1126,6 +1155,8 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
                         stride_per_rank=stride_per_rank,
                     )
                 )
+        # After every AlltoAll above is issued, so that none waits behind a recat.
+        _prefetch_kjt_length_per_key(tensors_awaitables)
         output = []
         awaitables_per_output = _split(tensors_awaitables, self._output_lengths)
         for awaitables, ctx in zip(awaitables_per_output, self._contexts):
