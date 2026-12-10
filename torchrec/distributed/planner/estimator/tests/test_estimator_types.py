@@ -352,6 +352,39 @@ class HardwarePerfConfigTest(unittest.TestCase):
         )
         self.assertEqual(bw, 900.0)
 
+    def test_triton_uvm_lookup_bw_split(self) -> None:
+        """Test the split charges Triton UVM GPU work at the fused bandwidth and
+        embedding-row reads at the Triton UVM rate, and is off by default."""
+
+        class FusedBWConfig(HardwarePerfConfig):
+            kernel_device_bandwidths = {("cuda", "fused"): 1000.0}
+
+        class SplitConfig(FusedBWConfig):
+            split_triton_uvm_lookup_bw = True
+
+        def bandwidths(config: HardwarePerfConfig) -> tuple[float, float]:
+            device_bw = config.get_device_bw(
+                compute_device="cuda",
+                compute_kernel=EmbeddingComputeKernel.TRITON_UVM.value,
+                hbm_mem_bw=900.0,
+                ddr_mem_bw=100.0,
+                ssd_mem_bw=50.0,
+                hbm_to_ddr_mem_bw=200.0,
+            )
+            assert device_bw is not None
+            lookup_bw = config.get_lookup_bw(
+                compute_device="cuda",
+                compute_kernel=EmbeddingComputeKernel.TRITON_UVM.value,
+                device_bw=device_bw,
+                hbm_mem_bw=900.0,
+                ddr_mem_bw=100.0,
+                hbm_to_ddr_mem_bw=200.0,
+            )
+            return device_bw, lookup_bw
+
+        self.assertEqual(bandwidths(FusedBWConfig()), (20.0, 20.0))
+        self.assertEqual(bandwidths(SplitConfig()), (1000.0, 20.0))
+
     def test_get_device_bw_invalid_kernel_raises(self) -> None:
         """Test get_device_bw raises for invalid compute kernel."""
         config = HardwarePerfConfig()
