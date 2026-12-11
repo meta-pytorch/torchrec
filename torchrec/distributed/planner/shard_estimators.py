@@ -80,6 +80,7 @@ class EmbeddingPerfEstimator(ShardEstimator):
         topology (Topology): device topology.
         constraints (Optional[Dict[str, ParameterConstraints]]): parameter constraints.
         is_inference (bool): whether or not the estimator is used for inference.
+        split_triton_uvm_lookup_bw (bool): split the Triton UVM lookup bandwidth.
     """
 
     @_torchrec_method_logger()
@@ -88,6 +89,7 @@ class EmbeddingPerfEstimator(ShardEstimator):
         topology: Topology,
         constraints: Optional[Dict[str, ParameterConstraints]] = None,
         is_inference: bool = False,
+        split_triton_uvm_lookup_bw: bool = False,
     ) -> None:
         self._topology = topology
         self._constraints = constraints
@@ -97,6 +99,7 @@ class EmbeddingPerfEstimator(ShardEstimator):
             topology=topology,
             constraints=constraints,
             is_inference=is_inference,
+            split_triton_uvm_lookup_bw=split_triton_uvm_lookup_bw,
         )
 
     @EventLoggingHandler.event_logger(TorchrecComponent.PLANNER)
