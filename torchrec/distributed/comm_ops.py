@@ -20,6 +20,7 @@ from fbgemm_gpu.split_embedding_configs import SparseType
 from torch import nn, Tensor
 from torch.autograd import Function
 from torch.autograd.profiler import record_function
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torchrec.distributed.types import Awaitable, NoWait, QuantizedCommCodecs
 from torchrec.distributed.utils import none_throws
 from torchrec.pt2.checks import is_non_strict_exporting, is_torchdynamo_compiling
@@ -153,8 +154,31 @@ def torchrec_use_sync_collectives():
     set_use_sync_collectives(original_use_sync_collectives)
 
 
+_FP8_ROWWISE_PADDING_ENV = "TORCHREC_ENABLE_FP8_ROWWISE_PADDING"
+_FP8_ROWWISE_SPLIT_PADDING_ENV = "TORCHREC_ENABLE_FP8_ROWWISE_SPLIT_PADDING"
+
+
 def _is_fp8_rowwise_padding_enabled() -> bool:
-    return bool(int(os.environ.get("TORCHREC_ENABLE_FP8_ROWWISE_PADDING", 0)))
+    """Whether `TORCHREC_ENABLE_FP8_ROWWISE_PADDING` enables FP8 rowwise padding.
+
+    This also turns on fbgemm's dim padding, which reads the same variable. Code
+    outside TorchRec reads this function. TorchRec's split padding is decided by
+    `_fp8_rowwise_split_padding_enabled`.
+    """
+    return bool(int(os.environ.get(_FP8_ROWWISE_PADDING_ENV, 0)))
+
+
+def _fp8_rowwise_split_padding_enabled() -> bool:
+    """Whether to pad FP8 rowwise splits to a multiple of `row_dim`.
+
+    `TORCHREC_ENABLE_FP8_ROWWISE_SPLIT_PADDING` turns on split padding without
+    fbgemm's dim padding. When it is unset, `TORCHREC_ENABLE_FP8_ROWWISE_PADDING`
+    decides. Both default to off.
+    """
+    value = os.environ.get(_FP8_ROWWISE_SPLIT_PADDING_ENV)
+    if value is None:
+        return _is_fp8_rowwise_padding_enabled()
+    return bool(int(value))
 
 
 def _is_mx4_padding_enabled() -> bool:
@@ -165,13 +189,20 @@ def _qcomm_split_alignment(codec: Any, qcomm_ctx: Any, *, allow_mx4: bool) -> in
     """Resolve the split alignment once per collective; zero disables padding."""
     if qcomm_ctx is None:
         return 0
-    fp8_enabled = _is_fp8_rowwise_padding_enabled()
+    fp8_enabled = _fp8_rowwise_split_padding_enabled()
     mx4_enabled = allow_mx4 and _is_mx4_padding_enabled()
     if not (fp8_enabled or mx4_enabled):
         return 0
     precision = getattr(codec, "_comm_precision", None)
     if fp8_enabled and precision == SparseType.FP8:
-        return max(0, getattr(qcomm_ctx, "row_dim", -1))
+        row_dim = max(0, getattr(qcomm_ctx, "row_dim", -1))
+        # fbgemm decodes each FP8 row to a multiple of 4 elements.
+        if row_dim % 4:
+            raise ValueError(
+                "FP8 rowwise split padding needs row_dim to be a multiple of 4, "
+                f"got {row_dim}"
+            )
+        return row_dim
     if mx4_enabled and precision == SparseType.MX4:
         return max(0, getattr(qcomm_ctx, "mx_group_size", -1))
     return 0
@@ -181,7 +212,12 @@ def _qcomm_padded_splits(splits: List[int], alignment: int) -> Optional[List[int
     if alignment == 0:
         return None
     padded = [split + (alignment - split % alignment) % alignment for split in splits]
-    return padded if padded != splits else None
+    # Comparing symbolic split sizes would add a guard, or fail for unbacked
+    # sizes, so they are padded unless alignment is provable. Padding an
+    # aligned split adds nothing.
+    if all(statically_known_true(p == s) for p, s in zip(padded, splits)):
+        return None
+    return padded
 
 
 def _pad_splits(tensor: Tensor, splits: List[int], padded: List[int]) -> Tensor:
@@ -310,6 +346,36 @@ def _apply_column_permute(
         )
     return torch.ops.fbgemm.permute_pooled_embs_split(
         tensor, offsets, order, inv_offsets, inv_order
+    )
+
+
+def _encode_pooled_splits(
+    codec: Any,
+    qcomm_ctx: Any,
+    tensor: Tensor,
+    input_splits: List[int],
+    output_splits: List[int],
+) -> Tuple[Tensor, List[int], List[int], Optional[List[int]]]:
+    """Pad misaligned FP8 rowwise splits, encode, and return quantized split sizes.
+
+    Returns the encoded tensor, quantized input and output split sizes, and the
+    padded output splits to strip after decode, or None when the output splits
+    are not padded.
+    """
+    alignment = _qcomm_split_alignment(codec, qcomm_ctx, allow_mx4=False)
+    padded_input_splits = _qcomm_padded_splits(input_splits, alignment)
+    if padded_input_splits is not None:
+        tensor = _pad_splits(tensor.view(-1), input_splits, padded_input_splits)
+        input_splits = padded_input_splits
+    padded_output_splits = _qcomm_padded_splits(output_splits, alignment)
+    if padded_output_splits is not None:
+        output_splits = padded_output_splits
+    tensor = codec.encode(tensor, qcomm_ctx)
+    return (
+        tensor,
+        [codec.calc_quantized_size(split, qcomm_ctx) for split in input_splits],
+        [codec.calc_quantized_size(split, qcomm_ctx) for split in output_splits],
+        padded_output_splits,
     )
 
 
@@ -937,34 +1003,29 @@ def all2all_pooled_sync(
             sharded_input_embeddings = torch.nn.functional.pad(
                 input_embeddings, (0, padding_size)
             )
-        sharded_input_embeddings = codecs.forward.encode(
-            sharded_input_embeddings,
-            qcomm_ctx,
-        )
         padded_dim_sum_per_rank = (
             qcomm_ctx.padded_dim_sum_per_rank
             if qcomm_ctx is not None and qcomm_ctx.padded_dim_sum_per_rank is not None
             else dim_sum_per_rank
         )
-        output_split_sizes = [
-            codecs.forward.calc_quantized_size(
-                B_local * D_rank_sum,
-                qcomm_ctx,
-            )
-            for D_rank_sum in padded_dim_sum_per_rank
-        ]
-        input_split_sizes = [
-            codecs.forward.calc_quantized_size(
-                padded_D_local_sum * B_rank,
-                qcomm_ctx,
-            )
-            for B_rank in batch_size_per_rank
-        ]
+        (
+            sharded_input_embeddings,
+            input_split_sizes,
+            output_split_sizes,
+            padded_output_split_sizes,
+        ) = _encode_pooled_splits(
+            codecs.forward,
+            qcomm_ctx,
+            sharded_input_embeddings,
+            [padded_D_local_sum * B_rank for B_rank in batch_size_per_rank],
+            [B_local * D_rank_sum for D_rank_sum in padded_dim_sum_per_rank],
+        )
     else:
         sharded_input_embeddings = input_embeddings.view(-1)
         output_split_sizes = [B_local * D_rank_sum for D_rank_sum in dim_sum_per_rank]
         input_split_sizes = [D_local_sum * B_rank for B_rank in batch_size_per_rank]
         qcomm_ctx = None
+        padded_output_split_sizes = None
 
     with record_function("## all2all_pooled ##"):
         sharded_output_embeddings = AllToAllSingle.apply(
@@ -988,6 +1049,12 @@ def all2all_pooled_sync(
         if qcomm_ctx is not None and qcomm_ctx.padded_dim_sum_per_rank is not None
         else dim_sum_per_rank
     )
+    if padded_output_split_sizes is not None:
+        sharded_output_embeddings = _strip_splits(
+            sharded_output_embeddings,
+            padded_output_split_sizes,
+            [B_local * D_rank_sum for D_rank_sum in padded_dim_sum_per_rank],
+        )
 
     if is_torchdynamo_compiling():
         # Default implementation fails on backward with unbacked symints in full Ads model compilation.
@@ -1807,30 +1874,24 @@ class All2All_Pooled_Req(Function):
                 sharded_input_embeddings = torch.nn.functional.pad(
                     input_embeddings, (0, padding_size)
                 )
-            sharded_input_embeddings = codecs.forward.encode(
-                sharded_input_embeddings,
-                qcomm_ctx,
-            )
             padded_dim_sum_per_rank = (
                 qcomm_ctx.padded_dim_sum_per_rank
                 if qcomm_ctx is not None
                 and qcomm_ctx.padded_dim_sum_per_rank is not None
                 else dim_sum_per_rank
             )
-            output_split_sizes = [
-                codecs.forward.calc_quantized_size(
-                    B_local * D_rank_sum,
-                    qcomm_ctx,
-                )
-                for D_rank_sum in padded_dim_sum_per_rank
-            ]
-            input_split_sizes = [
-                codecs.forward.calc_quantized_size(
-                    padded_D_local_sum * B_rank,
-                    qcomm_ctx,
-                )
-                for B_rank in batch_size_per_rank
-            ]
+            (
+                sharded_input_embeddings,
+                input_split_sizes,
+                output_split_sizes,
+                myreq.padded_output_splits,
+            ) = _encode_pooled_splits(
+                codecs.forward,
+                qcomm_ctx,
+                sharded_input_embeddings,
+                [padded_D_local_sum * B_rank for B_rank in batch_size_per_rank],
+                [B_local * D_rank_sum for D_rank_sum in padded_dim_sum_per_rank],
+            )
         else:
             sharded_input_embeddings = input_embeddings.view(-1)
             output_split_sizes = [
@@ -1933,7 +1994,7 @@ class All2All_Pooled_Wait(Function):
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
             decode_pooled = _pooled_codec_op(codecs.forward, "decode_pooled")
-            if decode_pooled is not None:
+            if decode_pooled is not None and myreq.padded_output_splits is None:
                 result = decode_pooled(
                     sharded_output_embeddings,
                     myreq.qcomm_ctx,
@@ -1958,6 +2019,12 @@ class All2All_Pooled_Wait(Function):
             and myreq.qcomm_ctx.padded_dim_sum_per_rank is not None
             else dim_sum_per_rank
         )
+        if myreq.padded_output_splits is not None:
+            sharded_output_embeddings = _strip_splits(
+                none_throws(sharded_output_embeddings),
+                myreq.padded_output_splits,
+                [B_local * D_rank_sum for D_rank_sum in padded_dim_sum_per_rank],
+            )
         if (
             USE_TRITON_POOLED_RECAT
             # pyrefly: ignore[missing-attribute]
