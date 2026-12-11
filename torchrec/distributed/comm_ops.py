@@ -316,10 +316,15 @@ def _apply_column_permute(
 SEQ_PERMUTE_BEFORE_DECODE_ENV = "TORCHREC_SEQ_A2A_PERMUTE_BEFORE_DECODE"
 SIDE_STREAM_OUTPUT_ENCODE_ENV = "TORCHREC_KVZCH_SIDE_STREAM_OUTPUT_ENCODE"
 SEQ_A2A_BWD_RECORD_STREAM_ENV = "TORCHREC_SEQ_A2A_BWD_RECORD_STREAM"
+SEQ_A2A_MX4_V2_ENV = "TORCHREC_SEQ_A2A_MX4_V2"
 
 
 def _seq_a2a_bwd_record_stream() -> bool:
     return os.environ.get(SEQ_A2A_BWD_RECORD_STREAM_ENV, "0") == "1"
+
+
+def _seq_a2a_mx4_v2() -> bool:
+    return os.environ.get(SEQ_A2A_MX4_V2_ENV, "0") == "1"
 
 
 """
@@ -2380,15 +2385,221 @@ class Variable_Batch_All2All_Pooled_Wait(Function):
         return (None, None, myreq.dummy_tensor)
 
 
+def _mx4_rows_group_size(codec: Any, qcomm_ctx: Any, D: int) -> Optional[int]:
+    """Group size of ``codec`` if it is fbgemm's MX4 codec and the row-tiled
+    kernels of `mx4_rows_v2` match it on rows of ``D`` values, else None."""
+    if (
+        is_torchdynamo_compiling()
+        or qcomm_ctx is None
+        or getattr(codec, "_comm_precision", None) != SparseType.MX4
+        or getattr(codec, "_loss_scale", None) is not None
+    ):
+        return None
+    # 3 is RoundingMode.stochastic, whose random bits follow fbgemm's work split.
+    if qcomm_ctx.rounding_mode is not None and int(qcomm_ctx.rounding_mode) == 3:
+        return None
+    from torchrec.distributed.mx4_rows_v2 import mx4v2_supported
+
+    group_size = qcomm_ctx.mx_group_size
+    return group_size if mx4v2_supported(D, group_size) else None
+
+
+def _mx4_rows_encode_args(
+    codec: Any, qcomm_ctx: Any, D: int, x: Tensor
+) -> Optional[Tuple[int, int]]:
+    """(group size, rounding mode) if the row-tiled MX4 encode of ``x``, a GPU
+    tensor of rows of ``D`` values, writes ``codec.encode(x, qcomm_ctx)``'s
+    bytes, else None."""
+    if not (
+        x.is_cuda
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.is_contiguous()
+        and x.numel() % D == 0
+    ):
+        return None
+    group_size = _mx4_rows_group_size(codec, qcomm_ctx, D)
+    if group_size is None:
+        return None
+    rounding_mode = qcomm_ctx.rounding_mode
+    # fbgemm's fp32_to_mx4 rounds with RoundingMode.even when given none.
+    return group_size, 2 if rounding_mode is None else int(rounding_mode)
+
+
+def _mx4_rows_decode_args(
+    codec: Any, qcomm_ctx: Any, D: int, payload: Tensor
+) -> Optional[Tuple[int, torch.dtype]]:
+    """(group size, output dtype) if the row-tiled MX4 decode of ``payload``, a
+    GPU payload of rows of ``D`` values, returns ``codec.decode(payload,
+    qcomm_ctx)``'s bits, else None."""
+    if not (
+        payload.is_cuda
+        and payload.dtype == torch.uint8
+        and payload.dim() == 1
+        and payload.is_contiguous()
+    ):
+        return None
+    group_size = _mx4_rows_group_size(codec, qcomm_ctx, D)
+    if group_size is None or payload.numel() % (D // 2 + D // group_size) != 0:
+        return None
+    output_dtype = getattr(codec, "_output_dtype", None)
+    out_dtype = torch.float32 if output_dtype is None else output_dtype.as_dtype()
+    if out_dtype not in (torch.float32, torch.bfloat16):
+        return None
+    return group_size, out_dtype
+
+
+def _seq_a2a_encode(
+    codec: Any, x: Tensor, qcomm_ctx: Any, D: int, scope: str
+) -> Tensor:
+    """``codec.encode(x, qcomm_ctx)`` for rows of ``D`` values. With
+    ``TORCHREC_SEQ_A2A_MX4_V2=1``, an MX4 encode runs the row-tiled kernel,
+    which writes the same bytes."""
+    args = _mx4_rows_encode_args(codec, qcomm_ctx, D, x) if _seq_a2a_mx4_v2() else None
+    if args is None:
+        return codec.encode(x, qcomm_ctx)
+    from torchrec.distributed.mx4_rows_v2 import mx4_encode_rows
+
+    group_size, rounding_mode = args
+    with record_function(f"## All2All_Seq_mx4v2_{scope} ##"):
+        return mx4_encode_rows(x, None, D, group_size, rounding_mode)
+
+
+def _seq_a2a_decode(
+    codec: Any, payload: Tensor, qcomm_ctx: Any, D: int, scope: str
+) -> Tensor:
+    """``codec.decode(payload, qcomm_ctx)`` for rows of ``D`` values. With
+    ``TORCHREC_SEQ_A2A_MX4_V2=1``, an MX4 decode runs the row-tiled kernel,
+    which returns the same bits."""
+    args = (
+        _mx4_rows_decode_args(codec, qcomm_ctx, D, payload)
+        if _seq_a2a_mx4_v2()
+        else None
+    )
+    if args is None:
+        return codec.decode(payload, qcomm_ctx)
+    from torchrec.distributed.mx4_rows_v2 import mx4_decode_rows
+
+    group_size, out_dtype = args
+    rows = payload.numel() // (D // 2 + D // group_size)
+    with record_function(f"## All2All_Seq_mx4v2_{scope} ##"):
+        return mx4_decode_rows(payload, None, rows, D, group_size, out_dtype)
+
+
+def _seq_a2a_fwd_quantize_rowmap(
+    sharded_input_embeddings: Tensor,
+    lengths: Tensor,
+    forward_recat_tensor: Tensor,
+    world_size: int,
+    codec: Any,
+    qcomm_ctx: Any,
+    D: int,
+) -> Optional[Tuple[Tensor, Tensor]]:
+    """The non-variable-batch forward permute and MX4 encode of rows of ``D``
+    values as one row-tiled encode through a row map: packed row j is the
+    encoded input row ``row_idx[j]``, where ``row_idx`` is the permuted row
+    numbers. MX4 groups encode independently, so this writes the bytes of the
+    permute and then the encode.
+
+    Returns:
+        Optional[Tuple[Tensor, Tensor]]: permuted lengths (times ``D``) and the
+        payload, or None if the row-tiled encode does not apply.
+    """
+    args = _mx4_rows_encode_args(codec, qcomm_ctx, D, sharded_input_embeddings)
+    if args is None or sharded_input_embeddings.numel() == 0:
+        return None
+    from torchrec.distributed.mx4_rows_v2 import mx4_encode_rows
+
+    rows = sharded_input_embeddings.numel() // D
+    local_T = lengths.shape[0]
+    permuted_lengths, row_idx, _ = _permute_2D_sparse_data(
+        forward_recat_tensor,
+        lengths.view(local_T * world_size, -1),
+        torch.arange(rows, dtype=torch.int64, device=sharded_input_embeddings.device),
+        None,
+        rows,
+    )
+    group_size, rounding_mode = args
+    payload = mx4_encode_rows(
+        sharded_input_embeddings, row_idx, D, group_size, rounding_mode
+    )
+    return permuted_lengths * D, payload
+
+
+def _seq_a2a_bwd_dequant_rowmap(
+    payload: Tensor,
+    permuted_lengths: Tensor,
+    backward_recat_tensor: Tensor,
+    codec: Any,
+    qcomm_ctx: Any,
+    D: int,
+) -> Optional[Tensor]:
+    """The non-variable-batch backward MX4 decode and permute of rows of ``D``
+    values as one row-tiled decode through a row map: output row j is the
+    decoded packed row ``row_idx[j]``, where ``row_idx`` is the permuted row
+    numbers. MX4 groups decode independently, so this returns the bits of the
+    decode and then the permute.
+
+    Args:
+        payload (Tensor): received MX4 payload.
+        permuted_lengths (Tensor): lengths (times ``D``) the forward permuted.
+        backward_recat_tensor (Tensor): recat that undoes the forward one.
+        codec (Any): backward codec.
+        qcomm_ctx (Any): its quantization context.
+        D (int): embedding dim.
+
+    Returns:
+        Optional[Tensor]: flat gradient, or None if the row-tiled decode does
+        not apply.
+    """
+    args = _mx4_rows_decode_args(codec, qcomm_ctx, D, payload)
+    if args is None or payload.numel() == 0:
+        return None
+    from torchrec.distributed.mx4_rows_v2 import mx4_decode_rows
+
+    group_size, out_dtype = args
+    rows = payload.numel() // (D // 2 + D // group_size)
+    _, row_idx, _ = _permute_2D_sparse_data(
+        backward_recat_tensor,
+        permuted_lengths // D,
+        torch.arange(rows, dtype=torch.int64, device=payload.device),
+        None,
+        rows,
+    )
+    return mx4_decode_rows(payload, row_idx, rows, D, group_size, out_dtype)
+
+
 def _seq_a2a_permute_and_encode(
     sharded_input_embeddings: Tensor,
-    lengths_after_sparse_data_all2all: Tensor,
+    lengths: Tensor,
     forward_recat_tensor: Optional[Tensor],
     variable_batch_size: bool,
     world_size: int,
     codecs: Optional[QuantizedCommCodecs],
+    embedding_dim: int,
 ) -> Tuple[Optional[Tensor], Tensor, Any]:
-    local_T = lengths_after_sparse_data_all2all.shape[0]
+    local_T = lengths.shape[0]
+    qcomm_ctx = None if codecs is None else codecs.forward.create_context()
+    if (
+        codecs is not None
+        and local_T > 0
+        and not variable_batch_size
+        and forward_recat_tensor is not None
+        and _seq_a2a_mx4_v2()
+    ):
+        with record_function("## All2All_Seq_fwd_quantize_rowmap ##"):
+            fused = _seq_a2a_fwd_quantize_rowmap(
+                sharded_input_embeddings,
+                lengths,
+                forward_recat_tensor,
+                world_size,
+                codecs.forward,
+                qcomm_ctx,
+                embedding_dim,
+            )
+        if fused is not None:
+            return fused[0], fused[1], qcomm_ctx
+
+    lengths_after_sparse_data_all2all = lengths * embedding_dim
     permuted_lengths_after_sparse_data_all2all = None
     if local_T > 0:
         with record_function("## All2All_Seq_fwd_permute ##"):
@@ -2417,11 +2628,13 @@ def _seq_a2a_permute_and_encode(
                     sharded_input_embeddings.numel(),
                 )
 
-    qcomm_ctx = None
     if codecs is not None:
-        qcomm_ctx = codecs.forward.create_context()
-        sharded_input_embeddings = codecs.forward.encode(
-            sharded_input_embeddings, qcomm_ctx
+        sharded_input_embeddings = _seq_a2a_encode(
+            codecs.forward,
+            sharded_input_embeddings,
+            qcomm_ctx,
+            embedding_dim,
+            "fwd_enc",
         )
     return (
         permuted_lengths_after_sparse_data_all2all,
@@ -2505,11 +2718,12 @@ def precompute_seq_a2a_send(
     ``recat_source`` is the tensor ``forward_recat_tensor`` was derived from."""
     permuted_lengths, send_tensor, qcomm_ctx = _seq_a2a_permute_and_encode(
         local_embs,
-        lengths * local_embs.shape[1],
+        lengths,
         forward_recat_tensor,
         False,
         world_size,
         codecs,
+        local_embs.shape[1],
     )
     return SeqA2APrecomputedSend(
         local_embs=local_embs,
@@ -2541,7 +2755,6 @@ class All2All_Seq_Req(Function):
         D = a2ai.embedding_dim
         forward_recat_tensor = a2ai.forward_recat_tensor
         variable_batch_size = a2ai.variable_batch_size
-        lengths_after_sparse_data_all2all = a2ai.lengths_after_sparse_data_all2all * D
         input_splits = [i * D for i in a2ai.output_splits]
         output_splits = [i * D for i in a2ai.input_splits]
 
@@ -2573,11 +2786,12 @@ class All2All_Seq_Req(Function):
                 qcomm_ctx,
             ) = _seq_a2a_permute_and_encode(
                 sharded_input_embeddings,
-                lengths_after_sparse_data_all2all,
+                a2ai.lengths_after_sparse_data_all2all,
                 forward_recat_tensor,
                 variable_batch_size,
                 world_size,
                 a2ai.codecs,
+                D,
             )
 
         if a2ai.codecs is not None:
@@ -2643,17 +2857,38 @@ class All2All_Seq_Req(Function):
             sharded_grad_input.record_stream(current_stream)
             if myreq.send_tensor is not None:
                 myreq.send_tensor.record_stream(current_stream)
-        if a2ai.codecs is not None:
+        rowmap_grad_input = None
+        if (
+            a2ai.codecs is not None
+            and permuted_lengths_after_sparse_data_all2all is not None
+            and not variable_batch_size
+            and _seq_a2a_mx4_v2()
+        ):
+            with record_function("## All2All_Seq_bwd_dequant_rowmap ##"):
+                rowmap_grad_input = _seq_a2a_bwd_dequant_rowmap(
+                    sharded_grad_input,
+                    permuted_lengths_after_sparse_data_all2all,
+                    backward_recat_tensor,
+                    none_throws(a2ai.codecs).backward,
+                    myreq.qcomm_ctx,
+                    D,
+                )
+        if rowmap_grad_input is not None:
+            sharded_grad_input = rowmap_grad_input
+        elif a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
-            sharded_grad_input = codecs.backward.decode(
-                sharded_grad_input, myreq.qcomm_ctx
+            sharded_grad_input = _seq_a2a_decode(
+                codecs.backward, sharded_grad_input, myreq.qcomm_ctx, D, "bwd_dec"
             )
         myreq.req = None
         myreq.tensor = None
         myreq.send_tensor = None
         myreq.dummy_tensor = None
 
-        if permuted_lengths_after_sparse_data_all2all is not None:
+        if (
+            rowmap_grad_input is None
+            and permuted_lengths_after_sparse_data_all2all is not None
+        ):
             with record_function("## All2All_Seq_bwd_permute ##"):
                 if not variable_batch_size:
                     _, sharded_grad_input, _ = _permute_2D_sparse_data(
@@ -2708,9 +2943,12 @@ class All2All_Seq_Req_Wait(Function):
                         D, myreq.qcomm_ctx
                     ),
                 )
-            # pyrefly: ignore[missing-attribute]
-            sharded_output_embeddings = codecs.forward.decode(
-                sharded_output_embeddings, myreq.qcomm_ctx
+            sharded_output_embeddings = _seq_a2a_decode(
+                codecs.forward,
+                none_throws(sharded_output_embeddings),
+                myreq.qcomm_ctx,
+                D,
+                "fwd_dec",
             )
         # pyrefly: ignore[missing-attribute]
         return sharded_output_embeddings.view(-1, D)
@@ -2732,8 +2970,12 @@ class All2All_Seq_Req_Wait(Function):
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
             qcomm_ctx = codecs.backward.create_context()
-            sharded_grad_output = a2ai.codecs.backward.encode(
-                sharded_grad_output, qcomm_ctx
+            sharded_grad_output = _seq_a2a_encode(
+                codecs.backward,
+                sharded_grad_output,
+                qcomm_ctx,
+                a2ai.embedding_dim,
+                "bwd_enc",
             )
             output_splits = [
                 a2ai.codecs.backward.calc_quantized_size(x, qcomm_ctx)

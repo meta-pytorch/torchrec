@@ -8,8 +8,20 @@
 
 import itertools
 import logging
+import weakref
 from contextlib import nullcontext
-from typing import cast, Dict, Generic, Iterable, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    cast,
+    Dict,
+    Generic,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 import torch
 from torch import distributed as dist
@@ -30,7 +42,42 @@ except ImportError:
         return False
 
 
-from torchrec.distributed.embedding_sharding import KJTSplitsAllToAllMeta
+# Same torch package safety measure as `_check_int_overflow` above.
+try:
+    from torchrec.distributed.dist_data import _list_to_device
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.train_pipeline.import_failure._list_to_device"
+    )
+
+    def _list_to_device(  # type: ignore[misc]
+        data: List[int],
+        device: Optional[torch.device],
+        dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        return torch.tensor(data, device=device, dtype=dtype)
+
+
+# Same torch package safety measure as `_check_int_overflow` above.
+try:
+    from torchrec.distributed.dist_data import _get_kjt_input_split_tensors
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.train_pipeline.import_failure._get_kjt_input_split_tensors"
+    )
+
+    def _get_kjt_input_split_tensors(  # type: ignore[misc]
+        input: object,
+        splits: List[int],
+    ) -> Optional[List[torch.Tensor]]:
+        return None
+
+
+from torchrec.distributed.dist_data import KJTAllToAllTensorsAwaitable
+from torchrec.distributed.embedding_sharding import (
+    KJTListAwaitable,
+    KJTSplitsAllToAllMeta,
+)
 from torchrec.distributed.model_parallel import ShardedModule
 
 # This is a safety measure against torch package issues. PEC pulls in
@@ -60,7 +107,7 @@ from torchrec.distributed.train_pipeline.pipeline_context import (
     TrainPipelineContext,
 )
 from torchrec.distributed.train_pipeline.types import CallArgs
-from torchrec.distributed.types import Awaitable, LazyAwaitable, LazyNoWait
+from torchrec.distributed.types import Awaitable, LazyAwaitable, LazyNoWait, NoWait
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor, KeyedTensor
 from torchrec.streamable import Multistreamable
 
@@ -126,6 +173,7 @@ class PipelinedForward(BaseForward[TrainPipelineContext]):
         # once in the model's forward pass. For more details: https://github.com/meta-pytorch/torchrec/pull/3294
         request = self._context.input_dist_tensors_requests.pop(self._name)
         assert isinstance(request, Awaitable)
+        ready_event = self._dist_ready_event(request)
         with record_function("## runtime_forward_assemble_KJT ##"):
             stream_ctx = (
                 nullcontext()
@@ -142,10 +190,8 @@ class PipelinedForward(BaseForward[TrainPipelineContext]):
         ctx = self._context.module_contexts.pop(self._name)
 
         if self._stream is not None:
-            torch.get_device_module(self._device).current_stream().wait_stream(
-                self._stream
-            )
             cur_stream = torch.get_device_module(self._device).current_stream()
+            self._wait_for_dist_stream(cur_stream, ready_event)
 
             assert isinstance(
                 data, (torch.Tensor, Multistreamable)
@@ -154,6 +200,125 @@ class PipelinedForward(BaseForward[TrainPipelineContext]):
             ctx.record_stream(cur_stream)
 
         return self._module.compute_and_output_dist(ctx, data)
+
+    def _dist_ready_event(self, request: Awaitable[Any]) -> Optional[torch.Event]:
+        """
+        Called before `request.wait()`: an event already recorded on the dist
+        stream after all of the dist-stream work `request` needs, or None to wait
+        on the whole dist stream.
+        """
+        return None
+
+    def _wait_for_dist_stream(
+        self, cur_stream: torch.Stream, ready_event: Optional[torch.Event]
+    ) -> None:
+        if ready_event is None:
+            cur_stream.wait_stream(cast(torch.Stream, self._stream))
+        else:
+            cur_stream.wait_event(ready_event)
+
+
+def _dist_wait_is_launch_free(request: Awaitable[Any], stream: torch.Stream) -> bool:
+    """
+    True only if `request.wait()`, run with `stream` current, enqueues no kernel,
+    copy or stream wait: a callback-free KJTListAwaitable whose members are
+    callback-free fixed-stride NoWait KJTs or KJTAllToAllTensorsAwaitables
+    prefetched on `stream`
+    (`prefetch_length_per_key`), whose wait only synchronizes the host with the
+    prefetch event. Must be called before `wait()`, which consumes the prefetch.
+    Variable-stride KJTs are excluded: `KJTListAwaitable.wait()` updates the
+    sharding context from them, which can enqueue work.
+    """
+    if type(request) is not KJTListAwaitable or request.callbacks:
+        return False
+    for awaitable in request.awaitables:
+        if awaitable.callbacks:
+            return False
+        if type(awaitable) is NoWait:
+            kjt = awaitable._obj
+            if type(kjt) is not KeyedJaggedTensor or kjt.variable_stride_per_key():
+                return False
+        elif type(awaitable) is KJTAllToAllTensorsAwaitable:
+            prefetched = awaitable._prefetched
+            if (
+                awaitable._workers == 1
+                or prefetched is None
+                or prefetched.stream != stream
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
+class DistEventReusePipelinedForward(PipelinedForward):
+    """
+    `PipelinedForward` that, where it can, makes the current stream wait on a
+    dist-stream event recorded earlier for the same batch instead of recording a
+    new one (`wait_stream`) for every pipelined module.
+
+    An event is reused when `request.wait()` enqueues nothing on the dist stream
+    (see `_dist_wait_is_launch_free`) and the request was already pending when the
+    first pipelined forward of the batch on that stream recorded the event, so all
+    of its dist-stream work precedes that event. The pending requests are
+    snapshotted once per batch and stream; other requests wait on the whole dist
+    stream. Requests that cannot be hashed or weakly referenced never reuse an
+    event.
+
+    This requires that, between that record and the reusing wait, nothing other
+    than these launch-free waits enqueues work (kernels, copies, in-place writes)
+    on the dist stream or makes the dist stream wait on another stream.
+    `TrainPipelineSparseDist` meets this: its dist-stream work
+    (start_sparse_data_dist, wait_sparse_data_dist,
+    clear_sparse_data_dist_inputs) runs outside the model forward.
+
+    Opt in by setting a pipeline's `_pipelined_forward_type` to this class. Waits
+    on input dists prefetched with `prefetch_length_per_key` are launch-free.
+    """
+
+    def _reuse_enabled(self) -> bool:
+        return (
+            self._stream is not None
+            and not self._use_main_stream_for_dist_init
+            and not torch.compiler.is_compiling()
+        )
+
+    def _dist_ready_event(self, request: Awaitable[Any]) -> Optional[torch.Event]:
+        if not self._reuse_enabled():
+            return None
+        stream = cast(torch.Stream, self._stream)
+        recorded = self._context.dist_ready_events.get(stream)
+        if recorded is None:
+            return None
+        event, pending = recorded
+        try:
+            was_pending = request in pending
+        except TypeError:
+            return None
+        if was_pending and _dist_wait_is_launch_free(request, stream):
+            return event
+        return None
+
+    def _wait_for_dist_stream(
+        self, cur_stream: torch.Stream, ready_event: Optional[torch.Event]
+    ) -> None:
+        stream = cast(torch.Stream, self._stream)
+        if (
+            ready_event is not None
+            or not self._reuse_enabled()
+            or stream in self._context.dist_ready_events
+        ):
+            super()._wait_for_dist_stream(cur_stream, ready_event)
+            return
+        pending: "weakref.WeakSet[Awaitable[Any]]" = weakref.WeakSet()
+        for request in self._context.input_dist_tensors_requests.values():
+            try:
+                pending.add(request)
+            except TypeError:
+                pass
+        event = stream.record_event()
+        cur_stream.wait_event(event)
+        self._context.dist_ready_events[stream] = (event, pending)
 
 
 class EmbeddingPipelinedForward(BaseForward[EmbeddingTrainPipelineContext]):
@@ -514,15 +679,20 @@ class KJTAllToAllForward:
             local_keys = input.keys()[
                 self._splits_cumsum[rank] : self._splits_cumsum[rank + 1]
             ]
-            input_splits = input.dist_splits(self._splits)
             device = input.values().device
-            splits_tensors = [
-                torch.tensor(splits, device=device) for splits in input_splits
-            ]
+            input_split_tensors = _get_kjt_input_split_tensors(input, self._splits)
+            input_splits = (
+                input.dist_splits(self._splits) if input_split_tensors is None else []
+            )
+            splits_tensors = (
+                [_list_to_device(splits, device) for splits in input_splits]
+                if input_split_tensors is None
+                else list(input_split_tensors)
+            )
             if not input.variable_stride_per_key():
                 input_stride = input.stride()
                 splits_tensors.append(
-                    torch.tensor([input_stride] * self._pg.size(), device=device)
+                    _list_to_device([input_stride] * self._pg.size(), device)
                 )
                 # Log corrupted input stride before it enters the
                 # AllToAll pipeline.
@@ -548,7 +718,7 @@ class KJTAllToAllForward:
                     local_keys=local_keys,
                 )
 
-            return KJTSplitsAllToAllMeta(
+            meta = KJTSplitsAllToAllMeta(
                 pg=self._pg,
                 _input=input,
                 splits=self._splits,
@@ -560,3 +730,9 @@ class KJTAllToAllForward:
                 device=device,
                 stagger=self._stagger,
             )
+            # Set only on the device path: a torch package from before this field
+            # resolves the fallback above, so it never takes that path, and its
+            # `KJTSplitsAllToAllMeta` would reject the field as a keyword.
+            if input_split_tensors is not None:
+                meta.input_splits_are_tensors = True
+            return meta

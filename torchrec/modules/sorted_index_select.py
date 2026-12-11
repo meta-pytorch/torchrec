@@ -28,9 +28,35 @@ Design (chunk-split, sync-free):
 - Sync-free launch: grid is a host-known static upper bound on the work-item
   count; the real total is read on-device (nchoff[num_rows]) and excess programs
   early-exit. Each program binary-searches nchoff to find its row. No .item().
+
+Row-direct backward (opt-in, ``row_direct_backward=True``): the same sorted
+segment-reduce, restructured so that its index-only part is a separate step.
+- The sort, the segment and chunk offsets and an int32 item->row map (one
+  searchsorted over the chunk offsets, instead of a binary search in every
+  program) depend only on reverse_indices.
+- Each row is reduced in 512-entry chunks and written once, in the gradient
+  dtype: a row of one chunk stores its fp32 sum (an empty row stores zeros), and
+  the chunk sums of a longer (hot) row are added atomically into a small fp32
+  buffer that a second kernel casts into place. There is no [num_rows, D] fp32
+  buffer and no cast pass.
+- Native index_add_ is kept for low duplication only while both operands stay
+  below 2**31 elements, where ATen switches to 64-bit index math (about 2x slower
+  per row on MI350).
+- build_sorted_plan runs the index-only part ahead of time (e.g. in the forward,
+  while the embeddings are still in flight); given that plan, the backward only
+  launches the kernels that read the gradient.
+- GPU only: off GPU the backward is native index_add_ and there is no plan.
+
+The row-direct backward is an AMD (MI350) optimization. The native index_add_ it
+replaces is slow there in two ways: its bf16 atomic scatter serializes on
+repeated rows, and from 2**31 elements on its 64-bit index math (int64 divide and
+modulo, emulated on AMD) runs about 2x slower per row. Its thresholds (the
+low-duplication fallback, the 2**31 routing, 512-entry chunks) were tuned on
+MI350; their performance on NVIDIA GPUs is unmeasured. Correctness does not
+depend on the backend.
 """
 
-from typing import Callable, Optional
+from typing import Any, Callable, cast, List, NamedTuple, Optional
 
 import torch
 import triton  # @manual
@@ -325,15 +351,395 @@ def _gather_cast(embeddings, reverse_indices, output_dtype):
     return out
 
 
+# Row-direct backward: sorted entries per work item, and rows per vectorized load.
+_RD_CHUNK = 512
+_RD_BUF = 16
+# ATen's index_add_ switches to 64-bit index math once an operand reaches 2**31
+# elements, which is about 2x slower per row on MI350 (int64 divide and modulo are
+# emulated on AMD); the sorted path has no such cliff. Not measured on NVIDIA.
+_INDEX_ADD_32BIT_NUMEL = 1 << 31
+
+
+@triton.jit
+def _seg_chunk_row_direct(
+    g_ptr,  # grad_out in its original (unsorted) order, [N, D]
+    perm_ptr,  # [N] int64 sort permutation: sorted position i reads grad row perm[i]
+    off_ptr,  # [num_rows + 1] segment offsets in the sorted array
+    nchoff_ptr,  # [num_rows + 1] cumsum of max(chunks, 1) per row
+    item_row_ptr,  # [grid] int32 row of each program; num_rows means exit
+    out_ptr,  # [num_rows, D] in the grad_out dtype
+    hcum_ptr,  # [num_rows + 1] exclusive cumsum of the hot-row (> 1 chunk) flags
+    hot_ptr,  # [>= #hot rows, D] fp32 zeros for the hot rows' chunk sums
+    num_rows,
+    D,
+    CHUNK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BUF: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = tl.load(item_row_ptr + pid)
+    if row >= num_rows:  # exactly the programs with pid >= total
+        return
+    base = tl.load(nchoff_ptr + row)
+    nch_row = tl.load(nchoff_ptr + row + 1) - base
+    chunk = pid - base
+    rs = tl.load(off_ptr + row)
+    re = tl.load(off_ptr + row + 1)
+    seg_s = rs + chunk * CHUNK
+    seg_e = tl.minimum(seg_s + CHUNK, re)
+    col = tl.arange(0, BLOCK_D)
+    mask = col < D
+    bo = tl.arange(0, BUF)
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    nfull = seg_s + ((seg_e - seg_s) // BUF) * BUF
+    i = seg_s
+    # perm is read one block ahead so its load overlaps the row load it feeds.
+    pnext = tl.load(
+        perm_ptr + (seg_s + bo).to(tl.int64), mask=(seg_s + bo) < nfull, other=0
+    )
+    while i < nfull:
+        ridx = pnext.to(tl.int64)
+        pnext = tl.load(
+            perm_ptr + (i + BUF + bo).to(tl.int64),
+            mask=(i + BUF + bo) < nfull,
+            other=0,
+        )
+        blk = tl.load(
+            g_ptr + ridx[:, None] * D + col[None, :], mask=mask[None, :], other=0.0
+        ).to(tl.float32)
+        acc += tl.sum(blk, axis=0)
+        i += BUF
+    # seg_e - nfull < BUF: the whole tail is one masked block.
+    r = i + bo
+    rm = r < seg_e
+    p = tl.load(perm_ptr + r.to(tl.int64), mask=rm, other=0).to(tl.int64)
+    tail = tl.load(
+        g_ptr + p[:, None] * D + col[None, :],
+        mask=rm[:, None] & mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    acc += tl.sum(tail, axis=0)
+    oo = out_ptr + tl.cast(row, tl.int64) * D + col
+    if nch_row == 1:
+        # one chunk (or an empty row): single writer, no atomic
+        tl.store(oo, acc.to(out_ptr.dtype.element_ty), mask=mask)
+    else:
+        slot = tl.load(hcum_ptr + row)
+        tl.atomic_add(hot_ptr + slot * D + col, acc, mask=mask)
+
+
+@triton.jit
+def _seg_hot_rows(
+    hot_ptr,  # [>= #hot rows, D] fp32 hot-row sums from _seg_chunk_row_direct
+    hcum_ptr,  # [num_rows + 1] exclusive cumsum of hot-row flags
+    out_ptr,  # [num_rows, D] grad_out dtype
+    num_rows,
+    D,
+    BLOCK_D: tl.constexpr,
+):
+    slot = tl.program_id(0)
+    if slot >= tl.load(hcum_ptr + num_rows):
+        return
+    # binary search: the hot row of this slot is the largest r with hcum[r] <= slot
+    lo = 0
+    hi = num_rows
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        v = tl.load(hcum_ptr + mid)
+        if v <= slot:
+            lo = mid
+        else:
+            hi = mid
+    col = tl.arange(0, BLOCK_D)
+    mask = col < D
+    acc = tl.load(hot_ptr + slot.to(tl.int64) * D + col, mask=mask, other=0.0)
+    tl.store(
+        out_ptr + tl.cast(lo, tl.int64) * D + col,
+        acc.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+class _RowDirectPlan(NamedTuple):
+    """The index-only tensors of the row-direct backward for one reverse_indices."""
+
+    perm: torch.Tensor
+    off: torch.Tensor
+    nchoff: torch.Tensor
+    item_row: torch.Tensor
+    hcum: torch.Tensor
+    g_max: int
+    max_hot: int
+
+
+def _narrow_keys(idx: torch.Tensor, num_rows: int) -> torch.Tensor:
+    # Radix sort cost scales with key width. Narrowing keeps the key order, and the
+    # radix sort is stable, so the permutation (and the summation order it fixes)
+    # is that of the int64 keys.
+    if num_rows < 32767:
+        return idx.to(torch.int16)
+    if num_rows < 2**31 - 1:
+        return idx.to(torch.int32)
+    return idx
+
+
+def _on_gpu(t: torch.Tensor) -> bool:
+    """Whether the row-direct Triton kernels run on ``t``'s device."""
+    return t.is_cuda
+
+
+def _native_index_add_preferred(n: int, num_rows: int, dim: int) -> bool:
+    """Low duplication (dest is at least half the index count) and both operands
+    within ATen's 32-bit index math. Both limits were tuned on MI350."""
+    return num_rows * 2 >= n and max(n, num_rows) * dim < _INDEX_ADD_32BIT_NUMEL
+
+
+def _build_row_direct_plan(
+    reverse_indices: torch.Tensor, num_rows: int
+) -> _RowDirectPlan:
+    """The index-only part of the row-direct backward; host-known sizes only."""
+    dev = reverse_indices.device
+    n = reverse_indices.numel()
+    sorted_idx, perm = torch.sort(_narrow_keys(reverse_indices, num_rows))
+    off = torch.searchsorted(
+        sorted_idx, torch.arange(num_rows + 1, device=dev, dtype=sorted_idx.dtype)
+    ).to(torch.int64)
+    del sorted_idx
+    counts = off[1:] - off[:-1]
+    nch = (counts + _RD_CHUNK - 1) // _RD_CHUNK
+    # An empty row also gets one work item, which stores its zeros.
+    nch_rd = nch.clamp(min=1)
+    hcum = torch.cat([nch.new_zeros(1), (nch_rd > 1).cumsum(0)])
+    nchoff = torch.cat([nch.new_zeros(1), nch_rd.cumsum(0)])
+    # Static bound on the work items: sum(max(nch, 1)) <= num_rows + n // CHUNK.
+    g_max = num_rows + n // _RD_CHUNK + 1
+    # nchoff[0] == 0 <= pid, so the count of nchoff[1:] entries <= pid is the row
+    # r with nchoff[r] <= pid < nchoff[r + 1], and num_rows for every pid >= total.
+    pids = torch.arange(g_max, device=dev, dtype=nchoff.dtype)
+    item_row = torch.searchsorted(nchoff[1:], pids, right=True, out_int32=True)
+    return _RowDirectPlan(
+        perm=perm,
+        off=off,
+        nchoff=nchoff,
+        item_row=item_row,
+        hcum=hcum,
+        g_max=g_max,
+        # A hot row has more than CHUNK entries.
+        max_hot=min(num_rows, n // (_RD_CHUNK + 1)),
+    )
+
+
+def _row_direct_reduce(
+    grad_out: torch.Tensor,
+    plan: _RowDirectPlan,
+    num_rows: int,
+    hot: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The gradient-reading launches of the row-direct backward on ``plan``.
+    ``hot`` is a zeroed [max(max_hot, 1), D] fp32 buffer, or None to allocate it."""
+    D = grad_out.shape[1]
+    dev = grad_out.device
+    if hot is None:
+        hot = torch.zeros(max(plan.max_hot, 1), D, dtype=torch.float32, device=dev)
+    out = torch.empty(num_rows, D, dtype=grad_out.dtype, device=dev)
+    block_d = triton.next_power_of_2(D)
+    _seg_chunk_row_direct[(plan.g_max,)](
+        grad_out,
+        plan.perm,
+        plan.off,
+        plan.nchoff,
+        plan.item_row,
+        out,
+        plan.hcum,
+        hot,
+        num_rows,
+        D,
+        CHUNK=_RD_CHUNK,
+        BLOCK_D=block_d,
+        BUF=_RD_BUF,
+        num_warps=_NUM_WARPS,
+        num_stages=_NUM_STAGES,
+    )
+    if plan.max_hot > 0:
+        _seg_hot_rows[(plan.max_hot,)](
+            hot,
+            plan.hcum,
+            out,
+            num_rows,
+            D,
+            BLOCK_D=block_d,
+            num_warps=_NUM_WARPS,
+            num_stages=_NUM_STAGES,
+        )
+    return out
+
+
+def _plan_stream(device: torch.device) -> Optional[torch.cuda.Stream]:
+    """The current stream of a CUDA ``device``; None for other devices."""
+    return torch.cuda.current_stream(device) if device.type == "cuda" else None
+
+
+class SortedSegPlan:
+    """The index-only part of the row-direct backward of
+    ``sorted_index_select(embeddings, idx, row_direct_backward=True)`` for
+    ``num_rows`` embedding rows of width ``dim``, from build_sorted_plan.
+
+    ``hot`` is the zeroed fp32 hot-row buffer; the first backward takes it and
+    any later one allocates its own. ``stream`` is the CUDA stream that may read
+    the tensors (None off CUDA): the one that built them, until
+    for_current_stream orders another one after the build. ``ready`` is the
+    event record_sorted_plans_ready recorded after the build, or None.
+    """
+
+    def __init__(
+        self,
+        idx: torch.Tensor,
+        num_rows: int,
+        dim: int,
+        plan: _RowDirectPlan,
+        hot: torch.Tensor,
+    ) -> None:
+        self.idx = idx
+        self.idx_version: int = idx._version
+        self.num_rows = num_rows
+        self.dim = dim
+        self.plan = plan
+        self.hot: Optional[torch.Tensor] = hot
+        self.stream: Optional[torch.cuda.Stream] = _plan_stream(idx.device)
+        self.ready: Optional[torch.cuda.Event] = None
+
+    def take_hot(self) -> Optional[torch.Tensor]:
+        hot, self.hot = self.hot, None
+        return hot
+
+    def fits(self, idx: torch.Tensor, grad_rows: int, num_rows: int, dim: int) -> bool:
+        """Whether this plan was built from ``idx``, unmodified since, for a
+        backward with these sizes."""
+        p = self.idx
+        return (
+            self.num_rows == num_rows
+            and self.dim == dim
+            and grad_rows == idx.numel()
+            and idx._version == self.idx_version
+            and (idx.dtype, idx.device, idx.shape, idx.stride(), idx.data_ptr())
+            == (p.dtype, p.device, p.shape, p.stride(), p.data_ptr())
+        )
+
+    def for_current_stream(self) -> Optional["SortedSegPlan"]:
+        """This plan if the current stream may read it, else None.
+
+        It may if it is ``stream``, or once it waits for ``ready`` (a stream
+        wait, no host sync); it then also holds the tensors for the caching
+        allocator and becomes ``stream``.
+        """
+        cur = _plan_stream(self.idx.device)
+        if cur is None or cur == self.stream:
+            return self
+        if self.ready is None:
+            return None
+        cur.wait_event(self.ready)
+        plan = self.plan
+        for t in (plan.perm, plan.off, plan.nchoff, plan.item_row, plan.hcum, self.hot):
+            if t is not None:
+                t.record_stream(cur)
+        self.stream = cur
+        return self
+
+
+def build_sorted_plan(
+    reverse_indices: torch.Tensor, num_rows: int, dim: int
+) -> Optional[SortedSegPlan]:
+    """The SortedSegPlan of the row-direct backward for 1-D ``reverse_indices``
+    into ``num_rows`` embedding rows of width ``dim``: the same tensors that
+    backward computes from these indices, so the gradient is unchanged. None
+    where that backward does not sort (it uses native index_add_)."""
+    if not _on_gpu(reverse_indices) or _native_index_add_preferred(
+        reverse_indices.numel(), num_rows, dim
+    ):
+        return None
+    plan = _build_row_direct_plan(reverse_indices, num_rows)
+    hot = torch.zeros(
+        max(plan.max_hot, 1), dim, dtype=torch.float32, device=reverse_indices.device
+    )
+    return SortedSegPlan(reverse_indices, num_rows, dim, plan, hot)
+
+
+def record_sorted_plans_ready(plans: List[Optional[SortedSegPlan]]) -> None:
+    """Records one event on the current stream, which built ``plans``, for
+    for_current_stream on another stream to wait for. Not under graph capture:
+    such plans are only used on their build stream."""
+    built = [p for p in plans if p is not None and p.stream is not None]
+    if not built or torch.cuda.is_current_stream_capturing():
+        return
+    stream = _plan_stream(built[0].idx.device)
+    assert stream is not None
+    ready = cast(torch.cuda.Event, stream.record_event())
+    for p in built:
+        p.ready = ready
+
+
+def _attach_seg_plan(out: torch.Tensor, plan: SortedSegPlan) -> None:
+    """Gives ``plan`` to the backward of the _SortedIndexSelect call that
+    returned ``out``: a custom autograd Function's ctx is its output's grad_fn.
+    Dropped when ``out`` was not recorded for backward."""
+    if torch.compiler.is_compiling():
+        return
+    node: Any = out.grad_fn
+    if getattr(node, "_forward_cls", None) is _SortedIndexSelect:
+        node.seg_plan = plan
+
+
+def _take_seg_plan(ctx: Any) -> Optional[SortedSegPlan]:
+    """The plan _attach_seg_plan gave this backward, once."""
+    plan = getattr(ctx, "seg_plan", None)
+    if plan is not None:
+        ctx.seg_plan = None
+    return plan
+
+
+def _row_direct_backward(
+    grad_out: torch.Tensor,
+    reverse_indices: torch.Tensor,
+    num_rows: int,
+    seg_plan: Optional[SortedSegPlan] = None,
+) -> torch.Tensor:
+    """grad wrt embeddings for out = embeddings.index_select(0, reverse_indices),
+    in the grad_out dtype; see the module docstring. Sync-free. A ``seg_plan``
+    that does not fit these indices or this stream is ignored."""
+    grad_out = grad_out.contiguous()
+    N, D = grad_out.shape
+    if seg_plan is not None and seg_plan.fits(reverse_indices, N, num_rows, D):
+        seg_plan = seg_plan.for_current_stream()
+        if seg_plan is not None:
+            return _row_direct_reduce(
+                grad_out, seg_plan.plan, num_rows, seg_plan.take_hot()
+            )
+    if not _on_gpu(grad_out) or _native_index_add_preferred(
+        reverse_indices.numel(), num_rows, D
+    ):
+        out = torch.zeros(num_rows, D, dtype=grad_out.dtype, device=grad_out.device)
+        out.index_add_(0, reverse_indices, grad_out)
+        return out
+    plan = _build_row_direct_plan(reverse_indices, num_rows)
+    return _row_direct_reduce(grad_out, plan, num_rows)
+
+
 class _SortedIndexSelect(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, embeddings, reverse_indices, force_sorted, output_dtype, atomic_free
+        ctx,
+        embeddings,
+        reverse_indices,
+        force_sorted,
+        output_dtype,
+        atomic_free,
+        row_direct_backward,
     ):
         ctx.save_for_backward(reverse_indices)
         ctx.num_rows = embeddings.shape[0]
         ctx.force_sorted = force_sorted
         ctx.atomic_free = atomic_free
+        ctx.row_direct_backward = row_direct_backward
         ctx.embeddings_dtype = embeddings.dtype
         _stage("fwd", reverse_indices.numel())
         if output_dtype is None or output_dtype == embeddings.dtype:
@@ -347,15 +753,20 @@ class _SortedIndexSelect(torch.autograd.Function):
     # pyrefly: ignore[bad-override]
     def backward(ctx, grad_out):
         (reverse_indices,) = ctx.saved_tensors
-        grad_emb = _sorted_segment_reduce_backward(
-            grad_out,
-            reverse_indices,
-            ctx.num_rows,
-            ctx.force_sorted,
-            ctx.embeddings_dtype,
-            ctx.atomic_free,
-        )
-        return grad_emb, None, None, None, None
+        if ctx.row_direct_backward:
+            grad_emb = _row_direct_backward(
+                grad_out, reverse_indices, ctx.num_rows, _take_seg_plan(ctx)
+            )
+        else:
+            grad_emb = _sorted_segment_reduce_backward(
+                grad_out,
+                reverse_indices,
+                ctx.num_rows,
+                ctx.force_sorted,
+                ctx.embeddings_dtype,
+                ctx.atomic_free,
+            )
+        return grad_emb, None, None, None, None, None
 
 
 def sorted_index_select(
@@ -364,6 +775,8 @@ def sorted_index_select(
     force_sorted=False,
     output_dtype=None,
     atomic_free=False,
+    row_direct_backward: bool = False,
+    seg_plan: Optional[SortedSegPlan] = None,
 ):
     """Drop-in for ``embeddings.index_select(0, reverse_indices)`` with a fast,
     fp32, sync-free sorted (chunk-split) backward. Training only.
@@ -381,16 +794,44 @@ def sorted_index_select(
 
     ``atomic_free`` (GPU) always takes the sorted reduce and sums hot rows' chunks in
     a second kernel instead of with atomics: no atomics in the reduce kernels,
-    deterministic sums."""
-    return _SortedIndexSelect.apply(
-        embeddings, reverse_indices, force_sorted, output_dtype, atomic_free
+    deterministic sums.
+
+    ``row_direct_backward`` selects the row-direct backward (see the module
+    docstring) instead of the default one: an AMD (MI350) optimization, GPU only
+    (off GPU it is native index_add_). It cannot be combined with
+    ``force_sorted``, ``atomic_free`` or an ``output_dtype`` other than
+    ``embeddings``' dtype. ``seg_plan``, from build_sorted_plan on these
+    reverse_indices, gives that backward its index-only part; the default
+    backward does not use it."""
+    if row_direct_backward and (
+        force_sorted
+        or atomic_free
+        or (output_dtype is not None and output_dtype != embeddings.dtype)
+    ):
+        raise ValueError(
+            "row_direct_backward cannot be combined with force_sorted, atomic_free "
+            "or a different output_dtype"
+        )
+    out = _SortedIndexSelect.apply(
+        embeddings,
+        reverse_indices,
+        force_sorted,
+        output_dtype,
+        atomic_free,
+        row_direct_backward,
     )
+    if seg_plan is not None and row_direct_backward:
+        _attach_seg_plan(out, seg_plan)
+    return out
 
 
-def maybe_sorted_index_select(embeddings, indices, use_sorted: bool):
+def maybe_sorted_index_select(
+    embeddings, indices, use_sorted: bool, row_direct_backward: bool = False
+):
     """sorted_index_select when ``use_sorted`` is True, else the plain
     index_select(0) fallback. The caller decides (e.g. from its own config or
-    env); this module reads no global/env state itself.
+    env); this module reads no global/env state itself. ``row_direct_backward``
+    is passed to sorted_index_select.
 
     Bypassed under torch.jit.script (publish/inference lowering): the custom
     autograd.Function and its triton kernel are not TorchScript-compilable, and
@@ -399,5 +840,7 @@ def maybe_sorted_index_select(embeddings, indices, use_sorted: bool):
     if torch.jit.is_scripting():
         return embeddings.index_select(0, indices)
     if use_sorted:
-        return sorted_index_select(embeddings, indices)
+        return sorted_index_select(
+            embeddings, indices, row_direct_backward=row_direct_backward
+        )
     return embeddings.index_select(0, indices)
