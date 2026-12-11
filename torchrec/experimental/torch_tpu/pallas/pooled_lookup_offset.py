@@ -425,7 +425,9 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
     """
     NUMB_BAGS_PER_ITERATION = 64
     LANE_SIZE = 16
-    IDS_PER_FETCH = 64  # How many embedding rows to fetch into each buffer
+    IDS_PER_FETCH = (
+        256 if emb_dim <= 128 else (128 if emb_dim <= 256 else 64)
+    )  # How many embedding rows to fetch into each buffer (keeps buf_vmem <= 256 KiB)
     TILE = 8
     assert NUMB_BAGS_PER_ITERATION % TILE == 0
     assert IDS_PER_FETCH % TILE == 0
@@ -639,6 +641,13 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                 )
 
                 # 2. Convert indices to be global across tables
+                first_row_off = _load(group_row_offsets, 0)
+                all_same_table = jnp.bool_(True)
+                for _i in range(0, NUMB_BAGS_PER_ITERATION, LANE_SIZE):
+                    all_same_table = all_same_table & jnp.all(
+                        group_row_offsets[pl.ds(_i, LANE_SIZE)] == first_row_off
+                    )
+
                 # Go through each lane_size of IDS_PER_FETCH
                 @pl.loop(0, IDS_PER_FETCH, step=LANE_SIZE, unroll=True)
                 def _create_global_indices(i_lane, indices_vmem=indices_vmem):
@@ -646,42 +655,57 @@ def run_sc_pooled_lookup_batch_parallel(  # noqa: C901
                     positions = base + jnp.arange(LANE_SIZE) + i_lane
                     valid = (positions >= group_start) & (positions < group_end)
 
-                    # `per_id_offsets` is where the global offsets are stored
-                    indices_offsets = jnp.zeros(
-                        (LANE_SIZE,), dtype=group_row_offsets.dtype
-                    )
-
-                    # Bags can cross boundaries of indices, e.g. [i_0, i_1, i_2] can be 2/3 bags
-                    @pl.loop(0, num_group_bags, init_carry=indices_offsets)
-                    def _bag_offsets(i_bag, indices_offsets):
-                        is_part_of_this_bag = (
-                            positions >= _load(group_offsets, i_bag)
-                        ) & (positions < _load(group_offsets, i_bag + 1))
-
-                        # Update the indices of this bag
-                        return jnp.where(
-                            is_part_of_this_bag,
-                            _load(group_row_offsets, i_bag),
-                            indices_offsets,
+                    @pl.when(all_same_table)
+                    def _same_table():
+                        indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] = jnp.where(
+                            valid,
+                            indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)]
+                            + first_row_off,
+                            -1,
                         )
 
-                    # Figure out which indices are part of which table/feature
-                    indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] = jnp.where(
-                        valid,
-                        indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] + _bag_offsets,
-                        0,
-                    )
+                    @pl.when(~all_same_table)
+                    def _multi_table():
+                        # `per_id_offsets` is where the global offsets are stored
+                        indices_offsets = jnp.zeros(
+                            (LANE_SIZE,), dtype=group_row_offsets.dtype
+                        )
+
+                        # Bags can cross boundaries of indices, e.g. [i_0, i_1, i_2] can be 2/3 bags
+                        @pl.loop(0, num_group_bags, init_carry=indices_offsets)
+                        def _bag_offsets(i_bag, indices_offsets):
+                            is_part_of_this_bag = (
+                                positions >= _load(group_offsets, i_bag)
+                            ) & (positions < _load(group_offsets, i_bag + 1))
+
+                            # Update the indices of this bag
+                            return jnp.where(
+                                is_part_of_this_bag,
+                                _load(group_row_offsets, i_bag),
+                                indices_offsets,
+                            )
+
+                        # Figure out which indices are part of which table/feature
+                        indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] = jnp.where(
+                            valid,
+                            indices_vmem[slot, pl.ds(i_lane, LANE_SIZE)] + _bag_offsets,
+                            -1,
+                        )
 
                 # 3. Grab the `IDS_PER_FETCH` embeddings rows from global indices
                 pltpu.make_async_copy(
-                    weights_hbm.at[plsc.Indices(indices_vmem.at[slot])],
+                    weights_hbm.at[
+                        plsc.Indices(indices_vmem.at[slot], ignored_value=-1)
+                    ],
                     buf_vmem.at[slot],
                     sem.at[slot],
                 ).start()
 
             def _wait_for_embeddings(slot):
                 pltpu.make_async_copy(
-                    weights_hbm.at[plsc.Indices(indices_vmem.at[slot])],
+                    weights_hbm.at[
+                        plsc.Indices(indices_vmem.at[slot], ignored_value=-1)
+                    ],
                     buf_vmem.at[slot],
                     sem.at[slot],
                 ).wait()
