@@ -352,6 +352,31 @@ class HardwarePerfConfigTest(unittest.TestCase):
         )
         self.assertEqual(bw, 900.0)
 
+    def test_triton_uvm_lookup_bw_split(self) -> None:
+        """Test the split is off by default and yields to Triton UVM overrides."""
+
+        class FusedBWConfig(HardwarePerfConfig):
+            kernel_device_bandwidths = {("cuda", "fused"): 1000.0}
+
+        class SplitConfig(FusedBWConfig):
+            split_triton_uvm_lookup_bw = True
+
+        class SplitTritonOverrideConfig(SplitConfig):
+            kernel_device_bandwidths = {("cuda", "triton_uvm"): 50.0}
+
+        def bandwidths(
+            config: HardwarePerfConfig,
+        ) -> tuple[float | None, float | None]:
+            kernel = EmbeddingComputeKernel.TRITON_UVM.value
+            return (
+                config.get_device_bw("cuda", kernel, 900.0, 100.0, 50.0, 200.0),
+                config.get_lookup_bw("cuda", kernel, 900.0, 100.0, 200.0),
+            )
+
+        self.assertEqual(bandwidths(FusedBWConfig()), (20.0, None))
+        self.assertEqual(bandwidths(SplitConfig()), (1000.0, 20.0))
+        self.assertEqual(bandwidths(SplitTritonOverrideConfig()), (50.0, None))
+
     def test_get_device_bw_invalid_kernel_raises(self) -> None:
         """Test get_device_bw raises for invalid compute kernel."""
         config = HardwarePerfConfig()
