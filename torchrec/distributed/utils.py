@@ -359,6 +359,18 @@ def get_device_type() -> str:
     return device_type
 
 
+def get_device_hbm_cap(device: Union[str, torch.device]) -> Optional[int]:
+    """
+    Memory capacity in bytes of a CUDA device, used as the planner's HBM capacity
+    when no topology is given. Returns None for other devices or when CUDA is not
+    available, so the planner keeps its default HBM_CAP.
+    """
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(device).total_memory
+
+
 def get_class_name(obj: object) -> str:
     if obj is None:
         return "None"

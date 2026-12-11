@@ -42,6 +42,7 @@ from torchrec.distributed.utils import (
     convert_to_fbgemm_types,
     EmbeddingQuantizationUtils,
     get_bucket_metadata_from_shard_metadata,
+    get_device_hbm_cap,
     get_unsharded_module_names,
     merge_fused_params,
     weights_bytes_in_emb_kernel,
@@ -100,6 +101,22 @@ class UtilsTest(unittest.TestCase):
             sorted(["_dmp_wrapped_module.over", "_dmp_wrapped_module.dense"]),
         )
         dist.destroy_process_group()
+
+
+class GetDeviceHbmCapTest(unittest.TestCase):
+    def test_cpu(self) -> None:
+        self.assertIsNone(get_device_hbm_cap("cpu"))
+
+    @patch("torch.cuda.is_available", return_value=False)
+    def test_cuda_unavailable(self, _is_available: Mock) -> None:
+        self.assertIsNone(get_device_hbm_cap("cuda"))
+
+    @patch("torch.cuda.get_device_properties")
+    @patch("torch.cuda.is_available", return_value=True)
+    def test_cuda(self, _is_available: Mock, get_device_properties: Mock) -> None:
+        get_device_properties.return_value = Mock(total_memory=141 << 30)
+        self.assertEqual(get_device_hbm_cap(torch.device("cuda", 1)), 141 << 30)
+        get_device_properties.assert_called_once_with(torch.device("cuda", 1))
 
 
 class EmbeddingQuantizationUtilsTest(unittest.TestCase):

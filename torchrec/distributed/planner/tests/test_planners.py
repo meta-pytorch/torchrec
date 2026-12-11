@@ -300,6 +300,29 @@ class TestNoPlanDiagnostic(unittest.TestCase):
         )
 
 
+class TestDefaultTopology(unittest.TestCase):
+    """Without a topology, the planner uses the memory of the CUDA device as
+    the HBM capacity instead of the 32 GB HBM_CAP default."""
+
+    @patch("torch.cuda.get_device_properties")
+    @patch("torch.cuda.is_available", return_value=True)
+    @patch("torchrec.distributed.planner.planners.get_device_type", return_value="cuda")
+    @patch("torch.distributed.get_world_size", return_value=2)
+    def test_hbm_cap_from_cuda_device(
+        self,
+        _get_world_size: MagicMock,
+        _get_device_type: MagicMock,
+        _is_available: MagicMock,
+        get_device_properties: MagicMock,
+    ) -> None:
+        get_device_properties.return_value = MagicMock(total_memory=141 << 30)
+        planner = EmbeddingShardingPlanner()
+        self.assertEqual(
+            [device.storage.hbm for device in planner._topology.devices],
+            [141 << 30, 141 << 30],
+        )
+
+
 class TestEmbeddingShardingPlannerWithConstraints(unittest.TestCase):
     def setUp(self) -> None:
         compute_device = "cuda"
