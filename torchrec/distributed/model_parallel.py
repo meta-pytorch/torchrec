@@ -76,6 +76,7 @@ from torchrec.distributed.utils import (
     append_prefix,
     copy_to_device,
     filter_state_dict,
+    get_device_hbm_cap,
     init_data_parallel_state,
     sharded_model_copy,
 )
@@ -517,6 +518,7 @@ class DistributedModelParallel(nn.Module, FusedOptimizerModule):
                     local_world_size=get_local_size(self._env.world_size),
                     world_size=self._env.world_size,
                     compute_device=self.device.type,
+                    hbm_cap=get_device_hbm_cap(self.device),
                     pod_size=get_topology_domain_multiple(),
                 )
             )
