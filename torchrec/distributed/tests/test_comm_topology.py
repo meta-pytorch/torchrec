@@ -30,6 +30,135 @@ from torchrec.distributed.types import ShardingEnv2D
 
 
 class LocalTopologyTest(unittest.TestCase):
+    def test_slurm_process_group_membership(self) -> None:
+        for distribution, layout, world, rank, local_id, intra_ranks, cross_ranks in (
+            ("block:cyclic", "2(x4)", 8, 5, "1", [4, 5], [1, 3, 5, 7]),
+            # Cyclic placement cannot use contiguous intra-node rank ranges.
+            # Preserve the existing fallback groups for this four-worker world.
+            ("cyclic:block", "2(x2)", 4, 1, "0", [0, 1, 2, 3], [1]),
+        ):
+            env = {
+                "TORCHREC_USE_SLURM_TOPOLOGY": "1",
+                "SLURM_DISTRIBUTION": distribution,
+                "SLURM_STEP_TASKS_PER_NODE": layout,
+                "SLURM_LOCALID": local_id,
+            }
+            options = FakeProcessGroup.Options()
+            options.simulate_uniform_ranks = True
+            with (
+                self.subTest(distribution=distribution),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(torchrec_comm, "_INTRA_PG", None),
+                patch.object(torchrec_comm, "_CROSS_PG", None),
+                patch(
+                    "torch.distributed.distributed_c10d.set_pytorch_distributed_envs_from_justknobs"
+                ),
+            ):
+                dist.init_process_group(
+                    backend="fake", rank=rank, world_size=world, pg_options=options
+                )
+                try:
+                    intra, cross = intra_and_cross_node_pg()
+                    assert intra is not None and cross is not None
+                    self.assertEqual(dist.get_process_group_ranks(intra), intra_ranks)
+                    self.assertEqual(dist.get_process_group_ranks(cross), cross_ranks)
+                    self.assertEqual(get_local_size(), len(intra_ranks))
+                    self.assertEqual(get_local_rank(), intra_ranks.index(rank))
+                finally:
+                    dist.destroy_process_group()
+
+    def test_inherited_slurm_step_with_same_worker_count(self) -> None:
+        # Two colocated workers inherit the first task's environment.
+        env = {
+            "SLURM_DISTRIBUTION": "block",
+            "SLURM_STEP_TASKS_PER_NODE": "1(x2)",
+            "SLURM_PROCID": "0",
+            "SLURM_LOCALID": "0",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            for rank in range(2):
+                with self.subTest(rank=rank):
+                    self.assertEqual(get_local_size(2), 2)
+                    self.assertEqual(get_local_rank(2, rank), rank)
+
+    def test_invalid_slurm_local_id(self) -> None:
+        for local_id in ("", "x", "-1", "2"):
+            env = {
+                "TORCHREC_USE_SLURM_TOPOLOGY": "1",
+                "SLURM_DISTRIBUTION": "block",
+                "SLURM_STEP_TASKS_PER_NODE": "2(x4)",
+                "SLURM_LOCALID": local_id,
+            }
+            with (
+                self.subTest(local_id=local_id),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertEqual(get_local_rank(8, rank=5), 1)
+
+    def test_uniform_slurm_step(self) -> None:
+        for layout, world_size, distribution in (
+            ("2", 2, "block"),
+            ("2(x4)", 8, "block"),
+            ("2(x4)", 8, "block,pack"),
+        ):
+            env = {
+                "TORCHREC_USE_SLURM_TOPOLOGY": "1",
+                "SLURM_DISTRIBUTION": distribution,
+                "SLURM_STEP_TASKS_PER_NODE": layout,
+                "SLURM_LOCALID": "1",
+            }
+            with (
+                self.subTest(layout=layout, distribution=distribution),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertEqual(get_local_size(world_size), 2)
+                self.assertEqual(get_local_rank(world_size), 1)
+
+    def test_launcher_precedence_inside_slurm(self) -> None:
+        env = {
+            "TORCHREC_USE_SLURM_TOPOLOGY": "1",
+            "SLURM_DISTRIBUTION": "block",
+            "SLURM_LOCALID": "0",
+        }
+        for size_key, rank_key in (
+            ("LOCAL_WORLD_SIZE", "LOCAL_RANK"),
+            ("MPI_LOCALNRANKS", "MPI_LOCALRANKID"),
+            ("OMPI_COMM_WORLD_LOCAL_SIZE", "OMPI_COMM_WORLD_LOCAL_RANK"),
+            ("MV2_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_RANK"),
+        ):
+            for layout in ("1(x2)", "2(x4)", "4(x2)"):
+                launcher = {
+                    size_key: "4",
+                    rank_key: "3",
+                    "SLURM_STEP_TASKS_PER_NODE": layout,
+                }
+                with (
+                    self.subTest(launcher=size_key, layout=layout),
+                    patch.dict(os.environ, {**env, **launcher}, clear=True),
+                ):
+                    self.assertEqual(get_local_size(8), 4)
+                    self.assertEqual(get_local_rank(8), 3)
+
+    def test_slurm_step_outside_worker_topology(self) -> None:
+        for layout, world_size, distribution, size in (
+            ("2,4", 6, "block", 6),
+            ("1(x2)", 8, "block", 8),
+            ("2(x8)", 16, "", 8),
+            ("2(x8)", 16, "arbitrary", 8),
+        ):
+            env = {
+                "TORCHREC_USE_SLURM_TOPOLOGY": "1",
+                "SLURM_DISTRIBUTION": distribution,
+                "SLURM_STEP_TASKS_PER_NODE": layout,
+                "SLURM_LOCALID": "0",
+            }
+            with (
+                self.subTest(layout=layout, distribution=distribution),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                self.assertEqual(get_local_size(world_size), size)
+                self.assertEqual(get_local_rank(world_size, rank=2), 2)
+
     def test_override_applies_to_model_topology_without_changing_environment(
         self,
     ) -> None:
