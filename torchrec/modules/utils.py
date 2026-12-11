@@ -10,7 +10,7 @@
 import copy
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING, Union
 
 import torch
 from torch import Tensor
@@ -18,6 +18,9 @@ from torch.profiler import record_function
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
 from torchrec.streamable import Multistreamable
 from torchrec.types import CacheMixin
+
+if TYPE_CHECKING:
+    from torchrec.modules.sorted_index_select import SortedSegPlan
 
 torch.fx.wrap("len")
 
@@ -315,11 +318,17 @@ def construct_jagged_tensors(
     use_gather_select: bool = False,
     use_sorted_select: bool = False,
     use_lean_gather_backward: bool = False,
+    use_row_direct_sorted_backward: bool = False,
+    seg_plan: Optional["SortedSegPlan"] = None,
 ) -> Dict[str, JaggedTensor]:
     """Construct feature tensors, optionally expanding deduplicated embeddings.
 
     When both selection flags are enabled, gather handles index counts up to
     twice the input row count; larger expansions use sorted selection.
+    ``use_row_direct_sorted_backward`` gives the sorted selection its row-direct
+    backward (``sorted_index_select(..., row_direct_backward=True)``), and
+    ``seg_plan`` (from ``build_sorted_plan`` on ``reverse_indices``) its index-only
+    part.
     """
     with record_function("## construct_jagged_tensors ##"):
         if original_features is not None:
@@ -336,7 +345,12 @@ def construct_jagged_tensors(
                 # EmbeddingCollection config); torchrec reads no env/global state.
                 from torchrec.modules.sorted_index_select import sorted_index_select
 
-                embeddings = sorted_index_select(embeddings, reverse_indices)
+                embeddings = sorted_index_select(
+                    embeddings,
+                    reverse_indices,
+                    row_direct_backward=use_row_direct_sorted_backward,
+                    seg_plan=seg_plan,
+                )
             elif use_gather_select:
                 # gather has better backward performance than index_select in many cases
                 expanded_indices = reverse_indices.unsqueeze(1).expand(
