@@ -61,6 +61,7 @@ class GradientClippingOptimizer(OptimizerWrapper):
             Dict[torch.nn.Parameter, List[dist.ProcessGroup]]
         ] = None,
         track_grad_norm: bool = False,
+        fast_grad_clip: bool = False,
     ) -> None:
         super().__init__(optimizer)
         self._clipping = clipping
@@ -70,6 +71,7 @@ class GradientClippingOptimizer(OptimizerWrapper):
         self._enable_global_grad_clip = enable_global_grad_clip
         self._step_num = 0
         self._track_grad_norm = track_grad_norm
+        self._fast_grad_clip: bool = fast_grad_clip
         self._last_total_grad_norm: Optional[torch.Tensor] = None
         self._step_grad_scale = 1.0
 
@@ -107,6 +109,10 @@ class GradientClippingOptimizer(OptimizerWrapper):
                 raise NotImplementedError(
                     "clip_grad_value_ for sharded parameters is not supported yet"
                 )
+
+    def set_fast_grad_clip(self, enabled: bool) -> None:
+        """Opt into (or out of) base-buffer coalescing and async multi-PG norm reduction."""
+        self._fast_grad_clip = enabled
 
     def set_step_grad_scale(self, scale: float) -> None:
         """Scale the gradients by ``scale`` in the next ``step()``, inside the clip multiply.
@@ -240,23 +246,40 @@ class GradientClippingOptimizer(OptimizerWrapper):
         """Computes the total gradient norm across all parameters without clipping.
 
         Returns the total norm and the flat list of gradient tensors."""
-        sharded_grads = {
-            pgs: _get_grads(dist_params)
-            for pgs, dist_params in self._sharded_params.items()
-        }
-        replicate_grads = _get_grads(self._replicate_params)
+        fast_clip = getattr(self, "_fast_grad_clip", False)
+        if fast_clip:
+            sharded_grads = {
+                pgs: _coalesce_contiguous_base_tensors(_get_grads_fast(dist_params))
+                for pgs, dist_params in self._sharded_params.items()
+            }
+            replicate_grads = _coalesce_contiguous_base_tensors(
+                _get_grads_fast(self._replicate_params)
+            )
+        else:
+            sharded_grads = {
+                pgs: _get_grads(dist_params)
+                for pgs, dist_params in self._sharded_params.items()
+            }
+            replicate_grads = _get_grads(self._replicate_params)
 
         all_grads = []
         for grads in sharded_grads.values():
             all_grads.extend(grads)
         all_grads.extend(replicate_grads)
 
-        total_norm = _compute_total_norm(
-            replicate_grads=replicate_grads,
-            sharded_grads=sharded_grads,
-            norm_type=self._norm_type,
-            max_grad_norm=self._max_gradient,
-        )
+        if fast_clip:
+            total_norm = _compute_total_norm_fast(
+                replicate_grads=replicate_grads,
+                sharded_grads=sharded_grads,
+                norm_type=self._norm_type,
+            )
+        else:
+            total_norm = _compute_total_norm(
+                replicate_grads=replicate_grads,
+                sharded_grads=sharded_grads,
+                norm_type=self._norm_type,
+                max_grad_norm=self._max_gradient,
+            )
         return total_norm, all_grads
 
     def _clip_and_scale_replicate(
@@ -371,22 +394,15 @@ def _compute_total_norm(
     return total_grad_norm
 
 
-def _batch_cal_norm(
+def _local_norm_power(
     grad_list: List[torch.Tensor],
-    max_norm: float,
-    norm_type: float = 2.0,
-    process_groups: Optional[Tuple[dist.ProcessGroup]] = None,
-) -> torch.Tensor:
-    """Helper function that calculates the p-th power of the norm of a list of gradients in batches.
-    If process_groups are passed in, the norm will be aggregated across all ranks in the process group.
-    """
-    # Filter out any empty tensors for infinity norm.
-    # This is necessary because torch._foreach_norm cannot compute infinity norm on empty tensors.
+    norm_type: float,
+) -> Optional[torch.Tensor]:
+    """Compute local p-th power (or max for inf-norm) of a gradient list."""
     if norm_type == torch.inf:
         grad_list = [g for g in grad_list if g.numel() > 0]
         if len(grad_list) == 0:
-            return torch.tensor(float("-inf"))
-
+            return None
     global use_64bit_grad_norm
     if use_64bit_grad_norm:
         grad_norms = torch.linalg.vector_norm(
@@ -398,21 +414,193 @@ def _batch_cal_norm(
             torch.stack(torch._foreach_norm(grad_list, norm_type)),
             norm_type,
         )
-
-    if norm_type == torch.inf:
-        if process_groups is not None:
-            for pg in process_groups:
-                dist.all_reduce(grad_norms, op=dist.ReduceOp.MAX, group=pg)
-    else:
+    if norm_type != torch.inf:
         grad_norms = grad_norms**norm_type
-        if process_groups is not None:
-            for pg in process_groups:
-                dist.all_reduce(grad_norms, group=pg)
+    return grad_norms
+
+
+def _batch_cal_norm(
+    grad_list: List[torch.Tensor],
+    max_norm: float,
+    norm_type: float = 2.0,
+    process_groups: Optional[Tuple[dist.ProcessGroup]] = None,
+) -> torch.Tensor:
+    """Helper function that calculates the p-th power of the norm of a list of gradients in batches.
+    If process_groups are passed in, the norm will be aggregated across all ranks in the process group.
+    """
+    grad_norms = _local_norm_power(grad_list, norm_type)
+    if grad_norms is None:
+        return torch.tensor(float("-inf"))
+
+    reduce_op = dist.ReduceOp.MAX if norm_type == torch.inf else dist.ReduceOp.SUM
+    if process_groups is not None:
+        for pg in process_groups:
+            dist.all_reduce(grad_norms, op=reduce_op, group=pg)
 
     if use_64bit_grad_norm:
         grad_norms = grad_norms.to(torch.float32)
 
     return grad_norms
+
+
+def _get_grads_fast(
+    param_list: List[torch.Tensor],
+) -> List[torch.Tensor]:
+    """Single-lookup fast path for _get_grads preserving global numel filtering.
+
+    Filters on global g.numel() > 0 (matching _get_grads) rather than local shard
+    numel so ranks with empty local shards still participate in every PG all_reduce.
+    """
+    grads: List[torch.Tensor] = []
+    for p in param_list:
+        g = p.grad
+        if g is None or g.numel() <= 0:
+            continue
+        if type(g) is DTensor or isinstance(g, DTensor):
+            grads.append(g._local_tensor)
+        else:
+            grads.append(g)
+    return grads
+
+
+def _merge_contiguous_runs(
+    base: torch.Tensor,
+    spans: List[Tuple[int, int, torch.Tensor]],
+) -> List[torch.Tensor]:
+    if len(spans) == 1:
+        return [spans[0][2]]
+    spans.sort(key=lambda item: (item[0], item[1]))
+    # Bail out without merging if any two views overlap in storage.
+    if any(spans[i][0] < spans[i - 1][1] for i in range(1, len(spans))):
+        return [orig for _, _, orig in spans]
+    base_flat = base.view(-1)
+    merged: List[torch.Tensor] = []
+    run_start, run_end, run_first = spans[0]
+    run_count = 1
+    for start, end, orig in spans[1:]:
+        if start == run_end:
+            run_end = end
+            run_count += 1
+        else:
+            merged.append(run_first if run_count == 1 else base_flat[run_start:run_end])
+            run_start, run_end, run_first = start, end, orig
+            run_count = 1
+    merged.append(run_first if run_count == 1 else base_flat[run_start:run_end])
+    return merged
+
+
+def _coalesce_contiguous_base_tensors(
+    tensors: List[torch.Tensor],
+) -> List[torch.Tensor]:
+    """Merge strictly adjacent, non-overlapping contiguous views sharing a base tensor.
+
+    FSDP2 gradient views of a unit share one flat contiguous base buffer; merging
+    exact adjacent storage spans preserves every element identically (touching no
+    padding gaps or foreign-optimizer slices) while collapsing hundreds of
+    multi-tensor kernel launches to one slice per contiguous run.
+    """
+    if len(tensors) <= 1:
+        return tensors
+    out: List[torch.Tensor] = []
+    by_base: Dict[int, Tuple[torch.Tensor, List[Tuple[int, int, torch.Tensor]]]] = {}
+    for t in tensors:
+        base = t._base
+        if (
+            base is None
+            or t.numel() == 0
+            or t.dtype != base.dtype
+            or not t.is_contiguous()
+            or not base.is_contiguous()
+            or base.storage_offset() != 0
+        ):
+            out.append(t)
+            continue
+        start = int(t.storage_offset())
+        end = start + int(t.numel())
+        key = id(base)
+        entry = by_base.get(key)
+        if entry is None:
+            by_base[key] = (base, [(start, end, t)])
+        else:
+            entry[1].append((start, end, t))
+
+    for base, spans in by_base.values():
+        out.extend(_merge_contiguous_runs(base, spans))
+    return out
+
+
+def _compute_total_norm_fast(
+    replicate_grads: List[torch.Tensor],
+    sharded_grads: Dict[Tuple[dist.ProcessGroup], List[torch.Tensor]],
+    norm_type: float = 2.0,
+) -> torch.Tensor:
+    """Overlap async all_reduce across sharded PG buckets with replicate norm compute."""
+    combine_norm_operator = torch.maximum if norm_type == torch.inf else torch.add
+    initial_value = float("-inf") if norm_type == torch.inf else 0.0
+    reduce_op = dist.ReduceOp.MAX if norm_type == torch.inf else dist.ReduceOp.SUM
+
+    # Launch first PG all_reduce asynchronously for every non-empty sharded bucket
+    # before computing replicate_grad_norm so collectives overlap each other and
+    # overlap replicate norm compute.
+    pending: List[
+        Tuple[torch.Tensor, Tuple[dist.ProcessGroup, ...], Optional[dist.Work]]
+    ] = []
+    for pgs, dist_params in sharded_grads.items():
+        if not dist_params:
+            continue
+        local_norm = _local_norm_power(dist_params, norm_type)
+        if local_norm is None:
+            # All local shards in this bucket are empty under inf-norm on this rank;
+            # still participate in all_reduce(MAX) on device to avoid a collective hang.
+            norm_dtype = torch.float64 if use_64bit_grad_norm else torch.float32
+            local_norm = torch.tensor(
+                float("-inf"), dtype=norm_dtype, device=dist_params[0].device
+            )
+        work = (
+            dist.all_reduce(local_norm, op=reduce_op, group=pgs[0], async_op=True)
+            if pgs
+            else None
+        )
+        pending.append((local_norm, pgs, work))
+
+    replicate_grad_norm: Optional[torch.Tensor] = (
+        _batch_cal_norm(grad_list=replicate_grads, max_norm=0.0, norm_type=norm_type)
+        if replicate_grads
+        else None
+    )
+
+    sharded_grad_norm: Optional[torch.Tensor] = None
+    for local_norm, pgs, work in pending:
+        if work is not None:
+            work.wait()
+        for pg in pgs[1:]:
+            dist.all_reduce(local_norm, op=reduce_op, group=pg)
+        if use_64bit_grad_norm:
+            local_norm = local_norm.to(torch.float32)
+        sharded_grad_norm = (
+            local_norm
+            if sharded_grad_norm is None
+            else combine_norm_operator(
+                sharded_grad_norm.to(local_norm.device, non_blocking=True),
+                local_norm,
+            )
+        )
+
+    if sharded_grad_norm is None and replicate_grad_norm is None:
+        combined_norm = torch.tensor(initial_value)
+    elif sharded_grad_norm is None:
+        assert replicate_grad_norm is not None
+        combined_norm = replicate_grad_norm
+    elif replicate_grad_norm is None:
+        combined_norm = sharded_grad_norm
+    else:
+        combined_norm = combine_norm_operator(
+            replicate_grad_norm.to(sharded_grad_norm.device, non_blocking=True),
+            sharded_grad_norm,
+        )
+    return (
+        combined_norm.pow(1.0 / norm_type) if norm_type != torch.inf else combined_norm
+    )
 
 
 def _dedup_to_base_tensors(tensors: List[torch.Tensor]) -> List[torch.Tensor]:

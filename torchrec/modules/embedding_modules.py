@@ -459,6 +459,8 @@ class EmbeddingCollection(EmbeddingCollectionInterface):
         )
         self._use_index_dedup: Optional[bool] = use_index_dedup
         self._use_sorted_select: bool = False
+        self._sorted_select_direct_rows: bool = False
+        self._sorted_select_batch_segment_rows: bool = False
         self._use_lean_gather_backward: bool = False
         self._device: torch.device = (
             device if device is not None else torch.device("cpu")
@@ -616,7 +618,21 @@ class EmbeddingCollection(EmbeddingCollectionInterface):
         """
         return self._use_sorted_select
 
-    def set_use_sorted_select(self, use_sorted_select: bool) -> None:
+    def sorted_select_direct_rows(self) -> bool:
+        """Whether sorted select maps short segments directly to program IDs."""
+        return self._sorted_select_direct_rows
+
+    def sorted_select_batch_segment_rows(self) -> bool:
+        """Whether sorted select batches very short rows on gfx950."""
+        return self._sorted_select_batch_segment_rows
+
+    def set_use_sorted_select(
+        self,
+        use_sorted_select: bool,
+        *,
+        direct_rows: bool = False,
+        batch_segment_rows: bool = False,
+    ) -> None:
         """
         Opt into (or out of) the sorted segment-reduce backward (atomic-light,
         faster + more accurate than index_add on AMD) for the reverse_indices
@@ -625,11 +641,18 @@ class EmbeddingCollection(EmbeddingCollectionInterface):
         Args:
             use_sorted_select (bool): Whether to route the reverse_indices
                 reorder through the sorted segment-reduce backward.
+            direct_rows (bool): Map short segments directly to program IDs
+                (atomic-free) on HIP when duplication > 2x.
+            batch_segment_rows (bool): Batch short-row reductions on gfx950.
 
         Returns:
             None
         """
         self._use_sorted_select = use_sorted_select
+        self._sorted_select_direct_rows = use_sorted_select and direct_rows
+        self._sorted_select_batch_segment_rows = (
+            use_sorted_select and batch_segment_rows
+        )
 
     def use_lean_gather_backward(self) -> bool:
         """

@@ -21,8 +21,8 @@ long, aligned segments. It degrades on two axes this model hits hard:
   1470 -> 1889 -> 2173 us as key-level lognormal sigma goes 4 -> 6 -> 8, while
   the per-segment Triton kernel stays flat at 1172 -> 1257 -> 1300.
 
-Below ~700k segments fbgemm wins on every traced shape and this module defers to
-it -- see `should_use_triton`. Correctness is `torch.equal`, never a tolerance:
+The generic path defers to fbgemm below 700k segments. The gfx950 sequence
+all-to-all also opts in for fewer, longer segments. Correctness is `torch.equal`:
 this is a pure gather-copy with no arithmetic, and a tolerance would hide the
 failure mode that matters, a segment-boundary off-by-one whose values still look
 plausible.
@@ -41,6 +41,34 @@ logger: logging.Logger = logging.getLogger(__name__)
 # 32-103 us there, against 94-320 us for either Triton kernel. The wins all sit at
 # >=786k segments, the losses all at <=654k, so the split is unambiguous.
 MIN_SEGMENTS = 700_000
+GFX950_LONG_MIN_SEGMENTS = 16_384
+GFX950_LONG_MIN_MEAN = 512
+_GFX950_BLOCKED_MIN_MEAN = 8192
+_GFX950_BLOCKED_TILE = 2048
+_USE_GFX950_LONG_SEGMENTS: bool = False
+
+
+def set_use_gfx950_long_segments(val: bool) -> None:
+    """Opt into (or out of) the gfx950 long-segment Triton permute routing."""
+    global _USE_GFX950_LONG_SEGMENTS
+    _USE_GFX950_LONG_SEGMENTS = val
+
+
+def get_use_gfx950_long_segments() -> bool:
+    return _USE_GFX950_LONG_SEGMENTS
+
+
+def _is_gfx950_long_segments_enabled(device: torch.device) -> bool:
+    return (
+        _USE_GFX950_LONG_SEGMENTS
+        and torch.version.hip is not None
+        and device.type == "cuda"
+        and getattr(torch.cuda.get_device_properties(device), "gcnArchName", "").split(
+            ":"
+        )[0]
+        == "gfx950"
+    )
+
 
 # Above this mean segment length one program per segment beats the load-balanced
 # kernel (1172 vs 1522 us at mean 298); below it the ordering reverses and grows
@@ -105,6 +133,7 @@ def _permute_2d_blocked_kernel(
     n_out,
     HAS_W: tl.constexpr,
     BLOCK: tl.constexpr,
+    SINGLE_SEGMENT_FAST_PATH: tl.constexpr,
 ):
     """One program per BLOCK of *output* elements, not per segment.
 
@@ -120,17 +149,25 @@ def _permute_2d_blocked_kernel(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     m = offs < n_out
 
-    seg = tl.zeros([BLOCK], tl.int64) + tl.load(seg_lo_ptr + pid)
-    r = tl.zeros([BLOCK], tl.int64) + tl.load(seg_hi_ptr + pid)
-    while tl.max(tl.where(m, r - seg, 0)) > 0:
-        mid = (seg + r + 1) // 2
-        c = tl.load(out_off_ptr + mid) <= offs
-        seg = tl.where(c, mid, seg)
-        r = tl.where(c, r, mid - 1)
+    lo = tl.load(seg_lo_ptr + pid)
+    hi = tl.load(seg_hi_ptr + pid)
+    if SINGLE_SEGMENT_FAST_PATH and lo == hi:
+        segment_start = tl.load(out_off_ptr + lo)
+        source_key = tl.load(permute_ptr + lo // B)
+        in_start = tl.load(in_off_ptr + source_key * B + lo % B)
+        src = in_start + (offs - segment_start)
+    else:
+        seg = tl.full([BLOCK], lo, tl.int64)
+        r = tl.full([BLOCK], hi, tl.int64)
+        while tl.max(tl.where(m, r - seg, 0)) > 0:
+            mid = (seg + r + 1) // 2
+            c = tl.load(out_off_ptr + mid) <= offs
+            seg = tl.where(c, mid, seg)
+            r = tl.where(c, r, mid - 1)
 
-    out_start = tl.load(out_off_ptr + seg)
-    src_t = tl.load(permute_ptr + seg // B)
-    src = tl.load(in_off_ptr + src_t * B + seg % B) + (offs - out_start)
+        out_start = tl.load(out_off_ptr + seg)
+        src_t = tl.load(permute_ptr + seg // B)
+        src = tl.load(in_off_ptr + src_t * B + seg % B) + (offs - out_start)
     tl.store(out_ptr + offs, tl.load(values_ptr + src, mask=m), mask=m)
     if HAS_W:
         tl.store(w_out_ptr + offs, tl.load(w_ptr + src, mask=m), mask=m)
@@ -149,10 +186,15 @@ def should_use_triton(
     device-to-host sync, and paying one per call is worse than anything this
     module can win back.
     """
-    if permuted_lengths_sum is None:
+    if permuted_lengths_sum is None or permute.ndim != 1 or lengths.ndim != 2:
         return False
+    use_gfx950 = _is_gfx950_long_segments_enabled(permute.device)
     n_seg = permute.shape[0] * lengths.shape[1]
-    return n_seg >= MIN_SEGMENTS
+    return n_seg >= MIN_SEGMENTS or (
+        use_gfx950
+        and n_seg >= GFX950_LONG_MIN_SEGMENTS
+        and permuted_lengths_sum >= GFX950_LONG_MIN_MEAN * n_seg
+    )
 
 
 def triton_permute_2d_sparse_data(
@@ -170,6 +212,16 @@ def triton_permute_2d_sparse_data(
     separate `permuted_lengths_sum`. The traced call sites really do this --
     P=24 against T=51, P=295 against T=267.
     """
+    use_gfx950 = _is_gfx950_long_segments_enabled(values.device)
+    if use_gfx950 and not (
+        values.ndim == 1
+        and values.is_contiguous()
+        and permute.is_contiguous()
+        and (weights is None or (weights.ndim == 1 and weights.is_contiguous()))
+    ):
+        return torch.ops.fbgemm.permute_2D_sparse_data(
+            permute, lengths, values, weights, permuted_lengths_sum
+        )
     B = lengths.shape[1]
     has_w = weights is not None
 
@@ -210,7 +262,12 @@ def triton_permute_2d_sparse_data(
     out = values.new_empty(n_out)
     w_out = weights.new_empty(n_out) if has_w else values
 
-    if n_out >= n_seg * PERSEG_MIN_MEAN:
+    split_long_segments = (
+        use_gfx950
+        and n_out >= _GFX950_BLOCKED_MIN_MEAN * n_seg
+        and n_out <= 2**31 - _GFX950_BLOCKED_TILE
+    )
+    if n_out >= n_seg * PERSEG_MIN_MEAN and not split_long_segments:
         _permute_2d_perseg_kernel[(n_seg,)](
             values,
             out,
@@ -227,6 +284,8 @@ def triton_permute_2d_sparse_data(
             BLOCK=block,
         )
     else:
+        if split_long_segments:
+            block = _GFX950_BLOCKED_TILE
         nb = triton.cdiv(n_out, block)
         starts = torch.arange(nb, device=values.device, dtype=torch.int64) * block
         ends = torch.clamp(starts + block - 1, max=n_out - 1)
@@ -246,6 +305,8 @@ def triton_permute_2d_sparse_data(
             HAS_W=has_w,
             # pyrefly: ignore[bad-argument-type]
             BLOCK=block,
+            # pyrefly: ignore[bad-argument-type]
+            SINGLE_SEGMENT_FAST_PATH=split_long_segments,
         )
 
     return permuted_lengths, out, (w_out if has_w else None)
