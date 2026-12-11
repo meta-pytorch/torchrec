@@ -7,15 +7,19 @@
 
 # pyre-strict
 
+import socket
 import unittest
 from typing import cast
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch.autograd import Variable
 from torch.distributed._tensor.api import DTensor
 from torchrec.optim.clipping import (
     _batch_cal_norm,
+    _coalesce_contiguous_base_tensors,
     _compute_total_norm,
     _get_grads,
     GradientClipping,
@@ -842,6 +846,104 @@ class TestClipGradNorm(unittest.TestCase):
         # pyrefly: ignore[missing-attribute]
         self.assertGreater(total_norm.item(), 0)
 
+    def test_fast_grad_clip_coalesces_adjacent_views_and_matches_baseline(
+        self,
+    ) -> None:
+        # Simulate an FSDP2 flat gradient buffer with:
+        #   [0..4) view a, [4..10) view b (adjacent -> merged into 1 slice [0..10)),
+        #   [10..12) foreign-optimizer / padding gap (MUST stay untouched!),
+        #   [12..16) view c (separate non-adjacent slice [12..16)).
+        base_ref = torch.arange(1, 17, dtype=torch.float32)
+        base_fast = base_ref.clone()
+        foreign_before = base_fast[10:12].clone()
+
+        def _make_views(base: torch.Tensor) -> list[torch.Tensor]:
+            return [base[0:4].view(2, 2), base[4:10].view(3, 2), base[12:16]]
+
+        coalesced = _coalesce_contiguous_base_tensors(_make_views(base_fast))
+        self.assertEqual(len(coalesced), 2)
+        self.assertEqual(coalesced[0].numel(), 10)
+        self.assertEqual(coalesced[1].numel(), 4)
+
+        # Overlapping views must bail out safely without merging or double-scaling.
+        overlap_base = torch.ones(8, dtype=torch.float32)
+        overlapped = _coalesce_contiguous_base_tensors(
+            [overlap_base[0:6], overlap_base[4:8]]
+        )
+        self.assertEqual(len(overlapped), 2)
+
+        def _run_clip(
+            base: torch.Tensor, fast_grad_clip: bool
+        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+            views = _make_views(base)
+            p_s1 = Variable(torch.zeros_like(views[0]), requires_grad=True)
+            p_s2 = Variable(torch.zeros_like(views[1]), requires_grad=True)
+            p_s3 = Variable(torch.zeros_like(views[2]), requires_grad=True)
+            p_rep = Variable(torch.zeros(4), requires_grad=True)
+            p_s1.grad, p_s2.grad, p_s3.grad = views
+            p_rep.grad = torch.tensor([1.5, -2.5, 3.5, -4.5])
+            keyed_opt = DummyKeyedOptimizer(
+                {"s1": p_s1, "s2": p_s2, "s3": p_s3, "r": p_rep},
+                {},
+                [{"params": [p_s1, p_s2, p_s3, p_rep]}],
+            )
+            opt = GradientClippingOptimizer(
+                optimizer=keyed_opt,
+                max_gradient=2.0,
+                clipping=GradientClipping.NORM,
+                fast_grad_clip=fast_grad_clip,
+            )
+            pg1, pg2 = MagicMock(), MagicMock()
+            opt._sharded_params = {(pg1,): [p_s1, p_s2], (pg2,): [p_s3]}
+            opt._replicate_params = [p_rep]
+            fake_work = MagicMock()
+            with patch("torch.distributed.all_reduce", return_value=fake_work):
+                norm = opt.clip_grad_norm_()
+            assert isinstance(norm, torch.Tensor)
+            assert p_rep.grad is not None
+            return norm, [base.clone(), p_rep.grad.clone()]
+
+        ref_norm, [ref_base, ref_rep] = _run_clip(base_ref, False)
+        fast_norm, [fast_base, fast_rep] = _run_clip(base_fast, True)
+        torch.testing.assert_close(fast_norm, ref_norm, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(fast_base, ref_base, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(fast_rep, ref_rep, rtol=1e-6, atol=1e-6)
+        # Foreign/padding gap [10:12] must be bitwise untouched.
+        torch.testing.assert_close(fast_base[10:12], foreign_before, rtol=0.0, atol=0.0)
+
+    def test_fast_grad_clip_participates_in_all_reduce_with_empty_local_dtensor_shard(
+        self,
+    ) -> None:
+        class _FakeEmptyLocalDTensor(DTensor):
+            def __new__(cls) -> "_FakeEmptyLocalDTensor":
+                t = torch.Tensor._make_subclass(
+                    cls, torch.empty(4, dtype=torch.float32)
+                )
+                return t
+
+            def __init__(self) -> None:
+                self._local_tensor = torch.empty(0, dtype=torch.float32)
+
+        for norm_type in (2.0, torch.inf):
+            p = Variable(torch.zeros(4), requires_grad=True)
+            p.grad = _FakeEmptyLocalDTensor()
+            keyed_opt = DummyKeyedOptimizer({"p": p}, {}, [{"params": [p]}])
+            opt = GradientClippingOptimizer(
+                optimizer=keyed_opt,
+                max_gradient=1.0,
+                clipping=GradientClipping.NORM,
+                norm_type=norm_type,
+                fast_grad_clip=True,
+            )
+            pg = MagicMock()
+            opt._sharded_params = {(pg,): [p]}
+            opt._replicate_params = []
+            fake_work = MagicMock()
+            with patch("torch.distributed.all_reduce", return_value=fake_work) as ar:
+                opt.compute_total_grad_norm()
+            ar.assert_called_once()
+            fake_work.wait.assert_called_once()
+
 
 def _clipper(
     params: list[torch.Tensor],
@@ -1036,3 +1138,97 @@ class StepGradScaleFoldTest(unittest.TestCase):
                     torch.testing.assert_close(
                         real_param.grad, torch.tensor([2.0, 4.0]), rtol=0, atol=0
                     )
+
+
+def _gloo_fast_grad_clip_worker(rank: int, world_size: int, port: int) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        pg_all = dist.new_group(ranks=[0, 1])
+        pg_sub = dist.new_group(ranks=[0, 1])
+        assert isinstance(pg_all, dist.ProcessGroup)
+        assert isinstance(pg_sub, dist.ProcessGroup)
+
+        class _LocalDTensor(DTensor):
+            def __new__(
+                cls, full_shape: tuple[int, ...], local: torch.Tensor
+            ) -> "_LocalDTensor":
+                return torch.Tensor._make_subclass(
+                    cls, torch.empty(full_shape, dtype=local.dtype)
+                )
+
+            def __init__(
+                self, full_shape: tuple[int, ...], local: torch.Tensor
+            ) -> None:
+                self._local_tensor = local
+
+        def _run_case(
+            norm_type: float, fast_clip: bool, empty_rank1_shard: bool
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            base = torch.tensor(
+                [1.0 + rank, -2.0 - rank, 3.0 + rank, -4.0 - rank, 0.5, -1.5],
+                dtype=torch.float32,
+            )
+            p1 = Variable(torch.zeros(2), requires_grad=True)
+            p2 = Variable(torch.zeros(4), requires_grad=True)
+            p_sub = Variable(torch.zeros(4), requires_grad=True)
+            p_rep = Variable(torch.zeros(3), requires_grad=True)
+            p1.grad = base[0:2]
+            p2.grad = base[2:6]
+            if empty_rank1_shard and rank == 1:
+                local_t = torch.empty(0, dtype=torch.float32)
+            else:
+                local_t = torch.tensor([2.5 + rank, -3.5 - rank], dtype=torch.float32)
+            p_sub.grad = _LocalDTensor((4,), local_t)
+            p_rep.grad = torch.tensor([0.75, -1.25, 2.0], dtype=torch.float32)
+            keyed = DummyKeyedOptimizer(
+                {"p1": p1, "p2": p2, "ps": p_sub, "r": p_rep},
+                {},
+                [{"params": [p1, p2, p_sub, p_rep]}],
+            )
+            opt = GradientClippingOptimizer(
+                optimizer=keyed,
+                max_gradient=1.5,
+                clipping=GradientClipping.NORM,
+                norm_type=norm_type,
+                fast_grad_clip=fast_clip,
+            )
+            opt._sharded_params = {(pg_all,): [p1, p2], (pg_sub,): [p_sub]}
+            opt._replicate_params = [p_rep]
+            norm = opt.clip_grad_norm_()
+            assert isinstance(norm, torch.Tensor)
+            assert p_rep.grad is not None
+            return norm.clone(), base.clone(), p_rep.grad.clone()
+
+        # 1) Exact parity between baseline and fast_grad_clip across real 2-rank Gloo all_reduce.
+        for norm_type, empty_r1 in ((2.0, True), (2.0, False), (torch.inf, False)):
+            ref_n, ref_b, ref_r = _run_case(norm_type, False, empty_r1)
+            fast_n, fast_b, fast_r = _run_case(norm_type, True, empty_r1)
+            torch.testing.assert_close(fast_n, ref_n, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(fast_b, ref_b, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(fast_r, ref_r, rtol=1e-5, atol=1e-5)
+
+        # 2) fast_grad_clip under inf-norm with an empty local shard on rank 1 completes
+        # real Gloo all_reduce(MAX) without hanging and agrees across both ranks.
+        inf_n, _, _ = _run_case(torch.inf, True, empty_rank1_shard=True)
+        # Max abs across rank 0 (max 4.0) and rank 1 (max 5.0) is 5.0 on both ranks.
+        torch.testing.assert_close(inf_n, torch.tensor(5.0), rtol=1e-5, atol=1e-5)
+    finally:
+        dist.destroy_process_group()
+
+
+class FastGradClipDistributedTest(unittest.TestCase):
+    def test_fast_grad_clip_matches_baseline_real_gloo_all_reduce(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        mp.spawn(
+            _gloo_fast_grad_clip_worker,
+            args=(2, port),
+            nprocs=2,
+            join=True,
+        )

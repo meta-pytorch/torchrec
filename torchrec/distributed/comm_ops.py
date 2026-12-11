@@ -111,9 +111,12 @@ def get_use_sync_collectives() -> bool:
     return USE_SYNC_COLLECTIVES or is_torchdynamo_compiling()
 
 
-def set_use_triton_permute_2d(val: bool) -> None:
+def set_use_triton_permute_2d(val: bool, *, gfx950_long_segments: bool = False) -> None:
     global USE_TRITON_PERMUTE_2D
     USE_TRITON_PERMUTE_2D = val
+    from torchrec.sparse.triton_permute_2d import set_use_gfx950_long_segments
+
+    set_use_gfx950_long_segments(val and gfx950_long_segments)
 
 
 def get_use_triton_permute_2d() -> bool:

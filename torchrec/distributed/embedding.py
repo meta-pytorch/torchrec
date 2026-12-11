@@ -378,6 +378,8 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
         use_gather_select: bool = False,
         use_gather_select_per_sharding: Optional[Dict[str, bool]] = None,
         use_sorted_select: bool = False,
+        sorted_select_direct_rows: bool = False,
+        sorted_select_batch_segment_rows: bool = False,
         resize_awaitables: Optional[List[Awaitable[torch.Tensor]]] = None,
         use_packed_jagged_tensor: bool = False,
         use_lean_gather_backward: bool = False,
@@ -394,6 +396,8 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
         self._use_gather_select = use_gather_select
         self._use_gather_select_per_sharding = use_gather_select_per_sharding
         self._use_sorted_select = use_sorted_select
+        self._sorted_select_direct_rows = sorted_select_direct_rows
+        self._sorted_select_batch_segment_rows = sorted_select_batch_segment_rows
         self._resize_awaitables = resize_awaitables
         self._use_packed_jagged_tensor = use_packed_jagged_tensor
         self._use_lean_gather_backward = use_lean_gather_backward
@@ -459,6 +463,8 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
                     seq_vbe_ctx=seq_vbe_ctx,
                     use_gather_select=use_gather_select,
                     use_sorted_select=self._use_sorted_select,
+                    sorted_select_direct_rows=self._sorted_select_direct_rows,
+                    sorted_select_batch_segment_rows=self._sorted_select_batch_segment_rows,
                     use_lean_gather_backward=self._use_lean_gather_backward,
                 )
             jt_dict.update(constructed_jagged_tensors)
@@ -648,6 +654,10 @@ class ShardedEmbeddingCollection(
             module.use_gather_select_per_sharding()
         )
         self._use_sorted_select: bool = module.use_sorted_select()
+        self._sorted_select_direct_rows: bool = module.sorted_select_direct_rows()
+        self._sorted_select_batch_segment_rows: bool = (
+            module.sorted_select_batch_segment_rows()
+        )
         self._use_lean_gather_backward: bool = module.use_lean_gather_backward()
         self._inverse_indices_permute_per_sharding: Optional[List[torch.Tensor]] = None
         self._skip_missing_weight_key: List[str] = []
@@ -1793,6 +1803,8 @@ class ShardedEmbeddingCollection(
             use_gather_select=self._use_gather_select,
             use_gather_select_per_sharding=self._use_gather_select_per_sharding,
             use_sorted_select=self._use_sorted_select,
+            sorted_select_direct_rows=self._sorted_select_direct_rows,
+            sorted_select_batch_segment_rows=self._sorted_select_batch_segment_rows,
             use_packed_jagged_tensor=self._use_packed_jagged_tensor,
             use_lean_gather_backward=self._use_lean_gather_backward,
         )
@@ -1899,6 +1911,8 @@ class ShardedEmbeddingCollection(
             use_gather_select=self._use_gather_select,
             use_gather_select_per_sharding=self._use_gather_select_per_sharding,
             use_sorted_select=self._use_sorted_select,
+            sorted_select_direct_rows=self._sorted_select_direct_rows,
+            sorted_select_batch_segment_rows=self._sorted_select_batch_segment_rows,
             use_packed_jagged_tensor=self._use_packed_jagged_tensor,
             use_lean_gather_backward=self._use_lean_gather_backward,
             resize_awaitables=resize_awaitables,
