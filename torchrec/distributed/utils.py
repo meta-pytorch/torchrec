@@ -36,7 +36,10 @@ from torchrec.distributed.embedding_types import (
     EmbeddingComputeKernel,
     KeyedJaggedTensor,
 )
-from torchrec.distributed.fused_params import FUSED_PARAM_ENABLE_FS_2D_ASYNC_ALLGATHER
+from torchrec.distributed.fused_params import (
+    FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD,
+    FUSED_PARAM_ENABLE_FS_2D_ASYNC_ALLGATHER,
+)
 from torchrec.distributed.types import (
     DataType,
     EmbeddingEvent,
@@ -760,6 +763,9 @@ def add_params_from_parameter_sharding(
         fused_params.pop("enable_triton_tbe_optimizations", None)
         fused_params.pop("cute_kernels", None)
         fused_params.pop("tbe_chunk_size_limit", None)
+
+    if parameter_sharding.sharding_type != ShardingType.DATA_PARALLEL.value:
+        fused_params.pop(FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD, None)
 
     # update fused_params using params from parameter_sharding
     # this will take precidence over the fused_params provided from sharders

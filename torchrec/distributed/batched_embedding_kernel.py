@@ -97,6 +97,7 @@ from torchrec.distributed.comm import get_local_rank
 from torchrec.distributed.composable.table_batched_embedding_slice import (
     TableBatchedEmbeddingSlice,
 )
+from torchrec.distributed.dp_fp32_grad import DpFp32GradDenseLookup
 from torchrec.distributed.embedding_kernel import (
     _weight_init_on_cpu_from_config,
     _weights_may_be_off_plan_device,
@@ -117,6 +118,7 @@ from torchrec.distributed.fused_params import (
     fused_param_enable_fs_2d_async_allgather,
     get_embedding_table_index_type,
     get_embedding_table_offset_type,
+    should_use_dp_fp32_grad,
 )
 from torchrec.distributed.shards_wrapper import LocalShardsWrapper
 from torchrec.distributed.types import (
@@ -6411,6 +6413,9 @@ class ShardedBatchedFusedEmbeddingBag(BatchedFusedEmbeddingBag):
 
 
 class BatchedDenseEmbeddingBag(BaseBatchedEmbeddingBag[torch.Tensor]):
+    # Class-level default so instances restored without __init__ still have it.
+    _dp_fp32_grad: bool = False
+
     def __init__(
         self,
         config: GroupedEmbeddingConfig,
@@ -6445,6 +6450,39 @@ class BatchedDenseEmbeddingBag(BaseBatchedEmbeddingBag[torch.Tensor]):
             )
         )
         self.init_parameters()
+        # DATA_PARALLEL tables only: the lookup is then reduced by
+        # dp_fp32_grad.register_dp_fp32_grad_allreduce instead of DDP. FP32 weights
+        # already get an FP32 gradient from plain autograd.
+        self._dp_fp32_grad = (
+            should_use_dp_fp32_grad(fused_params)
+            and weights_precision != SparseType.FP32
+        )
+        if self._dp_fp32_grad:
+            self._emb_module.weights.grad_dtype = torch.float32
+
+    def forward(
+        self,
+        features: KeyedJaggedTensor,
+        vbe_output: Optional[torch.Tensor] = None,
+        vbe_output_offsets: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if not self._dp_fp32_grad:
+            return super().forward(features, vbe_output, vbe_output_offsets)
+        weights = features.weights_or_none()
+        if weights is not None and not torch.is_floating_point(weights):
+            weights = None
+        return DpFp32GradDenseLookup.apply(
+            self._emb_module.weights,
+            features.values().to(self._embedding_table_index_type),
+            features.offsets().to(self._embedding_table_offset_type),
+            weights,
+            self._emb_module,
+            (
+                features.stride_per_key_per_rank()
+                if features.variable_stride_per_key()
+                else None
+            ),
+        )
 
     @property
     def emb_module(

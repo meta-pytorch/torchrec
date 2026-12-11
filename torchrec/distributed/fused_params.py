@@ -51,6 +51,13 @@ FUSED_PARAM_EMBEDDING_TABLE_INDEX_TYPE: str = "embedding_table_index_type"
 # Embedding table offset type for int32 support. Defaults to torch.int64 if not specified.
 FUSED_PARAM_EMBEDDING_TABLE_OFFSET_TYPE: str = "embedding_table_offset_type"
 
+# Bool set by the trainer when it optimizes DATA_PARALLEL tables with rowwise Adagrad
+# outside the kernel, as the fused kernel does for sharded tables. Kept only for
+# DATA_PARALLEL tables (see add_params_from_parameter_sharding). Their DENSE kernel then
+# computes the weight gradient in FP32, as the fused kernel does, while the weights keep
+# their own dtype (see torchrec/distributed/dp_fp32_grad.py).
+FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD: str = "__dp_tables_use_rowwise_adagrad"
+
 
 class TBEToRegisterMixIn:
     def get_tbes_to_register(
@@ -178,8 +185,16 @@ def tbe_fused_params(
         fused_params_for_tbe.pop(FUSED_PARAM_NOBAG_MAX_BAG_LEN)
     if FUSED_PARAM_SSD_TABLE_LIST in fused_params_for_tbe:
         fused_params_for_tbe.pop(FUSED_PARAM_SSD_TABLE_LIST)
+    if FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD in fused_params_for_tbe:
+        fused_params_for_tbe.pop(FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD)
 
     return fused_params_for_tbe
+
+
+def should_use_dp_fp32_grad(fused_params: Optional[Dict[str, Any]]) -> bool:
+    return bool(
+        fused_params and fused_params.get(FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD)
+    )
 
 
 def get_embedding_table_index_type(
