@@ -15,6 +15,8 @@ import torch
 import torch.distributed as dist
 from torch.autograd import Variable
 from torch.distributed._shard import sharded_tensor, sharding_spec
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 from torchrec.optim.keyed import (
     CombinedOptimizer,
     KeyedOptimizer,
@@ -22,6 +24,40 @@ from torchrec.optim.keyed import (
     OptimizerWrapper,
 )
 from torchrec.test_utils import init_process_group_single_rank
+
+
+class _StridedAllocationTracker(TorchDispatchMode):
+    """Records the largest strided tensor an op allocates inside a region.
+
+    Outputs that share storage with an input (in-place and view ops) are not
+    allocations, so they are skipped.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_numel = 0
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        out = func(*args, **(kwargs or {}))
+        input_storages = {
+            t.untyped_storage().data_ptr()
+            for t in tree_leaves((args, kwargs))
+            if isinstance(t, torch.Tensor) and t.layout == torch.strided
+        }
+        for t in tree_leaves(out):
+            if (
+                isinstance(t, torch.Tensor)
+                and t.layout == torch.strided
+                and t.untyped_storage().data_ptr() not in input_storages
+            ):
+                self.max_numel = max(self.max_numel, t.numel())
+        return out
 
 
 class DummyOptimizerModule:
@@ -214,6 +250,38 @@ class TestKeyedOptimizer(unittest.TestCase):
 
         self.assertTrue("state" in opt.state_dict())
         self.assertFalse(opt.state_dict()["state"])
+
+    def test_init_state_sparse_grad_without_dense_copy(self) -> None:
+        sparse = torch.nn.Parameter(torch.ones((8, 4), dtype=torch.float))
+        opt = KeyedOptimizerWrapper(
+            {"sparse": sparse},
+            # Citrine C2: foreach=True; SGD applies sparse grads per tensor.
+            lambda params: torch.optim.SGD(params, lr=0.1, foreach=True),
+        )
+        with _StridedAllocationTracker() as tracker:
+            opt.init_state({"sparse"})
+
+        self.assertLess(tracker.max_numel, sparse.numel())
+        grad = sparse.grad
+        assert grad is not None
+        self.assertTrue(grad.is_coalesced())
+        torch.testing.assert_close(grad, torch.zeros_like(sparse).to_sparse())
+
+    def test_init_state_free_grads(self) -> None:
+        dense = torch.nn.Parameter(torch.ones((2, 3), dtype=torch.float))
+        sparse = torch.nn.Parameter(torch.ones((1, 4), dtype=torch.float))
+        opt = KeyedOptimizerWrapper(
+            {"dense": dense, "sparse": sparse},
+            # Citrine C2: foreach=True; SGD applies sparse grads per tensor.
+            lambda params: torch.optim.SGD(params, lr=0.1, momentum=0.1, foreach=True),
+        )
+        opt.init_state({"sparse"}, free_grads=True)
+
+        self.assertIsNone(dense.grad)
+        self.assertIsNone(sparse.grad)
+        state = opt.state_dict()["state"]
+        self.assertIn("momentum_buffer", state["dense"])
+        self.assertIn("momentum_buffer", state["sparse"])
 
     def test_pickle(self) -> None:
         dense = torch.nn.Parameter(torch.ones((2, 3), dtype=torch.float))
