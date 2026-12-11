@@ -100,7 +100,7 @@ def main(argv: List[str]) -> None:
             "sharding",
             "distributed training",
         ],
-        python_requires=">=3.10",
+        python_requires=">=3.11",
         install_requires=install_requires,
         extras_require={
             # Optional dependencies for the example dataset loaders
@@ -116,7 +116,6 @@ def main(argv: List[str]) -> None:
             "Intended Audience :: Science/Research",
             "License :: OSI Approved :: BSD License",
             "Programming Language :: Python :: 3",
-            "Programming Language :: Python :: 3.10",
             "Programming Language :: Python :: 3.11",
             "Programming Language :: Python :: 3.12",
             "Programming Language :: Python :: 3.13",
