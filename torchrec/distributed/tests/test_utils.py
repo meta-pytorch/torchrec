@@ -21,7 +21,10 @@ from hypothesis import given, settings, strategies as st, Verbosity
 from torchrec.distributed.embedding_sharding import bucketize_kjt_before_all2all
 from torchrec.distributed.embedding_types import EmbeddingComputeKernel
 from torchrec.distributed.embeddingbag import EmbeddingBagCollectionSharder
-from torchrec.distributed.fused_params import FUSED_PARAM_ENABLE_FS_2D_ASYNC_ALLGATHER
+from torchrec.distributed.fused_params import (
+    FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD,
+    FUSED_PARAM_ENABLE_FS_2D_ASYNC_ALLGATHER,
+)
 from torchrec.distributed.model_parallel import DistributedModelParallel
 from torchrec.distributed.test_utils.test_model import TestSparseNN
 from torchrec.distributed.types import (
@@ -941,6 +944,31 @@ class AddParamsFromParameterShardingTest(unittest.TestCase):
                     parameter_sharding,
                 )
                 self.assertNotIn(FUSED_PARAM_ENABLE_FS_2D_ASYNC_ALLGATHER, fused_params)
+
+    def test_dp_rowwise_adagrad_param_is_only_kept_for_data_parallel(self) -> None:
+        data_parallel = ParameterSharding(
+            sharding_type=ShardingType.DATA_PARALLEL.value,
+            compute_kernel=EmbeddingComputeKernel.DENSE.value,
+        )
+        fused_params = add_params_from_parameter_sharding(
+            {FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD: True}, data_parallel
+        )
+        self.assertIs(fused_params[FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD], True)
+
+        for sharding_type in (ShardingType.TABLE_WISE, ShardingType.ROW_WISE):
+            with self.subTest(sharding_type=sharding_type):
+                parameter_sharding = ParameterSharding(
+                    sharding_type=sharding_type.value,
+                    compute_kernel=EmbeddingComputeKernel.FUSED.value,
+                    ranks=[0],
+                )
+                fused_params = add_params_from_parameter_sharding(
+                    {FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD: True},
+                    parameter_sharding,
+                )
+                self.assertNotIn(
+                    FUSED_PARAM_DP_TABLES_USE_ROWWISE_ADAGRAD, fused_params
+                )
 
 
 class ConvertFusedParamsTest(unittest.TestCase):
