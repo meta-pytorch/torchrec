@@ -266,7 +266,13 @@ def run_single_process_func(
             kwargs["ctx"] = ctx
             kwargs["rank"] = ctx.rank
             kwargs["world_size"] = ctx.world_size
-            return func(**kwargs)
+            try:
+                return func(**kwargs)
+            except BaseException:
+                # Log before __exit__: destroying the groups can block on peers
+                # still inside collectives, and the error would never surface.
+                logger.exception(f"rank {ctx.rank} raised; destroying its groups")
+                raise
     finally:
         torch.use_deterministic_algorithms(False)
 
@@ -349,6 +355,12 @@ def run_local_multi_process_func(
     os.environ["MASTER_PORT"] = str(get_free_port())
     os.environ["GLOO_DEVICE_TRANSPORT"] = "TCP"
     os.environ["NCCL_SOCKET_IFNAME"] = "lo"
+    # A local run may get GPUs where some pair has no peer-to-peer path. The
+    # host's NCCL config disables shared memory, so point-to-point ops between
+    # that pair fail with "No transport found". Shared memory gives only those
+    # pairs a transport; every other pair stays peer-to-peer. Don't set
+    # NCCL_P2P_DISABLE=1 instead: it moves every pair onto loopback sockets.
+    os.environ["NCCL_SHM_DISABLE"] = "0"
 
     if world_size == 1:
         # Single-rank job: no pool needed, run this process as the sole rank.
