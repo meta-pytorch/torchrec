@@ -2591,6 +2591,10 @@ class SequenceEmbeddingsAwaitable(Awaitable[torch.Tensor]):
         unbucketize_permute_tensor (Optional[torch.Tensor]): stores the permute order of
             KJT bucketize (for row-wise sharding only).
         embedding_dim (int): embedding dimension.
+
+    A caller that applies the unbucketize permute in its own row gather takes it
+    from `unbucketize_permute_for_compose` and calls `skip_unbucketize` before the
+    wait, which then returns the rows in all-to-all order.
     """
 
     def __init__(
@@ -2601,19 +2605,29 @@ class SequenceEmbeddingsAwaitable(Awaitable[torch.Tensor]):
     ) -> None:
         super().__init__()
         self._tensor_awaitable = tensor_awaitable
+        # The permute the unbucketize callback applies, if there is one.
+        self._unbucketize_permute: Optional[torch.Tensor] = None
+        # Set by skip_unbucketize; a list so the callback does not hold self.
+        self._skip_unbucketize: List[bool] = [False]
 
         if unbucketize_permute_tensor is not None and not (
             fold_row_permute_into_seq_decode(
                 tensor_awaitable, unbucketize_permute_tensor
             )
         ):
-            self.callbacks.append(
-                lambda ret: torch.index_select(
+            self._unbucketize_permute = unbucketize_permute_tensor
+            skip_unbucketize = self._skip_unbucketize
+
+            def _unbucketize(ret: torch.Tensor) -> torch.Tensor:
+                if skip_unbucketize[0]:
+                    return ret.view(-1, embedding_dim)
+                return torch.index_select(
                     ret.view(-1, embedding_dim),
                     0,
                     unbucketize_permute_tensor,
                 )
-            )
+
+            self.callbacks.append(_unbucketize)
 
     def _wait_impl(self) -> torch.Tensor:
         """
@@ -2625,6 +2639,22 @@ class SequenceEmbeddingsAwaitable(Awaitable[torch.Tensor]):
 
         ret = self._tensor_awaitable.wait()
         return ret
+
+    def unbucketize_permute_for_compose(self) -> Optional[torch.Tensor]:
+        """The unbucketize permute, for a caller that applies it in its own row
+        gather, if the unbucketize callback is the only callback; else None.
+
+        Row ``k`` of the waited rows is all-to-all row ``permute[k]``.
+        """
+        if self._unbucketize_permute is None or len(self.callbacks) != 1:
+            return None
+        return self._unbucketize_permute
+
+    def skip_unbucketize(self) -> None:
+        """Makes the wait return the [rows, dim] rows in all-to-all order, without
+        the unbucketize permute. For the caller of
+        `unbucketize_permute_for_compose`."""
+        self._skip_unbucketize[0] = True
 
 
 _side_stream_output_encode_skips: Dict[str, int] = {}

@@ -128,6 +128,7 @@ class SortedSelectPrePlanTest(unittest.TestCase):
             _use_row_direct_sorted_backward=row_direct,
             # Without the plan, the backward builds its own (the reference).
             **({} if pre_plan else {"_seg_pre_plan_wanted": lambda: False}),
+            _use_seq_unbucketize_compose=False,
         )
         stream = torch.cuda.Stream() if side_stream else None
         if stream is not None:
