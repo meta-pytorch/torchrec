@@ -462,6 +462,23 @@ def _sync_pooled(
     )
 
 
+class CheckFp8RowwiseSplitsTest(unittest.TestCase):
+    def test_check_fp8_rowwise_splits(self) -> None:
+        context = SimpleNamespace(row_dim=8)
+        fp8 = _RecordingCodec()
+        check = comm_ops._check_fp8_rowwise_splits
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"input_len 12 is not a multiple of row dim 8 \(split sizes \[12, 16\]\)",
+        ):
+            check(fp8, context, [12, 16], alignment=0)
+        check(fp8, context, [0, 8, 16], alignment=0)
+        check(fp8, context, [12], alignment=8)
+        check(fp8, None, [12], alignment=0)
+        check(fp8, SimpleNamespace(row_dim=-1), [12], alignment=0)
+        check(_RecordingCodec(SparseType.MX4), context, [12], alignment=0)
+
+
 class PooledPaddingLayoutTest(MultiProcessTestBase):
     """Two gloo ranks; `row_dim` 8 and 4 columns per rank, so 3 rows misalign."""
 
@@ -499,11 +516,21 @@ class PooledPaddingLayoutTest(MultiProcessTestBase):
             (False, True),
         ):
             _set_padding_flags(flags)
-            forward = _RecordingCodec(strict=False)
-            backward = _RecordingCodec(strict=False)
-            _run_pooled(rank, variable_batch, sync, [3, 3], [4, 4], forward, backward)
-            assert forward.sizes == [12] * 4, (flags, forward.sizes)
-            assert backward.sizes == ([] if sync else [12] * 4), backward.sizes
+            # Both ranks fail before the exchange, so neither waits on the other.
+            try:
+                _run_pooled(
+                    rank,
+                    variable_batch,
+                    sync,
+                    [3, 3],
+                    [4, 4],
+                    _RecordingCodec(strict=False),
+                    _RecordingCodec(strict=False),
+                )
+            except RuntimeError as error:
+                assert _SPLIT_PADDING_FLAG in str(error), error
+            else:
+                raise AssertionError(f"misaligned FP8 splits did not raise: {flags}")
         dist.destroy_process_group()
 
     def test_split_padding_is_off_by_default(self) -> None:

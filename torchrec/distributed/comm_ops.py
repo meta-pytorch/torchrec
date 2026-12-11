@@ -220,6 +220,24 @@ def _qcomm_padded_splits(splits: List[int], alignment: int) -> Optional[List[int
     return padded
 
 
+def _check_fp8_rowwise_splits(
+    codec: Any, qcomm_ctx: Any, splits: List[int], alignment: int
+) -> None:
+    """Raise a clear error for FP8 rowwise split sizes that fbgemm cannot quantize."""
+    if alignment != 0 or qcomm_ctx is None:
+        return
+    row_dim = getattr(qcomm_ctx, "row_dim", -1)
+    if row_dim <= 0 or getattr(codec, "_comm_precision", None) != SparseType.FP8:
+        return
+    misaligned = [split for split in splits if split % row_dim]
+    if misaligned:
+        raise RuntimeError(
+            f"FP8 rowwise qcomm input_len {misaligned[0]} is not a multiple of "
+            f"row dim {row_dim} (split sizes {splits}). "
+            f"Set {_FP8_ROWWISE_SPLIT_PADDING_ENV}=1 to pad them."
+        )
+
+
 def _pad_splits(tensor: Tensor, splits: List[int], padded: List[int]) -> Tensor:
     return torch.cat(
         [
@@ -363,6 +381,7 @@ def _encode_pooled_splits(
     are not padded.
     """
     alignment = _qcomm_split_alignment(codec, qcomm_ctx, allow_mx4=False)
+    _check_fp8_rowwise_splits(codec, qcomm_ctx, input_splits + output_splits, alignment)
     padded_input_splits = _qcomm_padded_splits(input_splits, alignment)
     if padded_input_splits is not None:
         tensor = _pad_splits(tensor.view(-1), input_splits, padded_input_splits)
@@ -1172,6 +1191,12 @@ def variable_batch_all2all_pooled_sync(
         codecs = none_throws(a2ai.codecs)
         qcomm_ctx = codecs.forward.create_context()
         alignment = _qcomm_split_alignment(codecs.forward, qcomm_ctx, allow_mx4=False)
+        _check_fp8_rowwise_splits(
+            codecs.forward,
+            qcomm_ctx,
+            input_split_sizes + output_split_sizes,
+            alignment,
+        )
         padded_input_split_sizes = _qcomm_padded_splits(input_split_sizes, alignment)
         if padded_input_split_sizes is not None:
             sharded_input_embeddings = _pad_splits(
@@ -2099,6 +2124,12 @@ class All2All_Pooled_Wait(Function):
             alignment = _qcomm_split_alignment(
                 codecs.backward, qcomm_ctx, allow_mx4=True
             )
+            _check_fp8_rowwise_splits(
+                codecs.backward,
+                qcomm_ctx,
+                input_split_sizes + output_split_sizes,
+                alignment,
+            )
             padded_input_split_sizes = _qcomm_padded_splits(
                 input_split_sizes, alignment
             )
@@ -2222,6 +2253,12 @@ class Variable_Batch_All2All_Pooled_Req(Function):
             qcomm_ctx = codecs.forward.create_context()
             alignment = _qcomm_split_alignment(
                 codecs.forward, qcomm_ctx, allow_mx4=True
+            )
+            _check_fp8_rowwise_splits(
+                codecs.forward,
+                qcomm_ctx,
+                input_split_sizes + output_split_sizes,
+                alignment,
             )
             padded_input_split_sizes = _qcomm_padded_splits(
                 input_split_sizes, alignment
@@ -2392,6 +2429,12 @@ class Variable_Batch_All2All_Pooled_Wait(Function):
             qcomm_ctx = codecs.backward.create_context()
             alignment = _qcomm_split_alignment(
                 codecs.backward, qcomm_ctx, allow_mx4=True
+            )
+            _check_fp8_rowwise_splits(
+                codecs.backward,
+                qcomm_ctx,
+                input_split_sizes + output_split_sizes,
+                alignment,
             )
             padded_input_split_sizes = _qcomm_padded_splits(
                 input_split_sizes, alignment
