@@ -10,7 +10,7 @@ import itertools
 import logging
 import os
 from functools import lru_cache
-from typing import Callable, cast, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, cast, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -205,6 +205,15 @@ def _kjt_device_input_splits_enabled() -> bool:
     """TORCHREC_KJT_DEVICE_INPUT_SPLITS=1: see `_get_kjt_input_split_tensors`.
     Default off."""
     return os.environ.get(KJT_DEVICE_INPUT_SPLITS_ENV, "0") == "1"
+
+
+KJT_ASYNC_LENGTH_PER_KEY_ENV: str = "TORCHREC_KJT_ASYNC_LENGTH_PER_KEY"
+
+
+def _kjt_async_length_per_key_enabled() -> bool:
+    """TORCHREC_KJT_ASYNC_LENGTH_PER_KEY=1: see
+    `KJTAllToAllTensorsAwaitable.prefetch_length_per_key`. Default off."""
+    return os.environ.get(KJT_ASYNC_LENGTH_PER_KEY_ENV, "0") == "1"
 
 
 def _safe_tolist_2d(tensor: torch.Tensor) -> List[List[int]]:
@@ -933,6 +942,19 @@ class SplitsAllToAllAwaitable(Awaitable[List[List[int]]]):
         return self._input_list
 
 
+class _PrefetchedKJT(NamedTuple):
+    """The recat output of `KJTAllToAllTensorsAwaitable.prefetch_length_per_key`."""
+
+    lengths: torch.Tensor
+    values: torch.Tensor
+    weights: Optional[torch.Tensor]
+    stride: int
+    # Pinned host copy, valid once `ready` completes.
+    length_per_key: torch.Tensor
+    stream: torch.Stream
+    ready: torch.Event
+
+
 class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
     """
     Awaitable for KJT tensors AlltoAll.
@@ -984,6 +1006,7 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
         self._keys = keys
         self._stagger = stagger
         self._stride_per_rank = stride_per_rank
+        self._prefetched: Optional[_PrefetchedKJT] = None
 
         if stride_per_rank is not None:
             _check_int_overflow(
@@ -1136,6 +1159,114 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
         # So no need to copy
         return self.__recat
 
+    def prefetch_length_per_key(self) -> None:
+        """
+        Runs `dist_init`'s recat on the current stream right behind the AlltoAll
+        and copies the output length_per_key to pinned host memory without
+        blocking, so that `wait()` returns the same synced KJT without blocking the
+        host until the queued device work drains. The fused pipelined input dist
+        calls this with TORCHREC_KJT_ASYNC_LENGTH_PER_KEY=1
+        (`_prefetch_kjt_length_per_key`).
+
+        The permuted lengths/values/weights are allocated here, instead of in
+        `wait()`, and held until then; the received AlltoAll buffers are released.
+        When this runs well before `wait()`, e.g. before the previous batch's
+        backward in TrainPipelineSparseDist, peak memory grows by one permuted KJT.
+
+        A no-op where `dist_init` would take another path.
+        """
+        stride_per_rank = self._stride_per_rank
+        recat = self.__recat
+        if (
+            type(self) is not KJTAllToAllTensorsAwaitable
+            or self._workers == 1
+            or is_torchdynamo_compiling()
+            or self._device.type != "cuda"
+            or type(self._input) is not KeyedJaggedTensor
+            or self._input.variable_stride_per_key()
+            or stride_per_rank is None
+            or recat is None
+            or len(self._keys) == 0
+            or len(self._output_tensors) not in (2, 3)
+            or len(self._awaitables) != len(self._output_tensors)
+        ):
+            return
+        stride = sum(stride_per_rank)
+        if stride == 0:
+            return
+
+        stream = torch.get_device_module(self._device).current_stream(self._device)
+        for awaitable in self._awaitables:
+            awaitable.wait()
+        # `clear_inputs()` frees the send buffers once the handles below are gone,
+        # possibly from another stream: keep them alive until this stream, which
+        # now waits for the AlltoAll, is past it.
+        for tensor in self._input_tensors:
+            tensor.record_stream(stream)
+        lengths = self._output_tensors[0]
+        values = self._output_tensors[1]
+        weights = self._output_tensors[2] if len(self._output_tensors) == 3 else None
+        with record_function("## dist_init:recat_values ##"):
+            if all(s == stride_per_rank[0] for s in stride_per_rank):
+                lengths, values, weights = torch.ops.fbgemm.permute_2D_sparse_data(
+                    recat,
+                    lengths.view(-1, stride_per_rank[0]),
+                    values,
+                    weights,
+                    values.numel(),
+                )
+                lengths = lengths.view(-1)
+            else:
+                lengths, values, weights = torch.ops.fbgemm.permute_1D_sparse_data(
+                    recat,
+                    lengths.view(-1),
+                    values,
+                    weights,
+                    values.numel(),
+                )
+        length_per_key = torch.sum(lengths.view(len(self._keys), stride), dim=1)
+        length_per_key_host = torch.empty(
+            length_per_key.shape,
+            dtype=length_per_key.dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+        length_per_key_host.copy_(length_per_key, non_blocking=True)
+        self._prefetched = _PrefetchedKJT(
+            lengths=lengths,
+            values=values,
+            weights=weights,
+            stride=stride,
+            length_per_key=length_per_key_host,
+            stream=stream,
+            ready=stream.record_event(),
+        )
+        # Each dist.Work also holds its output tensor; drop both so that the
+        # received buffers are freed now rather than at `wait()`.
+        for tensor in self._output_tensors:
+            tensor.record_stream(stream)
+        self._output_tensors = []
+        self._awaitables = []
+
+    def _wait_prefetched(self, prefetched: _PrefetchedKJT) -> KeyedJaggedTensor:
+        prefetched.ready.synchronize()
+        current_stream = torch.get_device_module(self._device).current_stream(
+            self._device
+        )
+        if current_stream != prefetched.stream:
+            current_stream.wait_event(prefetched.ready)
+            for tensor in (prefetched.lengths, prefetched.values, prefetched.weights):
+                if tensor is not None:
+                    tensor.record_stream(current_stream)
+        return KeyedJaggedTensor(
+            keys=self._keys,
+            values=prefetched.values,
+            weights=prefetched.weights,
+            lengths=prefetched.lengths,
+            stride=prefetched.stride,
+            length_per_key=prefetched.length_per_key.tolist(),
+        ).sync()
+
     def _wait_impl(self) -> KeyedJaggedTensor:
         """
         Overwrites wait function as we don't handle callbacks here.
@@ -1147,6 +1278,11 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
         if self._workers == 1:
             self._input.sync()
             return self._input
+
+        prefetched = self._prefetched
+        if prefetched is not None:
+            self._prefetched = None
+            return self._wait_prefetched(prefetched)
 
         if not is_torchdynamo_compiling():
             # dist.Work.wait() is idempotent, so this is safe even if
@@ -1171,6 +1307,20 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
             self._output_tensors = []
             self._awaitables = []
         return kjt
+
+
+def _prefetch_kjt_length_per_key(
+    awaitables: List[Awaitable[KeyedJaggedTensor]],
+) -> None:
+    """
+    With TORCHREC_KJT_ASYNC_LENGTH_PER_KEY=1, calls `prefetch_length_per_key` on
+    each `KJTAllToAllTensorsAwaitable` in `awaitables`; otherwise does nothing.
+    """
+    if not _kjt_async_length_per_key_enabled():
+        return
+    for awaitable in awaitables:
+        if isinstance(awaitable, KJTAllToAllTensorsAwaitable):
+            awaitable.prefetch_length_per_key()
 
 
 class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
