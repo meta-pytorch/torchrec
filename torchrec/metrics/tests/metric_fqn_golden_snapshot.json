@@ -211,6 +211,9 @@
   "SessionPairwiseAUCMetric_UNFUSED_TASKS_COMPUTATION": {
     "state_dict_keys": []
   },
+  "SignedNDCGMetric_UNFUSED_TASKS_COMPUTATION": {
+    "state_dict_keys": []
+  },
   "SumWeightsMetric_UNFUSED_TASKS_COMPUTATION": {
     "state_dict_keys": [
       "_metrics_computations.0.weighted_sum"

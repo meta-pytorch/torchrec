@@ -118,6 +118,7 @@ from torchrec.metrics.segmented_ne import SegmentedNEMetric
 from torchrec.metrics.serving_calibration import ServingCalibrationMetric
 from torchrec.metrics.serving_ne import ServingNEMetric
 from torchrec.metrics.session_pairwise_auc import SessionPairwiseAUCMetric
+from torchrec.metrics.signed_ndcg import SignedNDCGMetric
 from torchrec.metrics.sum_weights import SumWeightsMetric
 from torchrec.metrics.tensor_weighted_avg import TensorWeightedAvgMetric
 from torchrec.metrics.throughput import ThroughputMetric
@@ -986,6 +987,7 @@ _METRIC_SPECS: Tuple[_GoldenCase, ...] = (
     _GoldenCase.for_metric(RAUCMetric),
     _GoldenCase.for_metric(GAUCMetric),
     _GoldenCase.for_metric(SessionPairwiseAUCMetric),
+    _GoldenCase.for_metric(SignedNDCGMetric),
     # TensorWeightedAvgMetric requires tensor_name in tasks
     _GoldenCase.for_metric(TensorWeightedAvgMetric, use_tensor_task=True),
     _GoldenCase.for_metric(CaliFreeNEMetric),
@@ -1560,6 +1562,12 @@ UNVERIFIABLE_PARAMS: Dict[Tuple[str, str], str] = {
     (
         "SessionPairwiseAUCMetric",
         "weight_pairs",
+    ): "state_dict is empty under every probed value",
+    ("SignedNDCGMetric", "gamma"): "state_dict is empty under every probed value",
+    ("SignedNDCGMetric", "k"): "state_dict is empty under every probed value",
+    (
+        "SignedNDCGMetric",
+        "session_key",
     ): "state_dict is empty under every probed value",
 }
 
