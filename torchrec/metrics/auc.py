@@ -13,6 +13,7 @@ from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torchrec.metrics.metrics_config import RecComputeMode, RecTaskInfo
 from torchrec.metrics.metrics_namespace import MetricName, MetricNamespace, MetricPrefix
 from torchrec.metrics.rec_metric import (
@@ -55,6 +56,16 @@ def _concat_if_needed(
     return preds_t, labels_t, weights_t
 
 
+def _fill_with_next_group_end(
+    values: torch.Tensor, is_group_end: torch.Tensor
+) -> torch.Tensor:
+    """Replaces each element of a nondecreasing 1-d tensor by its value at the
+    next position (itself included) where ``is_group_end`` is True. The last
+    position must be a group end."""
+    masked = torch.where(is_group_end, values, values[-1:].expand_as(values))
+    return masked.flip(0).cummin(dim=0).values.flip(0)
+
+
 def _compute_auc_helper(
     predictions: torch.Tensor,
     labels: torch.Tensor,
@@ -70,6 +81,20 @@ def _compute_auc_helper(
     if sorted_weights.numel() > 0:
         cum_fp = torch.cumsum(sorted_weights * (1.0 - sorted_labels), dim=0)
         cum_tp = torch.cumsum(sorted_weights * sorted_labels, dim=0)
+        # Tied predictions share one ROC point: move every point of a tie group
+        # to the group's last point, so the curve takes a straight (diagonal) step
+        # across the group and each tied positive/negative pair counts 1/2, as in
+        # sklearn.metrics.roc_auc_score. Without this, the AUC depends on the
+        # arbitrary order of tied samples.
+        sorted_predictions = torch.index_select(
+            predictions, dim=0, index=sorted_indices
+        )
+        is_group_end = F.pad(sorted_predictions.diff(dim=0) != 0, [0, 1], value=True)
+        cum_fp = _fill_with_next_group_end(cum_fp, is_group_end)
+        cum_tp = _fill_with_next_group_end(cum_tp, is_group_end)
+        # Start the curve at the origin; this adds no area when there are no ties.
+        cum_fp = F.pad(cum_fp, [1, 0])
+        cum_tp = F.pad(cum_tp, [1, 0])
         auc = torch.where(
             cum_fp[-1] * cum_tp[-1] == 0,
             0.5,  # 0.5 is the no-signal default value for auc.
