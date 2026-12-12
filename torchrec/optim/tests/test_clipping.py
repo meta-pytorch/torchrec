@@ -7,16 +7,21 @@
 
 # pyre-strict
 
+import os
 import socket
 import unittest
-from typing import cast
+from typing import Callable, cast
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import torchrec.optim.clipping as clipping_mod
+from torch import nn
 from torch.autograd import Variable
 from torch.distributed._tensor.api import DTensor
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import distribute_tensor, Shard
 from torchrec.optim.clipping import (
     _batch_cal_norm,
     _coalesce_contiguous_base_tensors,
@@ -1140,7 +1145,384 @@ class StepGradScaleFoldTest(unittest.TestCase):
                     )
 
 
-def _gloo_fast_grad_clip_worker(rank: int, world_size: int, port: int) -> None:
+def _run_sharded_clip_case(
+    rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    pg_all: dist.ProcessGroup,
+    pg_sub: dist.ProcessGroup,
+    norm_type: float,
+    fast_clip: bool,
+    empty_rank1_shard: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    base = torch.tensor(
+        [1.0 + rank, -2.0 - rank, 3.0 + rank, -4.0 - rank, 0.5, -1.5],
+        dtype=torch.float32,
+    )
+    p1 = nn.Parameter(torch.zeros(2))
+    p2 = nn.Parameter(torch.zeros(4))
+    sub_global = (
+        torch.tensor([7.5], dtype=torch.float32)
+        if empty_rank1_shard
+        else torch.tensor([2.5, -3.5, 3.5, -4.5], dtype=torch.float32)
+    )
+    p_sub = nn.Parameter(
+        distribute_tensor(torch.zeros_like(sub_global), mesh, [Shard(0)])
+    )
+    p_rep = nn.Parameter(torch.zeros(3))
+    p1.grad = base[0:2]
+    p2.grad = base[2:6]
+    p_sub.grad = distribute_tensor(sub_global, mesh, [Shard(0)])
+    p_rep.grad = torch.tensor([0.75, -1.25, 2.0], dtype=torch.float32)
+    keyed = DummyKeyedOptimizer(
+        {"p1": p1, "p2": p2, "ps": p_sub, "r": p_rep},
+        {},
+        [{"params": [p1, p2, p_sub, p_rep]}],
+    )
+    opt = GradientClippingOptimizer(
+        optimizer=keyed,
+        max_gradient=1.5,
+        clipping=GradientClipping.NORM,
+        norm_type=norm_type,
+        enable_global_grad_clip=True,
+        param_to_pgs={p1: [pg_all], p2: [pg_all], p_sub: [pg_sub]},
+        fast_grad_clip=fast_clip,
+    )
+    norm = opt.clip_grad_norm_()
+    assert isinstance(norm, torch.Tensor)
+    assert isinstance(p_sub.grad, DTensor)
+    assert p_rep.grad is not None
+    return (
+        norm.clone(),
+        base.clone(),
+        p_sub.grad.to_local().clone(),
+        p_rep.grad.clone(),
+    )
+
+
+def _gloo_worker_parity(
+    rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    pg_all: dist.ProcessGroup,
+    pg_sub: dist.ProcessGroup,
+) -> None:
+    for norm_type, empty_r1 in ((2.0, True), (2.0, False), (torch.inf, False)):
+        ref_n, ref_b, ref_s, ref_r = _run_sharded_clip_case(
+            rank, mesh, pg_all, pg_sub, norm_type, False, empty_r1
+        )
+        fast_n, fast_b, fast_s, fast_r = _run_sharded_clip_case(
+            rank, mesh, pg_all, pg_sub, norm_type, True, empty_r1
+        )
+        torch.testing.assert_close(fast_n, ref_n, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(fast_b, ref_b, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(fast_s, ref_s, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(fast_r, ref_r, rtol=1e-5, atol=1e-5)
+
+
+def _gloo_worker_inf_empty_shard(
+    rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    pg_all: dist.ProcessGroup,
+    pg_sub: dist.ProcessGroup,
+) -> None:
+    inf_n, _, _, _ = _run_sharded_clip_case(
+        rank, mesh, pg_all, pg_sub, torch.inf, True, empty_rank1_shard=True
+    )
+    # Unique global max 7.5 comes from the pg_sub bucket (non-empty on rank 0, empty on rank 1).
+    torch.testing.assert_close(inf_n, torch.tensor(7.5), rtol=1e-5, atol=1e-5)
+
+
+def _record_all_reduce_dtypes(
+    fn: Callable[[], torch.Tensor | float | None],
+) -> tuple[torch.Tensor, list[torch.dtype]]:
+    dtypes: list[torch.dtype] = []
+    orig_all_reduce = dist.all_reduce
+
+    def _recording_all_reduce(
+        tensor: torch.Tensor,
+        op: dist.ReduceOp.RedOpType = dist.ReduceOp.SUM,
+        group: dist.ProcessGroup | None = None,
+        async_op: bool = False,
+    ) -> dist.Work | None:
+        dtypes.append(tensor.dtype)
+        return orig_all_reduce(tensor, op=op, group=group, async_op=async_op)
+
+    with patch.object(dist, "all_reduce", new=_recording_all_reduce):
+        norm = fn()
+    assert isinstance(norm, torch.Tensor)
+    return norm, dtypes
+
+
+def _gloo_worker_inf_bfloat16_empty_shard(
+    _rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    _pg_all: dist.ProcessGroup,
+    _pg_sub: dist.ProcessGroup,
+) -> None:
+    p_bf16 = nn.Parameter(
+        distribute_tensor(torch.zeros(1, dtype=torch.bfloat16), mesh, [Shard(0)])
+    )
+    p_bf16.grad = distribute_tensor(
+        torch.tensor([-6.5], dtype=torch.bfloat16), mesh, [Shard(0)]
+    )
+    opt_bf16 = GradientClippingOptimizer(
+        optimizer=DummyKeyedOptimizer({"p": p_bf16}, {}, [{"params": [p_bf16]}]),
+        max_gradient=10.0,
+        clipping=GradientClipping.NORM,
+        norm_type=torch.inf,
+        enable_global_grad_clip=True,
+        param_to_pgs={p_bf16: [mesh.get_group()]},
+        fast_grad_clip=True,
+    )
+    bf16_norm, reduced_dtypes = _record_all_reduce_dtypes(opt_bf16.clip_grad_norm_)
+    expected_buf_dtype = (
+        torch.float64 if clipping_mod.use_64bit_grad_norm else torch.float32
+    )
+    assert reduced_dtypes == [expected_buf_dtype]
+    assert bf16_norm.dtype == torch.float32
+    torch.testing.assert_close(
+        bf16_norm, torch.tensor(6.5, dtype=torch.float32), rtol=0, atol=0
+    )
+
+
+def _gloo_worker_complex_grads_inf_and_l2(
+    _rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    _pg_all: dist.ProcessGroup,
+    _pg_sub: dist.ProcessGroup,
+) -> None:
+    for norm_type in (torch.inf, 2.0):
+        p_cplx = nn.Parameter(
+            distribute_tensor(torch.zeros(2, dtype=torch.complex64), mesh, [Shard(0)])
+        )
+        p_cplx.grad = distribute_tensor(
+            torch.tensor([3.0 + 4.0j, 0.0 + 0.0j], dtype=torch.complex64),
+            mesh,
+            [Shard(0)],
+        )
+        opt = GradientClippingOptimizer(
+            optimizer=DummyKeyedOptimizer({"c": p_cplx}, {}, [{"params": [p_cplx]}]),
+            max_gradient=10.0,
+            clipping=GradientClipping.NORM,
+            norm_type=norm_type,
+            enable_global_grad_clip=True,
+            param_to_pgs={p_cplx: [mesh.get_group()]},
+            fast_grad_clip=True,
+        )
+        norm = opt.clip_grad_norm_()
+        assert isinstance(norm, torch.Tensor)
+        assert norm.dtype == torch.float32
+        torch.testing.assert_close(
+            norm, torch.tensor(5.0, dtype=torch.float32), rtol=1e-5, atol=1e-5
+        )
+
+
+def _gloo_worker_asymmetric_none_grad(
+    rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    _pg_all: dist.ProcessGroup,
+    _pg_sub: dist.ProcessGroup,
+) -> None:
+    for norm_type, expected in (
+        (torch.inf, 6.0),
+        (2.0, (6.0**2 + 3.0**2 + 4.0**2) ** 0.5),
+    ):
+        p_f32 = nn.Parameter(torch.zeros(2, dtype=torch.float32))
+        p_bf16 = nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+        p_f32.grad = (
+            torch.tensor([6.0, 0.0], dtype=torch.float32) if rank == 0 else None
+        )
+        p_bf16.grad = (
+            torch.tensor([3.0, 0.0], dtype=torch.bfloat16)
+            if rank == 0
+            else torch.tensor([0.0, -4.0], dtype=torch.bfloat16)
+        )
+        opt = GradientClippingOptimizer(
+            optimizer=DummyKeyedOptimizer(
+                {"f32": p_f32, "bf16": p_bf16},
+                {},
+                [{"params": [p_f32, p_bf16]}],
+            ),
+            max_gradient=10.0,
+            clipping=GradientClipping.NORM,
+            norm_type=norm_type,
+            enable_global_grad_clip=True,
+            param_to_pgs={p_f32: [mesh.get_group()], p_bf16: [mesh.get_group()]},
+            fast_grad_clip=True,
+        )
+        norm = opt.clip_grad_norm_()
+        assert isinstance(norm, torch.Tensor)
+        assert norm.dtype == torch.float32
+        torch.testing.assert_close(
+            norm, torch.tensor(expected, dtype=torch.float32), rtol=1e-4, atol=1e-4
+        )
+
+
+def _gloo_worker_all_none_grad_bucket(
+    rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    _pg_all: dist.ProcessGroup,
+    _pg_sub: dist.ProcessGroup,
+) -> None:
+    for norm_type, expected in ((torch.inf, 4.0), (2.0, 5.0)):
+        p = nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+        p.grad = torch.tensor([3.0, -4.0], dtype=torch.bfloat16) if rank == 0 else None
+        opt = GradientClippingOptimizer(
+            optimizer=DummyKeyedOptimizer({"p": p}, {}, [{"params": [p]}]),
+            max_gradient=10.0,
+            clipping=GradientClipping.NORM,
+            norm_type=norm_type,
+            enable_global_grad_clip=True,
+            param_to_pgs={p: [mesh.get_group()]},
+            fast_grad_clip=True,
+        )
+        norm = opt.clip_grad_norm_()
+        assert isinstance(norm, torch.Tensor)
+        assert norm.dtype == torch.float32
+        torch.testing.assert_close(
+            norm, torch.tensor(expected, dtype=torch.float32), rtol=1e-4, atol=1e-4
+        )
+
+
+def _gloo_worker_fp64_empty_shard_precision(
+    _rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    _pg_all: dist.ProcessGroup,
+    _pg_sub: dist.ProcessGroup,
+) -> None:
+    expected_val = 3.0 + 2.0**-40
+    p_f64 = nn.Parameter(
+        distribute_tensor(torch.zeros(1, dtype=torch.float64), mesh, [Shard(0)])
+    )
+    p_f64.grad = distribute_tensor(
+        torch.tensor([-expected_val], dtype=torch.float64), mesh, [Shard(0)]
+    )
+    opt = GradientClippingOptimizer(
+        optimizer=DummyKeyedOptimizer({"f64": p_f64}, {}, [{"params": [p_f64]}]),
+        max_gradient=10.0,
+        clipping=GradientClipping.NORM,
+        norm_type=torch.inf,
+        enable_global_grad_clip=True,
+        param_to_pgs={p_f64: [mesh.get_group()]},
+        fast_grad_clip=True,
+    )
+    norm, reduced_dtypes = _record_all_reduce_dtypes(opt.clip_grad_norm_)
+    assert reduced_dtypes == [torch.float64]
+    if clipping_mod.use_64bit_grad_norm:
+        assert norm.dtype == torch.float32
+        torch.testing.assert_close(
+            norm, torch.tensor(3.0, dtype=torch.float32), rtol=0, atol=0
+        )
+    else:
+        assert norm.dtype == torch.float64
+        torch.testing.assert_close(
+            norm, torch.tensor(expected_val, dtype=torch.float64), rtol=0, atol=0
+        )
+
+
+def _gloo_worker_inf_mixed_dtype_empty_shard(
+    _rank: int,
+    mesh: dist.device_mesh.DeviceMesh,
+    _pg_all: dist.ProcessGroup,
+    _pg_sub: dist.ProcessGroup,
+) -> None:
+    p_mix_f32 = nn.Parameter(
+        distribute_tensor(torch.zeros(1, dtype=torch.float32), mesh, [Shard(0)])
+    )
+    p_mix_bf16 = nn.Parameter(
+        distribute_tensor(torch.zeros(4, dtype=torch.bfloat16), mesh, [Shard(0)])
+    )
+    p_mix_f32.grad = distribute_tensor(
+        torch.tensor([7.25], dtype=torch.float32), mesh, [Shard(0)]
+    )
+    p_mix_bf16.grad = distribute_tensor(
+        torch.tensor([2.0, -3.0, 3.0, -4.0], dtype=torch.bfloat16), mesh, [Shard(0)]
+    )
+    opt_mix = GradientClippingOptimizer(
+        optimizer=DummyKeyedOptimizer(
+            {"f32": p_mix_f32, "bf16": p_mix_bf16},
+            {},
+            [{"params": [p_mix_f32, p_mix_bf16]}],
+        ),
+        max_gradient=10.0,
+        clipping=GradientClipping.NORM,
+        norm_type=torch.inf,
+        enable_global_grad_clip=True,
+        param_to_pgs={
+            p_mix_f32: [mesh.get_group()],
+            p_mix_bf16: [mesh.get_group()],
+        },
+        fast_grad_clip=True,
+    )
+    mix_norm = opt_mix.clip_grad_norm_()
+    assert isinstance(mix_norm, torch.Tensor)
+    assert mix_norm.dtype == torch.float32
+    torch.testing.assert_close(mix_norm, torch.tensor(7.25), rtol=1e-5, atol=1e-5)
+
+
+def _gloo_worker_multi_pg_ordering(
+    rank: int,
+    _mesh: dist.device_mesh.DeviceMesh,
+    pg_all: dist.ProcessGroup,
+    pg_sub: dist.ProcessGroup,
+) -> None:
+    def _run_multi_pg(
+        fast_clip: bool,
+    ) -> tuple[torch.Tensor, list[tuple[object, torch.Tensor]]]:
+        p_a = nn.Parameter(torch.zeros(2))
+        p_b = nn.Parameter(torch.zeros(2))
+        p_a.grad = torch.tensor([1.0 + rank, -2.0], dtype=torch.float32)
+        p_b.grad = torch.tensor([3.0, -4.0 - rank], dtype=torch.float32)
+        opt_m = GradientClippingOptimizer(
+            optimizer=DummyKeyedOptimizer(
+                {"a": p_a, "b": p_b}, {}, [{"params": [p_a, p_b]}]
+            ),
+            max_gradient=2.0,
+            clipping=GradientClipping.NORM,
+            norm_type=2.0,
+            enable_global_grad_clip=True,
+            param_to_pgs={p_a: [pg_all, pg_sub], p_b: [pg_sub]},
+            fast_grad_clip=fast_clip,
+        )
+        calls: list[tuple[object, torch.Tensor]] = []
+        orig_all_reduce = dist.all_reduce
+
+        # Record (group, tensor) to verify _flush_pending preserves baseline per-PG
+        # enqueue order on pg_sub: bucket A's pg_sub must reuse the tensor from
+        # bucket A's pg_all before bucket B's pg_sub runs (a uniformly reversed order
+        # across ranks would still agree under TORCH_DISTRIBUTED_DEBUG=DETAIL).
+        def _recording_all_reduce(
+            tensor: torch.Tensor,
+            op: dist.ReduceOp.RedOpType = dist.ReduceOp.SUM,
+            group: dist.ProcessGroup | None = None,
+            async_op: bool = False,
+        ) -> dist.Work | None:
+            calls.append((group, tensor))
+            return orig_all_reduce(tensor, op=op, group=group, async_op=async_op)
+
+        with patch.object(dist, "all_reduce", new=_recording_all_reduce):
+            norm_m = opt_m.clip_grad_norm_()
+        assert isinstance(norm_m, torch.Tensor)
+        return norm_m.clone(), calls
+
+    ref_m_norm, ref_calls = _run_multi_pg(False)
+    fast_m_norm, fast_calls = _run_multi_pg(True)
+    torch.testing.assert_close(fast_m_norm, ref_m_norm, rtol=1e-5, atol=1e-5)
+    for calls in (ref_calls, fast_calls):
+        assert [g for g, _ in calls] == [pg_all, pg_sub, pg_sub]
+        assert calls[1][1] is calls[0][1]
+        assert calls[2][1] is not calls[0][1]
+
+
+def _gloo_fast_grad_clip_dispatch(
+    rank: int,
+    world_size: int,
+    port: int,
+    case_fn: Callable[
+        [int, dist.device_mesh.DeviceMesh, dist.ProcessGroup, dist.ProcessGroup], None
+    ],
+    use_64bit_grad_norm: bool,
+) -> None:
+    clipping_mod.use_64bit_grad_norm = use_64bit_grad_norm
     dist.init_process_group(
         backend="gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -1148,87 +1530,69 @@ def _gloo_fast_grad_clip_worker(rank: int, world_size: int, port: int) -> None:
         world_size=world_size,
     )
     try:
+        mesh = init_device_mesh("cpu", (world_size,))
         pg_all = dist.new_group(ranks=[0, 1])
         pg_sub = dist.new_group(ranks=[0, 1])
         assert isinstance(pg_all, dist.ProcessGroup)
         assert isinstance(pg_sub, dist.ProcessGroup)
-
-        class _LocalDTensor(DTensor):
-            def __new__(
-                cls, full_shape: tuple[int, ...], local: torch.Tensor
-            ) -> "_LocalDTensor":
-                return torch.Tensor._make_subclass(
-                    cls, torch.empty(full_shape, dtype=local.dtype)
-                )
-
-            def __init__(
-                self, full_shape: tuple[int, ...], local: torch.Tensor
-            ) -> None:
-                self._local_tensor = local
-
-        def _run_case(
-            norm_type: float, fast_clip: bool, empty_rank1_shard: bool
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-            base = torch.tensor(
-                [1.0 + rank, -2.0 - rank, 3.0 + rank, -4.0 - rank, 0.5, -1.5],
-                dtype=torch.float32,
-            )
-            p1 = Variable(torch.zeros(2), requires_grad=True)
-            p2 = Variable(torch.zeros(4), requires_grad=True)
-            p_sub = Variable(torch.zeros(4), requires_grad=True)
-            p_rep = Variable(torch.zeros(3), requires_grad=True)
-            p1.grad = base[0:2]
-            p2.grad = base[2:6]
-            if empty_rank1_shard and rank == 1:
-                local_t = torch.empty(0, dtype=torch.float32)
-            else:
-                local_t = torch.tensor([2.5 + rank, -3.5 - rank], dtype=torch.float32)
-            p_sub.grad = _LocalDTensor((4,), local_t)
-            p_rep.grad = torch.tensor([0.75, -1.25, 2.0], dtype=torch.float32)
-            keyed = DummyKeyedOptimizer(
-                {"p1": p1, "p2": p2, "ps": p_sub, "r": p_rep},
-                {},
-                [{"params": [p1, p2, p_sub, p_rep]}],
-            )
-            opt = GradientClippingOptimizer(
-                optimizer=keyed,
-                max_gradient=1.5,
-                clipping=GradientClipping.NORM,
-                norm_type=norm_type,
-                fast_grad_clip=fast_clip,
-            )
-            opt._sharded_params = {(pg_all,): [p1, p2], (pg_sub,): [p_sub]}
-            opt._replicate_params = [p_rep]
-            norm = opt.clip_grad_norm_()
-            assert isinstance(norm, torch.Tensor)
-            assert p_rep.grad is not None
-            return norm.clone(), base.clone(), p_rep.grad.clone()
-
-        # 1) Exact parity between baseline and fast_grad_clip across real 2-rank Gloo all_reduce.
-        for norm_type, empty_r1 in ((2.0, True), (2.0, False), (torch.inf, False)):
-            ref_n, ref_b, ref_r = _run_case(norm_type, False, empty_r1)
-            fast_n, fast_b, fast_r = _run_case(norm_type, True, empty_r1)
-            torch.testing.assert_close(fast_n, ref_n, rtol=1e-5, atol=1e-5)
-            torch.testing.assert_close(fast_b, ref_b, rtol=1e-5, atol=1e-5)
-            torch.testing.assert_close(fast_r, ref_r, rtol=1e-5, atol=1e-5)
-
-        # 2) fast_grad_clip under inf-norm with an empty local shard on rank 1 completes
-        # real Gloo all_reduce(MAX) without hanging and agrees across both ranks.
-        inf_n, _, _ = _run_case(torch.inf, True, empty_rank1_shard=True)
-        # Max abs across rank 0 (max 4.0) and rank 1 (max 5.0) is 5.0 on both ranks.
-        torch.testing.assert_close(inf_n, torch.tensor(5.0), rtol=1e-5, atol=1e-5)
+        case_fn(rank, mesh, pg_all, pg_sub)
     finally:
         dist.destroy_process_group()
 
 
 class FastGradClipDistributedTest(unittest.TestCase):
-    def test_fast_grad_clip_matches_baseline_real_gloo_all_reduce(self) -> None:
+    def _spawn_two_rank_gloo(
+        self,
+        case_fn: Callable[
+            [int, dist.device_mesh.DeviceMesh, dist.ProcessGroup, dist.ProcessGroup],
+            None,
+        ],
+        use_64bit_grad_norm: bool = False,
+    ) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             port = int(sock.getsockname()[1])
-        mp.spawn(
-            _gloo_fast_grad_clip_worker,
-            args=(2, port),
-            nprocs=2,
-            join=True,
-        )
+        with patch.dict(os.environ, {"TORCH_DISTRIBUTED_DEBUG": "DETAIL"}):
+            mp.spawn(
+                _gloo_fast_grad_clip_dispatch,
+                args=(2, port, case_fn, use_64bit_grad_norm),
+                nprocs=2,
+                join=True,
+            )
+
+    def test_fast_grad_clip_matches_baseline_real_gloo_all_reduce(self) -> None:
+        self._spawn_two_rank_gloo(_gloo_worker_parity)
+
+    def test_fast_grad_clip_inf_norm_empty_local_shard(self) -> None:
+        self._spawn_two_rank_gloo(_gloo_worker_inf_empty_shard)
+
+    def test_fast_grad_clip_inf_norm_bfloat16_empty_local_shard(self) -> None:
+        for use_64bit in (False, True):
+            with self.subTest(use_64bit_grad_norm=use_64bit):
+                self._spawn_two_rank_gloo(
+                    _gloo_worker_inf_bfloat16_empty_shard,
+                    use_64bit_grad_norm=use_64bit,
+                )
+
+    def test_fast_grad_clip_inf_norm_mixed_dtype_empty_local_shard(self) -> None:
+        self._spawn_two_rank_gloo(_gloo_worker_inf_mixed_dtype_empty_shard)
+
+    def test_fast_grad_clip_complex_grads_inf_and_l2(self) -> None:
+        self._spawn_two_rank_gloo(_gloo_worker_complex_grads_inf_and_l2)
+
+    def test_fast_grad_clip_asymmetric_none_grad_dtype(self) -> None:
+        self._spawn_two_rank_gloo(_gloo_worker_asymmetric_none_grad)
+
+    def test_fast_grad_clip_all_none_grad_bucket_on_one_rank(self) -> None:
+        self._spawn_two_rank_gloo(_gloo_worker_all_none_grad_bucket)
+
+    def test_fast_grad_clip_fp64_empty_shard_preserves_precision(self) -> None:
+        for use_64bit in (False, True):
+            with self.subTest(use_64bit_grad_norm=use_64bit):
+                self._spawn_two_rank_gloo(
+                    _gloo_worker_fp64_empty_shard_precision,
+                    use_64bit_grad_norm=use_64bit,
+                )
+
+    def test_fast_grad_clip_multi_pg_collective_ordering(self) -> None:
+        self._spawn_two_rank_gloo(_gloo_worker_multi_pg_ordering)
