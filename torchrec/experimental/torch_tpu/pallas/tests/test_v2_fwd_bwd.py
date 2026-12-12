@@ -748,6 +748,115 @@ class V2FwdBwdTest(unittest.TestCase):
                 momentum_tpu.cpu(), momentum_cpu, rtol=1e-4, atol=1e-5
             )
 
+    def _assert_fused_adagrad_matches_cpu(
+        self,
+        num_rows: int,
+        dim: int,
+        indices: torch.Tensor,
+        offsets: torch.Tensor,
+        row_offsets: torch.Tensor,
+        grad_out: torch.Tensor,
+    ) -> None:
+        torch.manual_seed(0)
+        weights_init = torch.randn((num_rows * dim,), dtype=torch.float32) * 0.1
+        momentum_init = torch.rand((num_rows,), dtype=torch.float32) * 0.5 + 0.01
+        weights_cpu = weights_init.clone().requires_grad_(True)
+        momentum_cpu = momentum_init.clone()
+
+        weights_tpu = weights_init.to("tpu").detach().requires_grad_(True)
+        momentum_tpu = momentum_init.to("tpu")
+        indices_tpu = indices.to("tpu")
+        offsets_tpu = offsets.to("tpu")
+        row_offsets_tpu = row_offsets.to("tpu")
+        grad_out_tpu = grad_out.to("tpu")
+
+        pooled_cpu = (
+            torch.ops.torchrec.embedding_pooled_batched_lookup_offset_fused_adagrad(
+                indices,
+                offsets,
+                weights_cpu,
+                row_offsets,
+                momentum_cpu,
+                0.05,
+                1e-8,
+                dim,
+            )
+        )
+        pooled_tpu = (
+            torch.ops.torchrec.embedding_pooled_batched_lookup_offset_fused_adagrad(
+                indices_tpu,
+                offsets_tpu,
+                weights_tpu,
+                row_offsets_tpu,
+                momentum_tpu,
+                0.05,
+                1e-8,
+                dim,
+            )
+        )
+        torch.testing.assert_close(pooled_tpu.cpu(), pooled_cpu, rtol=1e-4, atol=1e-5)
+        pooled_cpu.backward(grad_out)
+        pooled_tpu.backward(grad_out_tpu)
+        self.assertIsNone(weights_tpu.grad)
+        torch.testing.assert_close(
+            weights_tpu.detach().cpu(), weights_cpu.detach(), rtol=1e-4, atol=1e-5
+        )
+        torch.testing.assert_close(
+            momentum_tpu.cpu(), momentum_cpu, rtol=1e-4, atol=1e-5
+        )
+
+    def test_fused_rowwise_adagrad_all_empty_bags(self) -> None:
+        dim = 64
+        num_bags = 32
+        indices = torch.zeros(64, dtype=torch.int32)
+        offsets = torch.zeros(num_bags + 1, dtype=torch.int32)
+        row_offsets = torch.zeros(num_bags, dtype=torch.int32)
+        grad_out = torch.randn((num_bags, dim), dtype=torch.float32)
+        self._assert_fused_adagrad_matches_cpu(
+            128, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_fused_rowwise_adagrad_single_row_across_subcores(self) -> None:
+        dim = 64
+        num_bags = 64
+        lens = torch.full((num_bags,), 10, dtype=torch.int32)
+        offsets = torch.cat(
+            (torch.zeros(1, dtype=torch.int32), lens.cumsum(0, dtype=torch.int32))
+        )
+        indices = torch.full((700,), 7, dtype=torch.int32)
+        row_offsets = torch.zeros(num_bags, dtype=torch.int32)
+        grad_out = torch.randn((num_bags, dim), dtype=torch.float32) * 0.1
+        self._assert_fused_adagrad_matches_cpu(
+            128, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_fused_rowwise_adagrad_empty_subcores_few_ids(self) -> None:
+        dim = 16
+        offsets = torch.tensor([0, 2, 2, 3, 5, 5, 5, 5, 5], dtype=torch.int32)
+        indices = torch.tensor([10, 10, 3, 40, 40, 0, 0, 0], dtype=torch.int32)
+        row_offsets = torch.zeros(offsets.numel() - 1, dtype=torch.int32)
+        grad_out = torch.randn((offsets.numel() - 1, dim), dtype=torch.float32) * 0.1
+        self._assert_fused_adagrad_matches_cpu(
+            64, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_fused_rowwise_adagrad_partial_tail_batch_and_row_zero_boundary(
+        self,
+    ) -> None:
+        torch.manual_seed(7)
+        dim = 128
+        num_bags = 100
+        lens = torch.full((num_bags,), 3, dtype=torch.int32)
+        offsets = torch.cat(
+            (torch.zeros(1, dtype=torch.int32), lens.cumsum(0, dtype=torch.int32))
+        )
+        indices = torch.randint(0, 35, (350,), dtype=torch.int32)
+        row_offsets = torch.zeros(num_bags, dtype=torch.int32)
+        grad_out = torch.randn((num_bags, dim), dtype=torch.float32) * 0.1
+        self._assert_fused_adagrad_matches_cpu(
+            128, dim, indices, offsets, row_offsets, grad_out
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
