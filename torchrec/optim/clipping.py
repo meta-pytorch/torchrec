@@ -266,6 +266,13 @@ class GradientClippingOptimizer(OptimizerWrapper):
         super().step(closure)
         self._step_num += 1
 
+    def _side_stream_blocker(self) -> Optional[str]:
+        # Without sharded params, the step only adds device ops on the current
+        # stream; with them it runs collectives.
+        if self._sharded_params:
+            return "clipping sharded params runs collectives"
+        return None
+
     @property
     def last_total_grad_norm(self) -> Optional[torch.Tensor]:
         """Returns the total gradient norm from the most recent step, or None
