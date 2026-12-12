@@ -804,11 +804,12 @@ class TestPt2(unittest.TestCase):
     )
     def test_permute_pooled_embs(self) -> None:
         device = "cuda"
+        embs_dims = [12, 12, 12]
         m = PermutePooledEmbeddings(
-            embs_dims=[12, 12, 12],
+            embs_dims=embs_dims,
             permute=[2, 1, 0],
         )
-        inp = torch.randn(12, 3)
+        inp = torch.randn(12, sum(embs_dims))
         # pyrefly: ignore[bad-argument-type]
         _test_compile_fwd_bwd(m, inp, device, backend="aot_eager")
 
@@ -818,11 +819,12 @@ class TestPt2(unittest.TestCase):
     )
     def test_permute_pooled_embs_split(self) -> None:
         device = "cuda"
+        embs_dims = [12, 12, 12]
         m = PermutePooledEmbeddingsSplit(
-            embs_dims=[12, 12, 12],
+            embs_dims=embs_dims,
             permute=[2, 1, 0],
         )
-        inp = torch.randn(12, 3)
+        inp = torch.randn(12, sum(embs_dims))
         # pyrefly: ignore[bad-argument-type]
         _test_compile_fwd_bwd(m, inp, device)
 
