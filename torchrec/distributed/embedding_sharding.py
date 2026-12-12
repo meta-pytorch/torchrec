@@ -956,6 +956,9 @@ class KJTSplitsAllToAllMeta:
     keys: List[str]
     device: torch.device
     stagger: int
+    # `splits_tensors` were computed on the device and `input_splits` is empty
+    # until the fused splits AlltoAll completes.
+    input_splits_are_tensors: bool = False
 
 
 class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
@@ -991,21 +994,29 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
             )
             for awaitable in self._awaitables
         ]
-        splits_tensors = [
-            splits_tensor
+        metas = [
+            awaitable
             for awaitable in self._awaitables
-            for splits_tensor in (
-                awaitable.splits_tensors
-                if isinstance(awaitable, KJTSplitsAllToAllMeta)
-                else []
-            )
+            if isinstance(awaitable, KJTSplitsAllToAllMeta)
         ]
+        splits_tensors = [t for meta in metas for t in meta.splits_tensors]
+        self._has_input_split_tensors: bool = any(
+            meta.input_splits_are_tensors for meta in metas
+        )
 
         # Log the stride tensors being sent into the fused AllToAll.
         # These are the input values — if they are already corrupted,
         # the bug is upstream of the collective.
         if splits_tensors and pg is not None:
-            for idx, t in enumerate(splits_tensors):
+            meta_and_tensors = [
+                (meta, tensor) for meta in metas for tensor in meta.splits_tensors
+            ]
+            for idx, (meta, t) in enumerate(meta_and_tensors):
+                # Split tensors computed on the device are checked after the
+                # AllToAll instead: reading them back here would block the host
+                # until the device catches up.
+                if meta.input_splits_are_tensors:
+                    continue
                 t_list = _safe_tolist(t)
                 _check_int_overflow(
                     "FusedKJTListSplitsAwaitable",
@@ -1073,9 +1084,14 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
         )
 
     def _wait_impl(self) -> List[KJTListAwaitable]:
+        input_splits_per_awaitable: Optional[List[List[List[int]]]] = None
         if self._splits_awaitable:
             splits_list = self._splits_awaitable.wait()
             splits_per_awaitable = _split(splits_list, self._lengths)
+            if self._has_input_split_tensors:
+                input_splits_per_awaitable = _split(
+                    self._splits_awaitable.input_list(), self._lengths
+                )
         else:
             splits_per_awaitable = [[] for _ in range(len(self._lengths))]
         tensors_awaitables = []
@@ -1087,6 +1103,18 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
                 tensors_awaitables.append(awaitable.wait())
                 continue
             assert isinstance(awaitable, KJTSplitsAllToAllMeta)
+            if awaitable.input_splits_are_tensors:
+                # Device input splits imply a fixed stride: drop the stride row.
+                input_splits = none_throws(input_splits_per_awaitable)[idx][:-1]
+                awaitable.input_splits = input_splits
+                # The checks that the host path runs before the AllToAll.
+                for i, input_split in enumerate(input_splits):
+                    _check_int_overflow(
+                        "FusedKJTListSplitsAwaitable",
+                        input_split,
+                        f"input_splits[{i}] (read back after fused AllToAll)",
+                        keys=awaitable.keys,
+                    )
             if awaitable._input.variable_stride_per_key():
                 output_splits = splits
                 stride_per_rank = None
