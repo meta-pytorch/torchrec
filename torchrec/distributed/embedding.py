@@ -35,6 +35,7 @@ from torch.distributed._tensor import DTensor
 from torch.nn.modules.module import _IncompatibleKeys
 from torch.nn.parallel import DistributedDataParallel
 from torchrec.distributed.comm import get_local_size
+from torchrec.distributed.dist_data import SequenceEmbeddingsAwaitable
 from torchrec.distributed.embedding_lookup import (
     GroupedEmbeddingsLookup,
     PartiallyMaterializedTensor,
@@ -71,6 +72,7 @@ from torchrec.distributed.sharding.dp_sequence_sharding import (
     DpSequenceEmbeddingSharding,
 )
 from torchrec.distributed.sharding.rw_sequence_sharding import (
+    RwSequenceEmbeddingDist,
     RwSequenceEmbeddingSharding,
 )
 from torchrec.distributed.sharding.rw_sharding import RwSparseFeaturesDist
@@ -358,6 +360,11 @@ class EmbeddingCollectionContext(Multistreamable):
     # Per sharding, the plan for the backward of its dedup expansion built in
     # compute_and_output_dist (use_row_direct_sorted_backward), or None.
     seg_plans: List[Optional["SortedSegPlan"]] = field(default_factory=list)
+    # Per sharding, the dedup reverse_indices composed with its unbucketize permute
+    # in compute_and_output_dist (use_seq_unbucketize_compose), or None.
+    composed_reverse_indices: List[Optional["_ComposedReverseIndices"]] = field(
+        default_factory=list
+    )
 
     def record_stream(self, stream: torch.Stream) -> None:
         for ctx in self.sharding_contexts:
@@ -369,6 +376,45 @@ class EmbeddingCollectionContext(Multistreamable):
             r.record_stream(stream)
         for s in self.seq_vbe_ctx:
             s.record_stream(stream)
+        for composed in self.composed_reverse_indices:
+            if composed is not None:
+                composed.indices.record_stream(stream)
+
+
+def _cuda_stream(device: torch.device) -> Optional[torch.cuda.Stream]:
+    """The current stream of a CUDA ``device``; None for other devices."""
+    return torch.cuda.current_stream(device) if device.type == "cuda" else None
+
+
+class _ComposedReverseIndices:
+    """``indices`` is ``permute.index_select(0, reverse_indices)`` for one
+    sharding: the dedup reverse_indices into the rows ``awaitable`` returns inside
+    ``unbucketize_skipped`` (all-to-all order), where ``permute`` is its unbucketize
+    permute. ``stream`` is the CUDA stream that built ``indices`` (None off CUDA)
+    and ``ready`` an event recorded on it after the build (None under graph
+    capture)."""
+
+    def __init__(
+        self, indices: torch.Tensor, awaitable: SequenceEmbeddingsAwaitable
+    ) -> None:
+        self.indices = indices
+        self.awaitable = awaitable
+        self.stream: Optional[torch.cuda.Stream] = _cuda_stream(indices.device)
+        self.ready: Optional[torch.cuda.Event] = None
+
+    def for_current_stream(self) -> bool:
+        """Whether the current stream may read ``indices``: it is ``stream``, or
+        it now waits for ``ready`` (a stream wait, no host sync), holds
+        ``indices`` for the caching allocator and becomes ``stream``."""
+        cur = _cuda_stream(self.indices.device)
+        if cur is None or cur == self.stream:
+            return True
+        if self.ready is None:
+            return False
+        cur.wait_event(self.ready)
+        self.indices.record_stream(cur)
+        self.stream = cur
+        return True
 
 
 class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
@@ -446,7 +492,14 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
                 self._module_fqn,
                 self._sharding_types[i] if self._sharding_types else None,
             ):
-                embeddings = w.wait()
+                composed = self._take_composed(i, w)
+                if composed is None:
+                    embeddings = w.wait()
+                else:
+                    # The expansion applies the unbucketize permute.
+                    reverse_indices = composed.indices
+                    with composed.awaitable.unbucketize_skipped():
+                        embeddings = w.wait()
 
             sharding_type = self._sharding_types[i] if self._sharding_types else None
             if (
@@ -494,6 +547,26 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
 
         return jt_dict
 
+    def _take_composed(
+        self, i: int, w: Awaitable[torch.Tensor]
+    ) -> Optional[_ComposedReverseIndices]:
+        """Sharding i's composed reverse_indices, once, if this wait may use them:
+        they were built for ``w``, whose own unbucketize callback is still its
+        only callback, and the current stream may read them. Otherwise None, and the wait takes
+        the unbucketize path."""
+        if i >= len(self._ctx.composed_reverse_indices):
+            return None
+        composed = self._ctx.composed_reverse_indices[i]
+        self._ctx.composed_reverse_indices[i] = None
+        if (
+            composed is not None
+            and composed.awaitable is w
+            and composed.awaitable.unbucketize_permute_for_compose() is not None
+            and composed.for_current_stream()
+        ):
+            return composed
+        return None
+
 
 class ShardedEmbeddingCollection(
     ShardedEmbeddingModule[
@@ -522,6 +595,7 @@ class ShardedEmbeddingCollection(
         module_fqn: Optional[str] = None,
         use_packed_jagged_tensor: bool = False,
         use_row_direct_sorted_backward: bool = False,
+        use_seq_unbucketize_compose: bool = False,
     ) -> None:
         # pyrefly: ignore[missing-attribute]
         super().__init__(qcomm_codecs_registry=qcomm_codecs_registry)
@@ -690,6 +764,9 @@ class ShardedEmbeddingCollection(
                 "use_row_direct_sorted_backward cannot be combined with the module's "
                 "sorted-select direct_rows or batch_segment_rows"
             )
+        # Fold the row-wise unbucketize permute into the dedup expansion (see
+        # _seq_unbucketize_compose_wanted).
+        self._use_seq_unbucketize_compose: bool = use_seq_unbucketize_compose
         self._inverse_indices_permute_per_sharding: Optional[List[torch.Tensor]] = None
         self._skip_missing_weight_key: List[str] = []
 
@@ -1946,6 +2023,10 @@ class ShardedEmbeddingCollection(
                 sharding_ctx.features_before_input_dist
             )
 
+        if self._seq_unbucketize_compose_wanted():
+            ctx.composed_reverse_indices = self._compose_reverse_indices(
+                ctx, awaitables_per_sharding
+            )
         if seg_plan_inputs is not None:
             ctx.seg_plans = self._build_seg_plans(ctx, seg_plan_inputs)
 
@@ -1968,6 +2049,82 @@ class ShardedEmbeddingCollection(
             use_row_direct_sorted_backward=self._use_row_direct_sorted_backward,
             resize_awaitables=resize_awaitables,
         )
+
+    def _seq_unbucketize_compose_wanted(self) -> bool:
+        """use_seq_unbucketize_compose for a collection with index dedup, in eager
+        training: compute_and_output_dist then folds each row-wise unbucketize
+        permute into the dedup reverse_indices (see _compose_reverse_indices)."""
+        return (
+            self._use_seq_unbucketize_compose
+            and self._use_index_dedup
+            and not self._use_packed_jagged_tensor
+            and self.training
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch.jit.is_scripting()
+            and not torch.fx._symbolic_trace.is_fx_tracing()
+        )
+
+    def _compose_reverse_indices(
+        self,
+        ctx: EmbeddingCollectionContext,
+        awaitables_per_sharding: List[Awaitable[torch.Tensor]],
+    ) -> List[Optional[_ComposedReverseIndices]]:
+        """Per sharding, ``permute.index_select(0, reverse_indices)`` for a
+        dedup'd, non-VBE sharding with distinct embedding names whose output dist
+        is the row-wise sequence dist and whose awaitable offers its unbucketize
+        ``permute`` over the sharding's dedup ids; else None. The expansion then
+        gathers the all-to-all rows directly: row k is all-to-all row
+        ``permute[reverse_indices[k]]`` either way. Only the row-wise dist is
+        composed because its permute (from block bucketization) is a bijection:
+        each all-to-all row is then one logical row, so the backward sums the
+        same gradient rows of it in the same order and rounds once, as without
+        composition. Records one event after the builds for a wait on another
+        stream."""
+        composed: List[Optional[_ComposedReverseIndices]] = []
+        for i, (awaitable, sharding_ctx, names) in enumerate(
+            zip(
+                awaitables_per_sharding,
+                ctx.sharding_contexts,
+                self._embedding_names_per_sharding,
+            )
+        ):
+            entry = None
+            features = sharding_ctx.features_before_input_dist
+            permute = (
+                awaitable.unbucketize_permute_for_compose()
+                if isinstance(awaitable, SequenceEmbeddingsAwaitable)
+                and isinstance(self._output_dists[i], RwSequenceEmbeddingDist)
+                and features is not None
+                and i < len(ctx.reverse_indices)
+                and i >= len(ctx.seq_vbe_ctx)
+                and len(set(names)) == len(names)
+                else None
+            )
+            if permute is not None and features is not None:
+                reverse_indices = ctx.reverse_indices[i]
+                if (
+                    permute.dim() == 1
+                    and reverse_indices.dim() == 1
+                    and permute.device == reverse_indices.device
+                    and permute.numel() == features.values().numel()
+                ):
+                    with record_function("## seq_unbucketize_compose ##"):
+                        indices = permute.index_select(0, reverse_indices).to(
+                            reverse_indices.dtype
+                        )
+                    entry = _ComposedReverseIndices(
+                        indices, cast(SequenceEmbeddingsAwaitable, awaitable)
+                    )
+            composed.append(entry)
+        built = [c for c in composed if c is not None and c.stream is not None]
+        if built and not torch.cuda.is_current_stream_capturing():
+            stream = built[0].stream
+            assert stream is not None
+            ready = cast(torch.cuda.Event, stream.record_event())
+            for c in built:
+                c.ready = ready
+        return composed
 
     def _seg_pre_plan_wanted(self) -> bool:
         """For a collection whose dedup expansion runs the row-direct sorted
@@ -1994,7 +2151,8 @@ class ShardedEmbeddingCollection(
         output rows (one per dedup id, a host-known count) of the lookup's width.
         None without a lookup output that needs a gradient or without
         reverse_indices, or where construct_jagged_tensors takes the gather path
-        instead. The backward ignores a plan that does not fit. Records an event
+        instead. A sharding with composed reverse_indices is planned for
+        those. The backward ignores a plan that does not fit. Records an event
         after the builds for a wait on another stream."""
         from torchrec.modules.sorted_index_select import (
             build_sorted_plan,
@@ -2014,7 +2172,14 @@ class ShardedEmbeddingCollection(
                 and features is not None
                 and i < len(ctx.reverse_indices)
             ):
-                reverse_indices = ctx.reverse_indices[i]
+                composed = (
+                    ctx.composed_reverse_indices[i]
+                    if i < len(ctx.composed_reverse_indices)
+                    else None
+                )
+                reverse_indices = (
+                    ctx.reverse_indices[i] if composed is None else composed.indices
+                )
                 num_rows = features.values().numel()
                 takes_gather = (
                     self._gather_select_for(
@@ -2113,11 +2278,13 @@ class EmbeddingCollectionSharder(BaseEmbeddingSharder[EmbeddingCollection]):
         use_index_dedup: bool = False,
         use_packed_jagged_tensor: bool = False,
         use_row_direct_sorted_backward: bool = False,
+        use_seq_unbucketize_compose: bool = False,
     ) -> None:
         super().__init__(fused_params, qcomm_codecs_registry)
         self._use_index_dedup = use_index_dedup
         self._use_packed_jagged_tensor = use_packed_jagged_tensor
         self._use_row_direct_sorted_backward = use_row_direct_sorted_backward
+        self._use_seq_unbucketize_compose = use_seq_unbucketize_compose
 
     @EventLoggingHandler.event_logger(TorchrecComponent.SHARDER)
     # pyrefly: ignore [bad-override]
@@ -2140,6 +2307,7 @@ class EmbeddingCollectionSharder(BaseEmbeddingSharder[EmbeddingCollection]):
             use_packed_jagged_tensor=self._use_packed_jagged_tensor,
             module_fqn=module_fqn,
             use_row_direct_sorted_backward=self._use_row_direct_sorted_backward,
+            use_seq_unbucketize_compose=self._use_seq_unbucketize_compose,
         )
 
     def shardable_parameters(
