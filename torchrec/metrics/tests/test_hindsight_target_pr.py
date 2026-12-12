@@ -15,6 +15,7 @@ from torchrec.metrics.hindsight_target_pr import (
     compute_precision,
     compute_recall,
     compute_threshold_idx,
+    get_pr_states,
     HindsightTargetPRMetric,
 )
 from torchrec.metrics.metrics_config import DefaultTaskInfo
@@ -111,7 +112,7 @@ class TestHindsightTargetRecallMetric(TestMetric):
             fp_sum[i] = torch.sum(
                 weights * ((predictions >= threshold) * (1 - labels)), -1
             )
-            fn_sum[i] = torch.sum(weights * ((predictions <= threshold) * labels), -1)
+            fn_sum[i] = torch.sum(weights * ((predictions < threshold) * labels), -1)
         return {
             "true_pos_sum": tp_sum,
             "false_pos_sum": fp_sum,
@@ -135,6 +136,14 @@ class TestHindsightTargetPRMetricTest(unittest.TestCase):
     pr_task_name: str = "hindsight_target_pr"
     precision_task_name: str = "hindsight_target_precision"
     recall_task_name: str = "hindsight_target_recall"
+
+    def test_threshold_endpoints_do_not_double_count_positives(self) -> None:
+        predictions = torch.tensor([0.0, 1.0])
+        states = get_pr_states(torch.ones_like(predictions), predictions, None)
+        recall = compute_recall(states["true_pos_sum"], states["false_neg_sum"])
+        torch.testing.assert_close(
+            recall[[0, -1]], torch.tensor([1.0, 0.5], dtype=torch.double)
+        )
 
     def test_hindsight_target_pr_unfused(self) -> None:
         rec_metric_value_test_launcher(
