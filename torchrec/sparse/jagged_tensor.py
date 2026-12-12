@@ -549,6 +549,69 @@ def _use_known_kjt_output_size(device_type: str) -> bool:
         return is_tpu
 
 
+def _recat_fixed_stride(
+    recat: torch.Tensor,
+    stride_per_rank: List[int],
+    lengths: torch.Tensor,
+    values: torch.Tensor,
+    weights: Optional[torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """
+    Reorders a fixed-stride KJT AlltoAll output from rank-major to key-major order
+    with `recat`, as `KeyedJaggedTensor.dist_init` does: lengths, values and
+    weights.
+    """
+    stride = stride_per_rank[0]
+
+    single_batch_per_rank = True
+    if not is_torchdynamo_compiling():
+        single_batch_per_rank = all(s == stride for s in stride_per_rank)
+    if (
+        single_batch_per_rank
+        and is_torchdynamo_compiling()
+        and not torch.jit.is_scripting()
+    ):
+        (
+            lengths,
+            values,
+            weights,
+        ) = torch.ops.fbgemm.permute_2D_sparse_data_input1D(
+            recat,
+            lengths,
+            values,
+            stride,
+            weights,
+            values.numel(),
+        )
+    elif single_batch_per_rank:
+        if stride > 0:
+            (
+                lengths,
+                values,
+                weights,
+            ) = torch.ops.fbgemm.permute_2D_sparse_data(
+                recat,
+                lengths.view(-1, stride),
+                values,
+                weights,
+                values.numel(),
+            )
+            lengths = lengths.view(-1)
+    else:  # variable batch size per rank
+        (
+            lengths,
+            values,
+            weights,
+        ) = torch.ops.fbgemm.permute_1D_sparse_data(
+            recat,
+            lengths.view(-1),
+            values,
+            weights,
+            values.numel(),
+        )
+    return lengths, values, weights
+
+
 def _permute_tensor_by_segments(
     tensor: torch.Tensor,
     segment_sizes: torch.Tensor,
@@ -3616,56 +3679,13 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
             assert stride_per_rank is not None
             with record_function("## dist_init:recat_values ##"):
                 if recat is not None:
-                    stride = stride_per_rank[0]
-
-                    single_batch_per_rank = True
-                    if not is_torchdynamo_compiling():
-                        single_batch_per_rank = all(
-                            s == stride for s in stride_per_rank
-                        )
-                    if (
-                        single_batch_per_rank
-                        and is_torchdynamo_compiling()
-                        and not torch.jit.is_scripting()
-                    ):
-                        (
-                            lengths,
-                            values,
-                            weights,
-                        ) = torch.ops.fbgemm.permute_2D_sparse_data_input1D(
-                            torch.jit._unwrap_optional(recat),
-                            lengths,
-                            values,
-                            stride,
-                            weights,
-                            values.numel(),
-                        )
-                    elif single_batch_per_rank:
-                        if stride > 0:
-                            (
-                                lengths,
-                                values,
-                                weights,
-                            ) = torch.ops.fbgemm.permute_2D_sparse_data(
-                                torch.jit._unwrap_optional(recat),
-                                lengths.view(-1, stride),
-                                values,
-                                weights,
-                                values.numel(),
-                            )
-                            lengths = lengths.view(-1)
-                    else:  # variable batch size per rank
-                        (
-                            lengths,
-                            values,
-                            weights,
-                        ) = torch.ops.fbgemm.permute_1D_sparse_data(
-                            torch.jit._unwrap_optional(recat),
-                            lengths.view(-1),
-                            values,
-                            weights,
-                            values.numel(),
-                        )
+                    lengths, values, weights = _recat_fixed_stride(
+                        torch.jit._unwrap_optional(recat),
+                        stride_per_rank,
+                        lengths,
+                        values,
+                        weights,
+                    )
             kjt = KeyedJaggedTensor(
                 keys=keys,
                 values=values,

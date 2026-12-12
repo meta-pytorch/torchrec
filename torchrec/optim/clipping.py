@@ -9,17 +9,29 @@
 import logging
 from collections import defaultdict
 from enum import Enum, unique
+from functools import reduce
 from typing import Any, cast, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
 from torch.distributed._tensor.api import DTensor
+from torch.utils._foreach_utils import (
+    _group_tensors_by_device_and_dtype,
+    _has_foreach_support,
+)
 from torchrec.optim.keyed import KeyedOptimizer, OptimizerWrapper
 
 logger: logging.Logger = logging.getLogger()
 
 log_grad_norm: bool = False
 use_64bit_grad_norm: bool = False
+
+# With ``clip_flat_grad_segments``, a run of adjacent grads in a grad buffer
+# is normed and clipped as one tensor if it has at least this many elements.
+_FLAT_GRAD_MIN_SEGMENT_NUMEL: int = 1 << 21
+
+# (flat tensor, the grads that tile it) for each flat tensor clipped as one.
+_FlatGrads = List[Tuple[torch.Tensor, List[torch.Tensor]]]
 
 
 @unique
@@ -45,10 +57,36 @@ class GradientClippingOptimizer(OptimizerWrapper):
         track_grad_norm (bool): track_grad_norm (bool): If set to True, the optimizer will also track the
             total gradient norm from the most recent step, which can be retrieved
             using the `last_total_grad_norm` property.
+        clip_flat_grad_buffers (bool): for L2-norm clipping without sharded params,
+            norm and multiply each flat FP32 buffer that the gradients are views of
+            and exactly tile (e.g. DDP buckets with ``gradient_as_bucket_view=True``)
+            with one kernel each instead of per gradient. Gradients are found to be
+            views of a buffer through ``Tensor._base``; the other gradients, and all
+            gradients when no buffer qualifies, take the per-tensor path. The total
+            norm differs from the per-tensor one only by summation order, and every
+            gradient element is multiplied by the same coefficient expression as in
+            ``torch.nn.utils.clip_grads_with_norm_``. A step with a
+            ``set_step_grad_scale`` other than 1 takes the per-tensor scaled path.
+            Defaults to False.
+        clip_flat_grad_segments (bool): with ``clip_flat_grad_buffers``, also treat
+            each run of adjacent gradients of at least 2**21 elements in a buffer
+            that the gradients do not tile (e.g. a DDP bucket shared with another
+            optimizer's params) as one flat tensor. Defaults to False.
+        clip_coef_in_grad_dtype (bool): with ``clip_flat_grad_buffers``, multiply
+            CUDA gradients of a floating dtype other than the coefficient's (e.g.
+            FP16) by the coefficient cast to their dtype, so that
+            ``torch._foreach_mul_`` takes its multi-tensor path instead of one
+            ``mul_`` per gradient. Bitwise equal on CUDA, where the per-gradient
+            ``mul_`` casts the coefficient to the gradient dtype as well.
+            Defaults to False.
     """
 
-    # The default for an instance built without __init__ (a pickle restore, a test double).
+    # The defaults for an instance built without __init__ (a pickle restore, a test double).
     _step_grad_scale: float = 1.0
+    _clip_flat_grad_buffers: bool = False
+    _clip_flat_grad_segments: bool = False
+    _clip_coef_in_grad_dtype: bool = False
+    _flat_grads_logged: Optional[Tuple[int, int, int, int]] = None
 
     def __init__(
         self,
@@ -62,8 +100,18 @@ class GradientClippingOptimizer(OptimizerWrapper):
         ] = None,
         track_grad_norm: bool = False,
         fast_grad_clip: bool = False,
+        clip_flat_grad_buffers: bool = False,
+        clip_flat_grad_segments: bool = False,
+        clip_coef_in_grad_dtype: bool = False,
     ) -> None:
         super().__init__(optimizer)
+        if (clip_flat_grad_segments or clip_coef_in_grad_dtype) and (
+            not clip_flat_grad_buffers
+        ):
+            raise ValueError(
+                "clip_flat_grad_segments and clip_coef_in_grad_dtype require "
+                "clip_flat_grad_buffers"
+            )
         self._clipping = clipping
         self._max_gradient = max_gradient
         self._norm_type = float(norm_type)
@@ -74,6 +122,10 @@ class GradientClippingOptimizer(OptimizerWrapper):
         self._fast_grad_clip: bool = fast_grad_clip
         self._last_total_grad_norm: Optional[torch.Tensor] = None
         self._step_grad_scale = 1.0
+        self._clip_flat_grad_buffers = clip_flat_grad_buffers
+        self._clip_flat_grad_segments = clip_flat_grad_segments
+        self._clip_coef_in_grad_dtype = clip_coef_in_grad_dtype
+        self._flat_grads_logged = None
 
         # Group parameters by model parallelism process group if global clipping is enabled.
         # Otherwise, all parameters are treated as replicated and will be clipped locally.
@@ -173,10 +225,19 @@ class GradientClippingOptimizer(OptimizerWrapper):
                     for p in replicate_params
                     if p.grad is not None and p.grad.numel() > 0
                 ]
+                flat = (
+                    self._flat_grads_plan(replicate_params)
+                    if replicate_params
+                    and scale == 1.0
+                    and self._clip_flat_grad_buffers
+                    else None
+                )
                 if replicate_params and scale != 1.0:
                     self._last_total_grad_norm = self._clip_and_scale_replicate(
                         replicate_params, scale
                     )
+                elif flat is not None:
+                    self._last_total_grad_norm = self._clip_flat_grads(*flat)
                 elif replicate_params:
                     self._last_total_grad_norm = torch.nn.utils.clip_grad_norm_(
                         parameters=replicate_params,
@@ -205,11 +266,66 @@ class GradientClippingOptimizer(OptimizerWrapper):
         super().step(closure)
         self._step_num += 1
 
+    def _side_stream_blocker(self) -> Optional[str]:
+        # Without sharded params, the step only adds device ops on the current
+        # stream; with them it runs collectives.
+        if self._sharded_params:
+            return "clipping sharded params runs collectives"
+        return None
+
     @property
     def last_total_grad_norm(self) -> Optional[torch.Tensor]:
         """Returns the total gradient norm from the most recent step, or None
         if no step has run yet."""
         return self._last_total_grad_norm
+
+    def _flat_grads_plan(
+        self, replicate_params: List[torch.Tensor]
+    ) -> Optional[Tuple[_FlatGrads, List[torch.Tensor]]]:
+        """``_split_flat_grads`` of the grads of ``replicate_params``, or None
+        if the flat path does not apply and the per-tensor path runs."""
+        if self._norm_type != 2.0:
+            return None
+        grads = [cast(torch.Tensor, p.grad) for p in replicate_params]
+        if reduce(torch.promote_types, (g.dtype for g in grads)) != torch.float32:
+            return None
+        flat, rest = _split_flat_grads(
+            grads,
+            _FLAT_GRAD_MIN_SEGMENT_NUMEL if self._clip_flat_grad_segments else None,
+        )
+        layout = (
+            len(flat),
+            sum(t.numel() for t, _ in flat),
+            len(rest),
+            sum(g.numel() for g in rest),
+        )
+        if layout != self._flat_grads_logged:
+            # DDP allocates its buckets in the first backward, so the layout
+            # usually changes once after the first step.
+            self._flat_grads_logged = layout
+            logger.info(
+                f"Gradient clipping: {layout[0]} flat grad tensors ({layout[1]} "
+                f"elements, {sum(len(m) for _, m in flat)} grads), {layout[2]} other "
+                f"grads ({layout[3]} elements)"
+            )
+        return (flat, rest) if flat else None
+
+    @torch.no_grad()
+    def _clip_flat_grads(
+        self, flat: _FlatGrads, rest: List[torch.Tensor]
+    ) -> torch.Tensor:
+        """Clips like ``torch.nn.utils.clip_grad_norm_``, with one
+        ``vector_norm`` and one ``mul_`` per flat tensor. Returns the total
+        norm."""
+        tensors = [t for t, _ in flat]
+        total_norm = _flat_total_norm(tensors, rest, self._norm_type)
+        # The expression of ``torch.nn.utils.clip_grads_with_norm_``.
+        clip_coef = float(self._max_gradient) / (total_norm + 1e-6)
+        clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+        for t in tensors:
+            t.mul_(clip_coef_clamped.to(t.device))
+        _foreach_mul_by_coef_(rest, clip_coef_clamped, self._clip_coef_in_grad_dtype)
+        return total_norm
 
     def _compute_grad_norm_for_logging(self) -> Optional[torch.Tensor]:
         """Compute the total gradient norm for monitoring only (no clipping).
@@ -321,6 +437,155 @@ class GradientClippingOptimizer(OptimizerWrapper):
             clip_coef_clamped = clip_coef_clamped * scale
         torch._foreach_mul_(all_grads, clip_coef_clamped)
         return total_grad_norm
+
+
+def _split_flat_grads(
+    grads: List[torch.Tensor],
+    min_segment_numel: Optional[int] = None,
+) -> Tuple[_FlatGrads, List[torch.Tensor]]:
+    """
+    Splits ``grads`` into flat tensors that hold exactly the elements of some
+    of them, and the other grads.
+
+    A flat tensor is a 1-D contiguous FP32 buffer (``Tensor._base``) that some
+    contiguous FP32 grads are views of and tile exactly: their storage ranges
+    are disjoint and cover the whole buffer. DDP's ``gradient_as_bucket_view``
+    buckets are such buffers when one optimizer owns all their params. With
+    ``min_segment_numel``, each run of adjacent grads with at least that many
+    elements in a buffer that is not tiled is a flat tensor too (a ``narrow``
+    of the buffer). If any grads of a buffer overlap, they all stay per-tensor.
+
+    Args:
+        grads: the gradients to clip.
+        min_segment_numel: the smallest run of adjacent grads to treat as a flat
+            tensor, or None to only use buffers that the grads tile.
+
+    Returns:
+        The flat tensors with the grads in each, and the remaining grads.
+    """
+    by_base: Dict[int, Tuple[torch.Tensor, List[torch.Tensor]]] = {}
+    rest: List[torch.Tensor] = []
+    for g in grads:
+        base = g._base
+        if (
+            base is None
+            or g.dtype != torch.float32
+            or base.dtype != torch.float32
+            or base.dim() != 1
+            or not base.is_contiguous()
+            or not g.is_contiguous()
+        ):
+            rest.append(g)
+        else:
+            by_base.setdefault(id(base), (base, []))[1].append(g)
+    flat: _FlatGrads = []
+    for base, members in by_base.values():
+        runs = _adjacent_runs(members)
+        if runs is None:
+            rest.extend(members)
+            continue
+        base_start = base.storage_offset()
+        first = runs[0][0].storage_offset()
+        last = runs[-1][-1].storage_offset() + runs[-1][-1].numel()
+        if len(runs) == 1 and first == base_start and last == base_start + base.numel():
+            flat.append((base, members))
+            continue
+        for run in runs:
+            numel = sum(g.numel() for g in run)
+            if min_segment_numel is not None and numel >= min_segment_numel:
+                start = run[0].storage_offset() - base_start
+                flat.append((base.narrow(0, start, numel), run))
+            else:
+                rest.extend(run)
+    return flat, rest
+
+
+def _adjacent_runs(
+    members: List[torch.Tensor],
+) -> Optional[List[List[torch.Tensor]]]:
+    """``members`` in storage order, grouped into maximal runs that are
+    adjacent in storage; None if any two overlap."""
+    runs: List[List[torch.Tensor]] = []
+    end = -1
+    for g in sorted(members, key=lambda g: g.storage_offset()):
+        start = g.storage_offset()
+        if start < end:
+            return None
+        if start == end:
+            runs[-1].append(g)
+        else:
+            runs.append([g])
+        end = start + g.numel()
+    return runs
+
+
+def _flat_total_norm(
+    flat: List[torch.Tensor],
+    rest: List[torch.Tensor],
+    norm_type: float,
+) -> torch.Tensor:
+    """The total norm of ``torch.nn.utils.get_total_norm`` over the elements
+    of ``flat`` and ``rest``, with one ``vector_norm`` per flat tensor, moved to
+    the first flat tensor's device. The per-tensor norms of each (device, dtype)
+    group of ``rest`` are stacked separately and cast to the promoted dtype, so
+    that no per-tensor copy is needed to stack norms of mixed dtypes."""
+    first_device = flat[0].device
+    norms: List[torch.Tensor] = [
+        torch.stack(
+            [torch.linalg.vector_norm(t, norm_type).to(first_device) for t in flat]
+        )
+    ]
+    if rest:
+        grouped = _group_tensors_by_device_and_dtype(
+            [cast(List[Optional[torch.Tensor]], rest)]
+        )
+        for (device, _), ([device_tensors], _) in grouped.items():
+            group = cast(List[torch.Tensor], device_tensors)
+            if _has_foreach_support(group, device):
+                group_norms = torch._foreach_norm(group, norm_type)
+            else:
+                group_norms = [torch.linalg.vector_norm(g, norm_type) for g in group]
+            norms.append(torch.stack(list(group_norms)).to(first_device))
+    dtype = reduce(torch.promote_types, (n.dtype for n in norms))
+    return torch.linalg.vector_norm(torch.cat([n.to(dtype) for n in norms]), norm_type)
+
+
+def _foreach_mul_by_coef_(
+    grads: List[torch.Tensor], clip_coef: torch.Tensor, coef_in_grad_dtype: bool
+) -> None:
+    """The multiply of ``torch.nn.utils.clip_grads_with_norm_``.
+
+    With ``coef_in_grad_dtype``, CUDA groups of another floating dtype (e.g.
+    FP16) are multiplied by the coefficient cast to their dtype, so that
+    ``torch._foreach_mul_`` takes its multi-tensor path rather than one
+    ``mul_`` per grad on the dtype mismatch. Both compute
+    ``dtype(float(g) * float(dtype(coef)))``: the per-grad CUDA ``mul_``
+    casts the 0-dim coefficient to the grads' dtype on load, and the
+    multi-tensor path multiplies by the cast coefficient, with the same
+    float-to-dtype conversion. Not on CPU, whose ``mul_`` uses the coefficient
+    without rounding it, nor for groups with a 0-dim grad, for which the
+    coefficient is not cast in ``mul_`` either."""
+    if not grads:
+        return
+    grouped = _group_tensors_by_device_and_dtype(
+        [cast(List[Optional[torch.Tensor]], grads)]
+    )
+    for (device, dtype), ([device_grads], _) in grouped.items():
+        group = cast(List[torch.Tensor], device_grads)
+        if not _has_foreach_support(group, device):
+            clip_coef_device = clip_coef.to(device)
+            for g in group:
+                g.mul_(clip_coef_device)
+        elif (
+            coef_in_grad_dtype
+            and device.type == "cuda"
+            and dtype.is_floating_point
+            and dtype != clip_coef.dtype
+            and all(g.dim() > 0 for g in group)
+        ):
+            torch._foreach_mul_(group, clip_coef.to(device=device, dtype=dtype))
+        else:
+            torch._foreach_mul_(group, clip_coef.to(device))
 
 
 def _get_grads(

@@ -8,12 +8,14 @@
 # pyre-strict
 
 import json
+import logging
 from copy import deepcopy
 from typing import (
     Any,
     Callable,
     Collection,
     Dict,
+    FrozenSet,
     List,
     Mapping,
     Optional,
@@ -29,6 +31,16 @@ from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.distributed.tensor import DTensor
 
 OptimizerFactory = Callable[[List[Union[torch.Tensor, ShardedTensor]]], optim.Optimizer]
+
+logger: logging.Logger = logging.getLogger(__name__)
+
+# With ``side_stream_small_optimizers``, optimizers with fewer param elements
+# than this step on a side stream.
+_SIDE_STREAM_MAX_NUMEL: int = 1 << 26
+# Device types on which ``side_stream_small_optimizers`` uses a side stream.
+_SIDE_STREAM_DEVICE_TYPES: Tuple[str, ...] = ("cuda",)
+# The side stream of each device, made on first use.
+_SIDE_STREAMS: Dict[torch.device, Any] = {}
 
 
 class KeyedOptimizer(optim.Optimizer):
@@ -319,12 +331,41 @@ class CombinedOptimizer(KeyedOptimizer):
     Combines multiple KeyedOptimizers into one.
 
     Meant to combine different optimizers for different submodules
+
+    Args:
+        optims: the optimizers to combine, optionally with a key each.
+        side_stream_small_optimizers: step the optimizers with fewer than
+            2**26 param elements on a side stream, concurrently with the others
+            on the current stream. The side stream starts after the work
+            already on the current stream, and the current stream continues
+            only after the side stream finishes, so the results are bitwise the
+            same as stepping serially. Only optimizers that are known not to
+            depend on the stream use it: a ``torch.optim.Adam`` or ``AdamW``
+            with ``fused=True`` and initialized state, of plain dense CUDA
+            tensors on one device, wrapped by ``KeyedOptimizerWrapper`` and
+            wrappers that declare themselves stream-safe
+            (``OptimizerWrapper._side_stream_blocker``), with no step hooks,
+            no closure and no param shared with an optimizer on the current
+            stream. The others step on the current stream, in the usual
+            order. Global optimizer step hooks of the side-stream
+            optimizers run with the side stream current. Defaults to False.
     """
 
+    # The defaults for an instance built without __init__ (a pickle restore).
+    _side_stream_small_optimizers: bool = False
+    _side_stream_logged: Optional[Tuple[Tuple[str, ...], ...]] = None
+    # Per set of side-stream candidates (optimizer ids), those of them that
+    # share a param with an optimizer on the current stream; made on first use.
+    _side_stream_shared: Optional[Dict[FrozenSet[int], FrozenSet[int]]] = None
+
     def __init__(
-        self, optims: List[Union[KeyedOptimizer, Tuple[str, KeyedOptimizer]]]
+        self,
+        optims: List[Union[KeyedOptimizer, Tuple[str, KeyedOptimizer]]],
+        side_stream_small_optimizers: bool = False,
     ) -> None:
         self.defaults: Dict[str, Any] = {}
+        self._side_stream_small_optimizers = side_stream_small_optimizers
+        self._side_stream_logged = None
         # Append empty optimizer key if not passed.
         self._optims: List[Tuple[str, KeyedOptimizer]] = []
         for key_value in optims:
@@ -367,8 +408,110 @@ class CombinedOptimizer(KeyedOptimizer):
 
     # pyrefly: ignore[bad-override]
     def step(self, closure: Any = None) -> None:
+        if self._side_stream_small_optimizers and closure is None:
+            side, device = self._side_stream_plan()
+            if side and device is not None:
+                self._step_with_side_stream(side, device)
+                return
         for _, opt in self._optims:
             opt.step(closure=closure)
+
+    def _side_stream_plan(self) -> Tuple[Set[int], Optional[torch.device]]:
+        """The ids of the optimizers that step on the side stream now, and
+        their device; empty if none can."""
+        if torch.compiler.is_compiling():
+            return set(), None
+        side: List[Tuple[str, KeyedOptimizer]] = []
+        kept: List[str] = []
+        devices: Set[torch.device] = set()
+        for key, opt in self._optims:
+            reason, device = _side_stream_blocker(opt)
+            if reason is None:
+                assert device is not None
+                side.append((key, opt))
+                devices.add(device)
+            else:
+                kept.append(f"{key or '<unnamed>'} ({reason})")
+        if len(devices) > 1:
+            kept += [f"{key or '<unnamed>'} (on several devices)" for key, _ in side]
+            side = []
+        shared = self._side_stream_shared_params(frozenset(id(o) for _, o in side))
+        if shared:
+            kept += [
+                f"{key or '<unnamed>'} (shares a param with an optimizer on the "
+                "current stream)"
+                for key, opt in side
+                if id(opt) in shared
+            ]
+            side = [(key, opt) for key, opt in side if id(opt) not in shared]
+        self._log_side_stream_plan(side, kept)
+        return {id(opt) for _, opt in side}, devices.pop() if side else None
+
+    def _side_stream_shared_params(self, candidates: FrozenSet[int]) -> FrozenSet[int]:
+        """The ids of the optimizers in ``candidates`` that share a param with
+        an optimizer stepping on the current stream, whose concurrent steps
+        would race; with those moved to the current stream too. Computed once
+        per set of candidates."""
+        if not candidates:
+            return frozenset()
+        if self._side_stream_shared is None:
+            self._side_stream_shared = {}
+        cached = self._side_stream_shared.get(candidates)
+        if cached is not None:
+            return cached
+        params = {
+            id(opt): {id(p) for p in opt.params.values()} for _, opt in self._optims
+        }
+        moved: Set[int] = set()
+        while True:
+            current: Set[int] = set()
+            for i, ids in params.items():
+                if i not in candidates or i in moved:
+                    current |= ids
+            newly = {i for i in candidates - moved if params[i] & current}
+            if not newly:
+                break
+            moved |= newly
+        result = frozenset(moved)
+        self._side_stream_shared[candidates] = result
+        return result
+
+    def _log_side_stream_plan(
+        self, side: List[Tuple[str, KeyedOptimizer]], kept: List[str]
+    ) -> None:
+        plan = (tuple(key for key, _ in side), tuple(kept))
+        if plan == self._side_stream_logged:
+            return
+        self._side_stream_logged = plan
+        numel = sum(_param_numel(_unwrap(opt)) for _, opt in side)
+        logger.info(
+            f"CombinedOptimizer: {len(side)} optimizers "
+            f"({', '.join(key or '<unnamed>' for key, _ in side)}; {numel} "
+            "elements) step on a side stream; the current stream keeps "
+            f"{'; '.join(kept) or 'nothing'}"
+        )
+
+    def _step_with_side_stream(self, side: Set[int], device: torch.device) -> None:
+        """Steps the optimizers in order, those in ``side`` on the side stream
+        of ``device``, which first waits for the current stream; the current
+        stream waits for the side stream at the end. Tensors that the side
+        stream allocates and that outlive the step (e.g. clipping norms) are
+        safe to read on the current stream after the join, and their blocks
+        are only reused by the side stream in a later step, after it waited
+        for the current stream again."""
+        streams = torch.get_device_module(device)
+        current = streams.current_stream(device)
+        side_stream = _side_stream(device)
+        side_stream.wait_stream(current)
+        try:
+            for _, opt in self._optims:
+                if id(opt) in side:
+                    with streams.stream(side_stream):
+                        opt.step()
+                else:
+                    opt.step()
+        finally:
+            current.wait_stream(side_stream)
 
     @property
     def optimizers(self) -> List[Tuple[str, KeyedOptimizer]]:
@@ -476,6 +619,19 @@ class OptimizerWrapper(KeyedOptimizer):
     def __repr__(self) -> str:
         return self._optimizer.__repr__()
 
+    def _side_stream_blocker(self) -> Optional[str]:
+        """
+        Why this wrapper's step may not run on a side stream
+        (``CombinedOptimizer(side_stream_small_optimizers=True)``), or None.
+
+        A wrapper is stream-safe if its step only adds host bookkeeping and
+        stream-ordered device ops on the current stream around the wrapped
+        step: no collectives, host syncs or other streams. Wrappers declare it
+        by overriding this method in their own class; subclasses that do not
+        override it are not stream-safe, whatever their base class declares.
+        """
+        return f"{type(self).__name__} is not a known stream-safe wrapper"
+
     def zero_grad(self, set_to_none: bool = False) -> None:
         self._optimizer.zero_grad(set_to_none=set_to_none)
 
@@ -511,3 +667,96 @@ class OptimizerWrapper(KeyedOptimizer):
     def update_hyper_parameters(self, params_dict: Dict[str, Any]) -> None:
         if hasattr(self._optimizer, "update_hyper_parameters"):
             self._optimizer.update_hyper_parameters(params_dict)
+
+
+def _side_stream(device: torch.device) -> Any:
+    stream = _SIDE_STREAMS.get(device)
+    if stream is None:
+        stream = (
+            torch.cuda.Stream(device=device)
+            if device.type == "cuda"
+            else torch.get_device_module(device).Stream()
+        )
+        _SIDE_STREAMS[device] = stream
+    return stream
+
+
+def _unwrap(opt: KeyedOptimizer) -> Any:
+    """The innermost optimizer under ``OptimizerWrapper`` and
+    ``KeyedOptimizerWrapper`` layers."""
+    o: Any = opt
+    while isinstance(o, (OptimizerWrapper, KeyedOptimizerWrapper)):
+        o = o._optimizer
+    return o
+
+
+def _param_numel(inner: optim.Optimizer) -> int:
+    return sum(p.numel() for group in inner.param_groups for p in group["params"])
+
+
+def _has_step_hooks(o: Any) -> bool:
+    return bool(
+        getattr(o, "_optimizer_step_pre_hooks", None)
+        or getattr(o, "_optimizer_step_post_hooks", None)
+    )
+
+
+def _side_stream_blocker(
+    opt: KeyedOptimizer,
+) -> Tuple[Optional[str], Optional[torch.device]]:
+    """Why ``opt`` steps on the current stream now (or None), and else the
+    device of its params."""
+    o: Any = opt
+    while not isinstance(o, KeyedOptimizerWrapper):
+        if not isinstance(o, OptimizerWrapper):
+            return f"{type(o).__name__} is not a known stream-safe wrapper", None
+        if "_side_stream_blocker" not in type(o).__dict__:
+            return OptimizerWrapper._side_stream_blocker(o), None
+        reason = o._side_stream_blocker()
+        if reason is not None:
+            return reason, None
+        if _has_step_hooks(o):
+            return f"{type(o).__name__} has step hooks", None
+        o = o._optimizer
+    if type(o) is not KeyedOptimizerWrapper:
+        return f"{type(o).__name__} is not a known stream-safe wrapper", None
+    inner = o._optimizer
+    if type(inner) not in (optim.Adam, optim.AdamW) or not all(
+        group.get("fused") for group in inner.param_groups
+    ):
+        return f"{type(inner).__name__} is not a fused torch Adam(W)", None
+    if _has_step_hooks(o) or _has_step_hooks(inner):
+        return "it has step hooks", None
+    if _param_numel(inner) >= _SIDE_STREAM_MAX_NUMEL:
+        return f"at least {_SIDE_STREAM_MAX_NUMEL} elements", None
+    return _side_stream_ready(inner)
+
+
+def _side_stream_ready(
+    inner: optim.Optimizer,
+) -> Tuple[Optional[str], Optional[torch.device]]:
+    """Why the params of ``inner`` cannot be stepped on a side stream now (or
+    None), and their device. Optimizer state must be initialized, so the side
+    stream never allocates long-lived state."""
+    device: Optional[torch.device] = None
+    for group in inner.param_groups:
+        for p in group["params"]:
+            grad = p.grad
+            if grad is None:
+                continue
+            if (
+                type(p) not in (torch.Tensor, torch.nn.Parameter)
+                or type(grad) is not torch.Tensor
+                or grad.layout != torch.strided
+            ):
+                return "a param or grad is not a plain dense tensor", None
+            if device is not None and p.device != device:
+                return "its params are on several devices", None
+            device = p.device
+            if not inner.state.get(p):
+                return "its state is not initialized yet", None
+    if device is None:
+        return "no param has a grad", None
+    if device.type not in _SIDE_STREAM_DEVICE_TYPES:
+        return f"{device.type} is not a supported device type", None
+    return None, device
