@@ -138,6 +138,44 @@ class PermutePooledEmbeddingsTest(unittest.TestCase):
 
         torch.testing.assert_close(actual.cpu(), _reference(pooled))
 
+    @requires_tpu
+    def test_cached_col_perms_reuse_and_invalidation(self) -> None:
+        self._setup_tpu()
+        from torchrec.experimental.torch_tpu.pallas import impl
+
+        device = torch.device("tpu")
+        offset_dim_list, permute_list = _metadata(device)
+        width = sum(EMBEDDING_DIMS)
+        col1, inv1 = impl._get_cached_col_perms(
+            offset_dim_list, permute_list, width, device
+        )
+        col2, inv2 = impl._get_cached_col_perms(
+            offset_dim_list, permute_list, width, device
+        )
+        self.assertIs(col1, col2)
+        self.assertIs(inv1, inv2)
+
+        # In-place mutation increments _version and must recompute.
+        permute_list.copy_(
+            torch.tensor(
+                list(reversed(EMBEDDING_ORDER)), dtype=torch.int32, device=device
+            )
+        )
+        col3, inv3 = impl._get_cached_col_perms(
+            offset_dim_list, permute_list, width, device
+        )
+        self.assertIsNot(col1, col3)
+        self.assertIsNot(inv1, inv3)
+
+        pooled = torch.randn((BATCH_SIZE, width), dtype=torch.float32)
+        actual = torch.ops.torchrec.permute_pooled_embs(
+            pooled.to(device), offset_dim_list, permute_list
+        )
+        torch.testing.assert_close(
+            actual.cpu(),
+            _reference(pooled, EMBEDDING_DIMS, list(reversed(EMBEDDING_ORDER))),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
