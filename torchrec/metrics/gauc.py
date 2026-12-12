@@ -10,6 +10,7 @@
 from typing import Any, cast, Dict, List, Optional, Type
 
 import torch
+import torch.nn.functional as F
 from torch.autograd.profiler import record_function
 from torchrec.metrics.metrics_namespace import MetricName, MetricNamespace, MetricPrefix
 from torchrec.metrics.rec_metric import (
@@ -58,11 +59,49 @@ def compute_gauc_3d(
         pos_mask = sorted_labels
         neg_mask = 1 - sorted_labels
 
-        # cumulative negative *weight* that appear **before** each position
-        cum_neg_weight = torch.cumsum(sorted_weights * neg_mask, dim=-1)
+        # cumulative negative *weight* up to and including each position
+        neg_weight = sorted_weights * neg_mask
+        cum_neg_weight = torch.cumsum(neg_weight, dim=-1)
 
-        # contribution of every positive example: w_pos * (sum w_neg ranked lower)
-        contrib = pos_mask * sorted_weights * cum_neg_weight
+        # Negatives tied with a positive count 1/2, as in
+        # sklearn.metrics.roc_auc_score, so the result does not depend on the
+        # order of tied samples. For every position, find the negative weight
+        # ranked strictly lower than its tie group and the negative weight
+        # ranked lower or tied with it. cum_neg_weight is nondecreasing, so 0 and
+        # the total negative weight are neutral fill values for cummax/cummin
+        # (and keep integer weights working).
+        sorted_predictions = predictions.gather(-1, sorted_indices)
+        tie_break = sorted_predictions.diff(dim=-1) != 0
+        is_group_start = F.pad(tie_break, [1, 0], value=True)
+        is_group_end = F.pad(tie_break, [0, 1], value=True)
+        neg_weight_lower = (
+            torch.where(
+                is_group_start,
+                cum_neg_weight - neg_weight,
+                torch.zeros_like(cum_neg_weight),
+            )
+            .cummax(dim=-1)
+            .values
+        )
+        neg_weight_lower_or_tied = (
+            torch.where(
+                is_group_end,
+                cum_neg_weight,
+                cum_neg_weight[..., -1:].expand_as(cum_neg_weight),
+            )
+            .flip(-1)
+            .cummin(dim=-1)
+            .values.flip(-1)
+        )
+
+        # contribution of every positive example:
+        # w_pos * (sum w_neg ranked lower + 1/2 sum w_neg tied)
+        contrib = (
+            pos_mask
+            * sorted_weights
+            * 0.5
+            * (neg_weight_lower + neg_weight_lower_or_tied)
+        )
         numerator = contrib.sum(-1)  # [n_task, n_group]
 
         w_pos = (pos_mask * sorted_weights).sum(-1)  # [n_task, n_group]
