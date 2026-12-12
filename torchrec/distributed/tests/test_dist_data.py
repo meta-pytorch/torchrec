@@ -2145,42 +2145,66 @@ class GetRecatOverflowTest(unittest.TestCase):
     )
     def test_cached_get_recat_matches_uncached_cuda(self) -> None:
         device = torch.device("cuda", torch.cuda.current_device())
-        for local_split, num_splits, stagger, batch_size_per_rank in [
-            (3, 4, 1, None),
-            (3, 4, 2, [8, 8, 8, 8]),
-            (3, 4, 1, [8, 16, 0, 4]),
-            (5, 8, 2, [1, 2, 3, 4, 5, 6, 7, 8]),
-            (5, 8, 4, [0, 7, 0, 7, 3, 3, 9, 1]),
-        ]:
-            with self.subTest(
-                local_split=local_split,
-                num_splits=num_splits,
-                stagger=stagger,
-                batch_size_per_rank=batch_size_per_rank,
-            ):
-                uncached = none_throws(
-                    _get_recat(
-                        local_split=local_split,
-                        num_splits=num_splits,
-                        stagger=stagger,
-                        device=device,
-                        batch_size_per_rank=batch_size_per_rank,
+        flag_off: Dict[
+            Tuple[int, int, int, Optional[Tuple[int, ...]]], torch.Tensor
+        ] = {}
+        for pinned_list_copy in ("0", "1"):
+            for local_split, num_splits, stagger, batch_size_per_rank in [
+                (3, 4, 1, None),
+                (3, 4, 2, [8, 8, 8, 8]),
+                (3, 4, 1, [8, 16, 0, 4]),
+                (5, 8, 2, [1, 2, 3, 4, 5, 6, 7, 8]),
+                (5, 8, 4, [0, 7, 0, 7, 3, 3, 9, 1]),
+            ]:
+                with self.subTest(
+                    pinned_list_copy=pinned_list_copy,
+                    local_split=local_split,
+                    num_splits=num_splits,
+                    stagger=stagger,
+                    batch_size_per_rank=batch_size_per_rank,
+                ), patch.dict(
+                    os.environ, {dist_data.PINNED_LIST_COPY_ENV: pinned_list_copy}
+                ):
+                    # The cache would otherwise return tensors built under the
+                    # previous flag value.
+                    dist_data._get_recat_data_cached.cache_clear()
+                    uncached = none_throws(
+                        _get_recat(
+                            local_split=local_split,
+                            num_splits=num_splits,
+                            stagger=stagger,
+                            device=device,
+                            batch_size_per_rank=batch_size_per_rank,
+                        )
                     )
-                )
-                cached = none_throws(
-                    _get_recat(
-                        local_split=local_split,
-                        num_splits=num_splits,
-                        stagger=stagger,
-                        device=device,
-                        batch_size_per_rank=batch_size_per_rank,
-                        cached=True,
+                    cached = none_throws(
+                        _get_recat(
+                            local_split=local_split,
+                            num_splits=num_splits,
+                            stagger=stagger,
+                            device=device,
+                            batch_size_per_rank=batch_size_per_rank,
+                            cached=True,
+                        )
                     )
-                )
 
-                self.assertEqual(cached.device, device)
-                self.assertEqual(cached.dtype, torch.int32)
-                self.assertTrue(torch.equal(uncached, cached))
+                    self.assertEqual(cached.device, device)
+                    self.assertEqual(cached.dtype, torch.int32)
+                    self.assertTrue(torch.equal(uncached, cached))
+                    key = (
+                        local_split,
+                        num_splits,
+                        stagger,
+                        (
+                            None
+                            if batch_size_per_rank is None
+                            else tuple(batch_size_per_rank)
+                        ),
+                    )
+                    if pinned_list_copy == "0":
+                        flag_off[key] = uncached
+                    else:
+                        self.assertTrue(torch.equal(uncached, flag_off[key]))
 
     @given(
         local_split=st.integers(min_value=0, max_value=16),
