@@ -740,6 +740,16 @@ def column_wise(
                 world_size,
                 col_wise_shard_dim=shard_dim,
             )
+            # The shard width is rounded up to a multiple of 4 that divides the
+            # column dim, which can leave fewer shards than ranks.
+            if len(size_and_offsets) != len(ranks):
+                raise ValueError(
+                    f"column dim of {param.shape[1]} split into {len(ranks)} ranks "
+                    f"gives {shard_dim} columns per rank, which is not a valid "
+                    f"column-wise shard width (it must be a multiple of 4). "
+                    f"Use a number of ranks that gives such a width, or pass "
+                    f"size_per_rank."
+                )
 
             size_offset_ranks = []
             for (size, offset), rank in zip(size_and_offsets, ranks):
