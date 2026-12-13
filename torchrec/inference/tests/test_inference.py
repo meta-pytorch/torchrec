@@ -21,13 +21,14 @@ from torchrec.distributed.fused_params import (
     FUSED_PARAM_REGISTER_TBE_BOOL,
 )
 from torchrec.distributed.global_settings import set_propogate_device
+from torchrec.distributed.planner.partitioners import MemoryBalancedPartitioner
 from torchrec.distributed.quant_embeddingbag import QuantEmbeddingBagCollectionSharder
 from torchrec.distributed.test_utils.test_model import (
     ModelInput,
     TestOverArchRegroupModule,
     TestSparseNN,
 )
-from torchrec.distributed.types import ModuleSharder
+from torchrec.distributed.types import EmbeddingModuleShardingPlan, ModuleSharder
 
 from torchrec.inference.dlrm_predict import (
     create_training_batch,
@@ -367,6 +368,66 @@ class InferenceTest(unittest.TestCase):
                             spec[1],
                             expected_num_embeddings[spec[0]],
                         )
+
+    def _rows_per_rank(
+        self,
+        tables: List[EmbeddingBagConfig],
+        partitioner: MemoryBalancedPartitioner | None,
+    ) -> List[int]:
+        model = TestSparseNN(
+            tables=tables,
+            weighted_tables=[],
+            num_float_features=10,
+            dense_device=torch.device("cpu"),
+            sparse_device=torch.device("cpu"),
+        )
+        model.eval()
+        # A cuda compute device puts table storage in HBM, which is what
+        # MemoryBalancedPartitioner balances; the explicit cap keeps planning
+        # independent of the test host's GPUs.
+        _, plan = shard_quant_model(
+            quantize_inference_model(model),
+            world_size=2,
+            compute_device="cuda",
+            sharding_device="meta",
+            device_memory_size=1024 * 1024 * 1024,
+            partitioner=partitioner,
+        )
+        num_embeddings = {table.name: table.num_embeddings for table in tables}
+        rows_per_rank = [0, 0]
+        for module_plan in plan.plan.values():
+            table_plan = cast(EmbeddingModuleShardingPlan, module_plan)
+            for table_name, parameter_sharding in table_plan.items():
+                ranks = parameter_sharding.ranks
+                assert ranks is not None
+                (rank,) = ranks
+                rows_per_rank[rank] += num_embeddings[table_name]
+        return rows_per_rank
+
+    def test_shard_quant_model_memory_balanced_partitioner(self) -> None:
+        # Equal dims give every table the same lookup cost, so the default
+        # partitioner balances table counts and ignores rows; the two large
+        # tables can land on one rank. The partitioner searches in 10 MB steps,
+        # so the large tables must differ from the small ones by more than that.
+        large, small = 1_000_000, 10
+        tables = [
+            EmbeddingBagConfig(
+                num_embeddings=large if i in (0, 2) else small,
+                embedding_dim=16,
+                name=f"table_{i}",
+                feature_names=[f"feature_{i}"],
+            )
+            for i in range(8)
+        ]
+
+        default_rows = self._rows_per_rank(tables, partitioner=None)
+        balanced_rows = self._rows_per_rank(
+            tables, partitioner=MemoryBalancedPartitioner()
+        )
+
+        self.assertEqual(sum(balanced_rows), sum(default_rows))
+        self.assertEqual(sorted(balanced_rows), [large + 3 * small] * 2)
+        self.assertLessEqual(max(balanced_rows), max(default_rows))
 
     def test_sharded_quantized_lengths_to_tbe(self) -> None:
         set_propogate_device(True)

@@ -39,6 +39,7 @@ from torchrec.distributed.planner.shard_estimators import (
 from torchrec.distributed.planner.storage_reservations import (
     FixedPercentageStorageReservation,
 )
+from torchrec.distributed.planner.types import Partitioner
 from torchrec.distributed.quant_embedding import QuantEmbeddingCollectionSharder
 from torchrec.distributed.quant_embeddingbag import (
     QuantEmbeddingBagCollectionSharder,
@@ -497,6 +498,7 @@ def shard_quant_model(
     constraints: Optional[Dict[str, ParameterConstraints]] = None,
     ddr_cap: Optional[int] = None,
     sharding_plan: Optional[ShardingPlan] = None,
+    partitioner: Optional[Partitioner] = None,
 ) -> Tuple[torch.nn.Module, ShardingPlan]:
     """
     Shard a quantized TorchRec model, used for generating the most optimal model for inference and
@@ -513,6 +515,8 @@ def shard_quant_model(
         device_memory_size (Optional[int]): the memory limit for cuda devices, default to None
         constraints (Optional[Dict[str, ParameterConstraints]]): constraints to use for sharding, default to None
             which will then implement default constraints with QuantEmbeddingBagCollection being sharded TableWise
+        partitioner (Optional[Partitioner]): partitioner the planner places shards with, default to None
+            which keeps the planner's GreedyPerfPartitioner. Ignored when sharding_plan is given
 
     Returns:
         Tuple[torch.nn.Module, ShardingPlan]: the sharded model and the sharding plan
@@ -605,6 +609,7 @@ def shard_quant_model(
         storage_reservation=FixedPercentageStorageReservation(
             percentage=0.0,
         ),
+        partitioner=partitioner,
         # pyrefly: ignore[missing-argument]
     ).plan(
         # pyrefly: ignore[bad-argument-type]
