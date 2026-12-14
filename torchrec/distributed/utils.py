@@ -13,9 +13,10 @@ import pdb  # noqa
 import sys
 from collections import OrderedDict
 from collections.abc import Collection, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Set, Tuple, Type, TypeVar, Union
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Type, TypeVar, Union
 
 import torch
 import torch.distributed as dist
@@ -89,6 +90,29 @@ def init_data_parallel_state(
         params_and_buffers_to_ignore=params_to_ignore,
         broadcast_buffers=broadcast_buffers,
     )
+
+
+_ZERO_WEIGHT_NO_UPDATE: ContextVar[bool] = ContextVar(
+    "torchrec_zero_weight_no_update", default=False
+)
+
+
+@contextmanager
+def zero_weight_no_update() -> Iterator[None]:
+    """Within this scope, a sequence EmbeddingCollection lookup whose KJT carries
+    weights looks up weight-0 positions without autograd, so a row read only at
+    weight 0 gets no optimizer step. Index dedup sums each row's weights, so the
+    weights must be non-negative. The split happens in the lookup's forward, so
+    the scope need not cover backward."""
+    token = _ZERO_WEIGHT_NO_UPDATE.set(True)
+    try:
+        yield
+    finally:
+        _ZERO_WEIGHT_NO_UPDATE.reset(token)
+
+
+def zero_weight_skips_update() -> bool:
+    return _ZERO_WEIGHT_NO_UPDATE.get()
 
 
 def is_twrw_multi_group_enabled() -> bool:
