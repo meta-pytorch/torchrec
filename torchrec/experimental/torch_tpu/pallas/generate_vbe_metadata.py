@@ -149,3 +149,13 @@ def generate_vbe_metadata_sc(
         _inner()
 
     return _kernel(chunk_metadata)
+
+
+@functools.partial(jax.jit, static_argnames=["cap_bags"])
+def build_vbe_row_offsets_jax(
+    cap_bags: int, b_offsets: jax.Array, deltas: jax.Array
+) -> jax.Array:
+    """Build bucketed VBE row_offsets on TPU via a single scatter-add + cumsum."""
+    buf = jnp.zeros((cap_bags + 1,), dtype=jnp.int32)
+    buf = buf.at[b_offsets].add(deltas)
+    return jnp.cumsum(buf[:-1], dtype=jnp.int32)

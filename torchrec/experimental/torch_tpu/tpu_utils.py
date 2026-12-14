@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable, Sequence
 from importlib import import_module
-from typing import Any, ParamSpec, TypeVar
+from typing import Any, cast, ParamSpec, TypeVar
 
 import torch
 from torchrec.pt2.checks import is_torchdynamo_compiling
@@ -114,8 +114,55 @@ def tpu_defer_never(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapper
 
 
+def _pad_1d_tpu_from_base(
+    x: torch.Tensor, capacity: int, zero_tail: bool
+) -> torch.Tensor | None:
+    zp_base = getattr(x, "_tpu_zero_padded_base", None)
+    if (
+        isinstance(zp_base, torch.Tensor)
+        and zp_base.ndim == 1
+        and zp_base.dtype == x.dtype
+        and zp_base.is_contiguous()
+        and x.storage_offset() == 0
+        and zp_base.numel() == capacity
+    ):
+        return zp_base
+    if zero_tail:
+        return None
+    base = x._base
+    if (
+        base is None
+        or base.ndim != 1
+        or base.dtype != x.dtype
+        or not base.is_contiguous()
+        or not x.is_contiguous()
+        or x.storage_offset() != 0
+        or base.numel() < x.numel()
+        or base.numel() > capacity
+    ):
+        return None
+    b_len = base.numel()
+    if b_len == capacity:
+        return base
+    out = base.new_zeros((capacity,))
+    sync_tpu_tensors([out])
+    out[:b_len] = base
+    sync_tpu_tensors([out])
+    return out
+
+
+def mark_tpu_bucketed_cumsum(view: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
+    """Attach a bucketed cumsum backing tensor to a sliced view for zero-copy reuse."""
+    setattr(view, "_tpu_bucketed_cumsum", base)  # noqa: B010
+    return view
+
+
 def pad_1d_tpu(
-    x: torch.Tensor, capacity: int, *, fill_last: bool = False
+    x: torch.Tensor,
+    capacity: int,
+    *,
+    fill_last: bool = False,
+    zero_tail: bool = True,
 ) -> torch.Tensor:
     """Pad a 1-D tensor to ``capacity`` while avoiding XLA bool-mask fusion on TPU.
 
@@ -129,7 +176,19 @@ def pad_1d_tpu(
     if capacity < n:
         raise ValueError(f"pad_1d_tpu: capacity ({capacity}) < numel ({n})")
     if x.device.type == "tpu":
+        if not fill_last and n > 0:
+            reused = _pad_1d_tpu_from_base(x, capacity, zero_tail)
+            if reused is not None:
+                return reused
         if fill_last and n > 0:
+            bucketed_off: torch.Tensor | None = getattr(x, "_tpu_bucketed_cumsum", None)
+            if (
+                bucketed_off is not None
+                and bucketed_off.numel() == capacity
+                and bucketed_off.dtype == x.dtype
+                and bucketed_off.storage_offset() == 0
+            ):
+                return bucketed_off
             out = x[-1:].expand(capacity).clone()
         else:
             out = x.new_zeros((capacity,))
@@ -146,7 +205,9 @@ def pad_1d_tpu(
     return out
 
 
-def pad_2d_rows_tpu(x: torch.Tensor, capacity: int) -> torch.Tensor:
+def pad_2d_rows_tpu(
+    x: torch.Tensor, capacity: int, *, zero_tail: bool = True
+) -> torch.Tensor:
     """
     Pad dim 0 of a 2-D tensor to ``capacity`` rows, avoiding XLA bool-mask fusion.
 
@@ -157,6 +218,24 @@ def pad_2d_rows_tpu(x: torch.Tensor, capacity: int) -> torch.Tensor:
         return x
     if capacity < n_rows:
         raise ValueError(f"pad_2d_rows_tpu: capacity ({capacity}) < n_rows ({n_rows})")
+    if x.device.type == "tpu" and not zero_tail and n_rows > 0:
+        base = x._base
+        if (
+            base is not None
+            and base.ndim == 2
+            and base.dtype == x.dtype
+            and base.shape[1] == cols
+            and base.is_contiguous()
+            and x.is_contiguous()
+            and x.storage_offset() == 0
+            and n_rows <= base.shape[0] <= capacity
+        ):
+            b_rows = base.shape[0]
+            out = base.new_zeros((capacity, cols))
+            sync_tpu_tensors([out])
+            out[:b_rows] = base
+            sync_tpu_tensors([out])
+            return out
     out = x.new_zeros((capacity, cols))
     if x.device.type == "tpu":
         sync_tpu_tensors([out])
@@ -167,3 +246,40 @@ def pad_2d_rows_tpu(x: torch.Tensor, capacity: int) -> torch.Tensor:
     if n_rows > 0:
         out[:n_rows] = x
     return out
+
+
+class _ZeroCopyBucketSlice(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, num_rows: int) -> torch.Tensor:
+        ctx.cap_rows = x.shape[0]
+        return x[:num_rows]
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, *grad_outputs: Any
+    ) -> tuple[torch.Tensor, None]:
+        (grad_out,) = grad_outputs
+        cap = ctx.cap_rows
+        base = grad_out._base
+        if (
+            grad_out.device.type == "tpu"
+            and base is not None
+            and base.ndim == 2
+            and base.dtype == grad_out.dtype
+            and base.shape[1] == grad_out.shape[1]
+            and base.is_contiguous()
+            and grad_out.is_contiguous()
+            and grad_out.storage_offset() == 0
+            and base.shape[0] >= cap
+        ):
+            return base[:cap], None
+        return pad_2d_rows_tpu(grad_out, cap), None
+
+
+def slice_bucketed_rows_tpu(x: torch.Tensor, num_rows: int) -> torch.Tensor:
+    """Slice dim 0 of a bucket-padded 2-D tensor without dynamic ``slice_backward`` compiles."""
+    if num_rows == x.shape[0]:
+        return x
+    if x.requires_grad and torch.is_grad_enabled():
+        return cast(torch.Tensor, _ZeroCopyBucketSlice.apply(x, num_rows))
+    return x[:num_rows]

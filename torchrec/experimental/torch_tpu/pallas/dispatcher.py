@@ -22,6 +22,7 @@ from torchrec.experimental.torch_tpu.pallas import (
 )
 from torchrec.experimental.torch_tpu.tpu_utils import (
     bucket_capacity,
+    mark_tpu_bucketed_cumsum,
     pad_1d_tpu,
     tpu_defer_never,
 )
@@ -74,7 +75,7 @@ def permute_2D_sparse_data(
         if permuted_lengths_sum > 0 and not values.requires_grad:
             cap_in = bucket_capacity(values.numel())
             cap_out = bucket_capacity(permuted_lengths_sum)
-            vals_in = pad_1d_tpu(values, cap_in)
+            vals_in = pad_1d_tpu(values, cap_in, zero_tail=False)
             vals_in = (
                 vals_in.to(torch.int32) if vals_in.dtype == torch.int64 else vals_in
             )
@@ -122,7 +123,7 @@ def permute_1D_sparse_data(
         if permuted_lengths_sum > 0 and not indices.requires_grad:
             cap_in = bucket_capacity(indices.numel())
             cap_out = bucket_capacity(permuted_lengths_sum)
-            idx_in = pad_1d_tpu(indices, cap_in)
+            idx_in = pad_1d_tpu(indices, cap_in, zero_tail=False)
             idx_in = idx_in.to(torch.int32) if idx_in.dtype == torch.int64 else idx_in
             permuted_lengths, permuted_indices = _permute_1d_sparse_data(
                 permute=permute.to(torch.int32),
@@ -259,7 +260,7 @@ def segment_sum_csr_tpu(
     n = values.numel()
     if batch_size == 1 and n > 0 and values.ndim == 1 and not values.requires_grad:
         cap = bucket_capacity(n, min_capacity=1024)
-        values_in = pad_1d_tpu(values, cap)
+        values_in = pad_1d_tpu(values, cap, zero_tail=False)
         values_i32 = (
             values_in.to(torch.int32) if values_in.dtype == torch.int64 else values_in
         )
@@ -277,9 +278,7 @@ def asynchronous_complete_cumsum_tpu(array):
         padded = pad_1d_tpu(array, cap)
         padded_i32 = padded.to(torch.int32) if padded.dtype != torch.int32 else padded
         out = _complete_cumsum(array=padded_i32)
-        res = out[: n + 1]
-        setattr(res, "_tpu_bucketed_cumsum", out)  # noqa: B010
-        return res
+        return mark_tpu_bucketed_cumsum(out[: n + 1], out)
     return _complete_cumsum(array=array.to(torch.int32))
 
 

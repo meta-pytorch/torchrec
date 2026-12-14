@@ -24,6 +24,7 @@ from torchrec.experimental.torch_tpu.pallas import ops  # noqa: F401
 from torchrec.experimental.torch_tpu.tpu_utils import (
     bucket_capacity,
     pad_1d_tpu,
+    slice_bucketed_rows_tpu,
     tpu_defer_never,
 )
 
@@ -404,8 +405,18 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
                 device=self.device,
             ),
         )
-        self._feature_row_offsets_cpu: torch.Tensor = torch.tensor(
-            [*feature_row_offsets, 0], dtype=torch.int32
+        feature_row_deltas = [
+            feature_row_offsets[0],
+            *(b - a for a, b in zip(feature_row_offsets, feature_row_offsets[1:])),
+            -feature_row_offsets[-1],
+        ]
+        # Citrine C3: build feature row-offset deltas directly on device.
+        self.register_buffer(
+            "_feature_row_deltas",
+            torch.tensor(feature_row_deltas, dtype=torch.int32, device=self.device),
+        )
+        self._single_zero_feature: bool = (
+            len(feature_row_offsets) == 1 and feature_row_offsets[0] == 0
         )
         self._cached_row_offsets: Optional[torch.Tensor]
         self.register_buffer("_cached_row_offsets", None, persistent=False)
@@ -538,30 +549,35 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
         pad_bags = cap_bags - num_bags
 
         cache_key: int | tuple[int, ...] = (
-            (*batch_sizes_per_feature, cap_bags)
-            if batch_sizes_per_feature is not None
-            else fixed_batch_size
+            cap_bags
+            if (batch_sizes_per_feature is not None and self._single_zero_feature)
+            else (
+                (*batch_sizes_per_feature, cap_bags)
+                if batch_sizes_per_feature is not None
+                else fixed_batch_size
+            )
         )
         row_offsets = self._cached_row_offsets
         if row_offsets is None or self._cached_row_offsets_batch_size != cache_key:
             if batch_sizes_per_feature is not None:
-                # Build bucketed VBE row_offsets on CPU -> H2D DMA so torch.repeat_interleave
-                # never compiles per-step unrolled compare/select binaries on TPU.
-                w_cpu = (
-                    self._feature_row_offsets_cpu
-                    if pad_bags > 0
-                    else self._feature_row_offsets_cpu[:-1]
-                )
-                repeats_cpu = (
-                    (*batch_sizes_per_feature, pad_bags)
-                    if pad_bags > 0
-                    else batch_sizes_per_feature
-                )
-                row_offsets = torch.repeat_interleave(
-                    w_cpu,
-                    torch.tensor(repeats_cpu, dtype=torch.int32),
-                    output_size=cap_bags,
-                ).to(self.weights.device)
+                if self._single_zero_feature:
+                    # Single-feature VBE table has row_offset == 0 for every bag -> cache by cap_bags only.
+                    # Citrine C3: allocate zeros directly on device.
+                    row_offsets = torch.zeros(
+                        cap_bags, dtype=torch.int32, device=self.weights.device
+                    )
+                else:
+                    # Build bucketed VBE row_offsets on TPU via 1-op JAX scatter-add + cumsum.
+                    b_off_list = [0, *accumulate(batch_sizes_per_feature)]
+                    # Citrine C3: build tiny boundary index list directly on device.
+                    b_off_t = torch.tensor(
+                        b_off_list, dtype=torch.int32, device=self.weights.device
+                    )
+                    row_offsets = torch.ops.torchrec.build_vbe_row_offsets(
+                        cap_bags,
+                        b_off_t,
+                        cast(torch.Tensor, self._feature_row_deltas),
+                    )
             else:
                 row_offsets = torch.repeat_interleave(
                     cast(torch.Tensor, self.weights_offsets), fixed_batch_size
@@ -571,21 +587,10 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
             self._cached_row_offsets_batch_size = cache_key
 
         if pad_bags > 0 or offsets.storage_offset() != 0:
-            bucketed_off: Optional[torch.Tensor] = getattr(
-                orig_offsets, "_tpu_bucketed_cumsum", None
-            )
-            if (
-                bucketed_off is not None
-                and bucketed_off.numel() == cap_bags + 1
-                and bucketed_off.dtype == torch.int32
-                and bucketed_off.storage_offset() == 0
-            ):
-                offsets = bucketed_off
-            else:
-                offsets = pad_1d_tpu(offsets, cap_bags + 1, fill_last=True)
+            offsets = pad_1d_tpu(offsets, cap_bags + 1, fill_last=True)
 
         bucket = bucket_capacity(indices.numel(), min_capacity=self.BUCKET_CAPACITY)
-        indices = pad_1d_tpu(indices, bucket)
+        indices = pad_1d_tpu(indices, bucket, zero_tail=False)
 
         # Need VBE metadata (on device) to re-order from feature-major order to rank-major order
         vbe_metadata = generate_vbe_metadata(
@@ -604,13 +609,17 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
             and vbe_metadata.max_B_feature_rank > 0
             else vbe_metadata.max_B_feature_rank
         )
-        row_output_offsets = ops.generate_vbe_row_output_offsets(
-            vbe_metadata.B_offsets,
-            vbe_metadata.B_offsets_rank_per_feature,
-            vbe_metadata.output_offsets_feature_rank,
-            num_bags=cap_bags,
-            emb_dim=self.max_D,
-            max_B_feature_rank=max_b_arg,
+        row_output_offsets = (
+            None
+            if self._single_zero_feature
+            else ops.generate_vbe_row_output_offsets(
+                vbe_metadata.B_offsets,
+                vbe_metadata.B_offsets_rank_per_feature,
+                vbe_metadata.output_offsets_feature_rank,
+                num_bags=cap_bags,
+                emb_dim=self.max_D,
+                max_B_feature_rank=max_b_arg,
+            )
         )
         if row_output_offsets is not None and pad_bags > 0:
             # Point empty pad bags to distinct tail rows [num_bags..cap_bags-1] to avoid
@@ -651,7 +660,7 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
                 row_output_offsets=row_output_offsets,
             )
         if pad_bags > 0:
-            pooled_embs = pooled_embs[:num_bags]
+            pooled_embs = slice_bucketed_rows_tpu(pooled_embs, num_bags)
         if self.mode == PoolingMode.MEAN:
             lengths = orig_offsets[1:] - orig_offsets[:-1]
             if row_output_offsets is not None:

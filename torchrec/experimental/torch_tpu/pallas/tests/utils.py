@@ -22,6 +22,12 @@ def _tpu_is_available() -> bool:
         import torch_tpu  # pyrefly: ignore[missing-import]  # noqa: F401
     except ImportError:
         return False
+    accelerator = getattr(torch, "accelerator", None)
+    if accelerator is not None and callable(getattr(accelerator, "is_available", None)):
+        if not accelerator.is_available():
+            return False
+        cur = accelerator.current_accelerator()
+        return cur is not None and cur.type == "tpu"
     tpu = getattr(torch, "tpu", None)
     if tpu is None:
         return False
