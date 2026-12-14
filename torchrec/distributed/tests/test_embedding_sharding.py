@@ -5,6 +5,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
+import io
 import os
 import random
 import unittest
@@ -14,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import hypothesis.strategies as st
 import torch
 import torch.distributed as dist
+from fbgemm_gpu.split_embedding_configs import EmbOptimType
 
 try:
     from fbgemm_gpu.tbe.ssd import BackendType, EnrichmentPolicy, EnrichmentType
@@ -61,9 +64,33 @@ from torchrec.distributed.embedding_types import (
     GroupedEmbeddingConfig,
     ShardedEmbeddingTable,
 )
+from torchrec.distributed.embeddingbag import (
+    EmbeddingBagCollectionSharder,
+    ShardedEmbeddingBagCollection,
+)
 from torchrec.distributed.sharding.sequence_sharding import SequenceShardingContext
-from torchrec.distributed.types import ShardedTensorMetadata, ShardMetadata
-from torchrec.modules.embedding_configs import DataType, NoEvictionPolicy, PoolingType
+from torchrec.distributed.sharding_plan import (
+    column_wise,
+    construct_module_sharding_plan,
+)
+from torchrec.distributed.test_utils.multi_process import (
+    MultiProcessContext,
+    MultiProcessTestBase,
+)
+from torchrec.distributed.types import (
+    ShardedTensor,
+    ShardedTensorMetadata,
+    ShardingEnv,
+    ShardMetadata,
+)
+from torchrec.modules.embedding_configs import (
+    DataType,
+    EmbeddingBagConfig,
+    NoEvictionPolicy,
+    PoolingType,
+)
+from torchrec.modules.embedding_modules import EmbeddingBagCollection
+from torchrec.optim.keyed import KeyedOptimizer
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 from torchrec.test_utils import init_process_group_single_rank
 
@@ -1195,6 +1222,53 @@ def _feature_cap(cap: Optional[int], marker: str = _MARKER) -> Any:
     )
 
 
+def _assert_tbe_state_equal(actual: Dict[str, Any], expected: Dict[str, Any]) -> None:
+    assert actual.keys() == expected.keys()
+    for key, value in actual.items():
+        reference = expected[key]
+        if isinstance(value, dict):
+            _assert_tbe_state_equal(value, reference)
+        elif isinstance(value, ShardedTensor):
+            assert isinstance(reference, ShardedTensor)
+            assert value.metadata() == reference.metadata(), key
+            shards = value.local_shards()
+            reference_shards = reference.local_shards()
+            assert len(shards) == len(reference_shards), key
+            for shard, reference_shard in zip(shards, reference_shards):
+                assert shard.metadata == reference_shard.metadata, key
+                torch.testing.assert_close(
+                    shard.tensor, reference_shard.tensor, rtol=1e-5, atol=1e-6
+                )
+        else:
+            torch.testing.assert_close(value, reference)
+
+
+def _restore_tbe_checkpoint(
+    source: torch.nn.Module,
+    source_optimizer: KeyedOptimizer,
+    destination: torch.nn.Module,
+    destination_optimizer: KeyedOptimizer,
+) -> None:
+    with io.BytesIO() as checkpoint_file:
+        torch.save(
+            {
+                "model": source.state_dict(),
+                "optimizer": source_optimizer.state_dict(),
+            },
+            checkpoint_file,
+        )
+        checkpoint_file.seek(0)
+        checkpoint = torch.load(checkpoint_file, weights_only=False)
+    incompatible = destination.load_state_dict(checkpoint["model"])
+    assert not incompatible.missing_keys
+    assert not incompatible.unexpected_keys
+    destination_optimizer.load_state_dict(checkpoint["optimizer"])
+    _assert_tbe_state_equal(destination.state_dict(), source.state_dict())
+    _assert_tbe_state_equal(
+        destination_optimizer.state_dict(), source_optimizer.state_dict()
+    )
+
+
 class TestMaxFeaturesPerTBE(unittest.TestCase):
     """Covers the per-TBE feature cap in `group_tables`."""
 
@@ -1215,7 +1289,9 @@ class TestMaxFeaturesPerTBE(unittest.TestCase):
 
     def test_unmarked_group_untouched(self) -> None:
         tables = _cap_test_tables(7, marked=False)
-        with _feature_cap(3):
+        with _feature_cap(3), self.assertNoLogs(
+            "torchrec.distributed.embedding_sharding", level="WARNING"
+        ):
             groups = group_tables([tables])[0]
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0].num_features(), 7)
@@ -1267,6 +1343,39 @@ class TestMaxFeaturesPerTBE(unittest.TestCase):
         with _feature_cap(2, marker="F3_FIR_"):
             groups = group_tables([tables])[0]
         self.assertEqual([g.num_features() for g in groups], [2, 2])
+
+    def test_local_shards_stay_together(self) -> None:
+        # Repeated indices are local shards of one table, as with column-wise
+        # sharding that places two shards of a table on the same rank.
+        base = _cap_test_tables(5)
+        for order, expected_sizes in (
+            ([0, 1, 2, 2, 3, 4], [2, 3, 1]),
+            ([0, 1, 2, 1, 3], [1, 3, 1]),
+        ):
+            with self.subTest(order=order):
+                tables = [copy.deepcopy(base[i]) for i in order]
+                with _feature_cap(3):
+                    groups = group_tables([tables])[0]
+                chunks = [g.embedding_tables for g in groups]
+                self.assertEqual([len(chunk) for chunk in chunks], expected_sizes)
+                self.assertEqual(
+                    [id(t) for chunk in chunks for t in chunk], list(map(id, tables))
+                )
+                names_per_chunk = [{t.name for t in chunk} for chunk in chunks]
+                self.assertEqual(
+                    sum(map(len, names_per_chunk)), len(set().union(*names_per_chunk))
+                )
+
+    def test_shared_features_count_for_every_local_shard(self) -> None:
+        tables = _cap_test_tables(3, features_per_table=2)
+        tables.insert(2, copy.deepcopy(tables[1]))
+        with _feature_cap(3), self.assertLogs(
+            "torchrec.distributed.embedding_sharding", level="WARNING"
+        ) as logs:
+            groups = group_tables([tables])[0]
+        self.assertEqual([g.num_features() for g in groups], [2, 4, 2])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("local shards of a table must share a TBE", logs.output[0])
 
 
 class TestMaxFeaturesPerTBEEnv(unittest.TestCase):
@@ -1501,3 +1610,170 @@ class TestMaxFeaturesPerTBEEndToEnd(unittest.TestCase):
                 self.fail(f"{message} TORCHREC_REQUIRE_VBE_TEST is set.")
             self.skipTest(message)
         self._run(variable_stride=True)
+
+
+def _repeated_rank_ebc() -> EmbeddingBagCollection:
+    """Five one-feature tables; `t2` is 12 wide, so it has three column shards."""
+    torch.manual_seed(0)
+    return EmbeddingBagCollection(
+        tables=[
+            EmbeddingBagConfig(
+                name=f"t{i}",
+                num_embeddings=8,
+                embedding_dim=12 if i == 2 else 8,
+                feature_names=[f"{_MARKER}_{i}"],
+            )
+            for i in range(5)
+        ],
+        device=torch.device("cpu"),
+    )
+
+
+def _repeated_rank_kjt(rank: int) -> KeyedJaggedTensor:
+    return KeyedJaggedTensor(
+        keys=[f"{_MARKER}_{i}" for i in range(5)],
+        values=torch.tensor([(rank + i) % 8 for i in range(15)], dtype=torch.int64),
+        lengths=torch.tensor([2, 1] * 5, dtype=torch.int64),
+    )
+
+
+def _sharding_env(ctx: MultiProcessContext) -> ShardingEnv:
+    assert ctx.pg is not None
+    return ShardingEnv.from_process_group(ctx.pg)
+
+
+def _shard_repeated_rank_ebc(
+    module: EmbeddingBagCollection, env: ShardingEnv, cap: Optional[int]
+) -> ShardedEmbeddingBagCollection:
+    """
+    Shard `module` column-wise over two ranks, with two of `t2`'s three shards
+    on rank 0, and load its weights.
+    """
+    plan = construct_module_sharding_plan(
+        module,
+        {
+            f"t{i}": column_wise(
+                ranks=[0, 0, 1] if i == 2 else [0, 1],
+                compute_kernel=EmbeddingComputeKernel.FUSED.value,
+            )
+            for i in range(5)
+        },
+        local_size=env.world_size,
+        world_size=env.world_size,
+        device_type="cpu",
+    )
+    sharder = EmbeddingBagCollectionSharder(
+        fused_params={
+            "optimizer": EmbOptimType.EXACT_ROWWISE_ADAGRAD,
+            "learning_rate": 0.1,
+            "eps": 1e-8,
+            "stochastic_rounding": False,
+        }
+    )
+    with _feature_cap(cap):
+        sharded = sharder.shard(
+            copy.deepcopy(module), plan, env, device=torch.device("cpu")
+        )
+    sharded.load_state_dict(module.state_dict())
+    return sharded
+
+
+def _check_tbe_layout(rank: int, world_size: int) -> None:
+    with MultiProcessContext(rank, world_size, backend="gloo") as ctx:
+        capped = _shard_repeated_rank_ebc(_repeated_rank_ebc(), _sharding_env(ctx), 3)
+        lookups = [
+            lookup
+            for lookup in capped._lookups
+            if isinstance(lookup, GroupedPooledEmbeddingsLookup)
+        ]
+        assert len(lookups) == 1
+        # Rank 0's two `t2` shards share the middle TBE.
+        assert lookups[0]._feature_splits == ([2, 3, 1] if rank == 0 else [3, 2])
+        t2_weight = capped.state_dict()["embedding_bags.t2.weight"]
+        assert len(t2_weight.local_shards()) == (2 if rank == 0 else 1)
+
+
+def _check_forward_matches_unsharded(rank: int, world_size: int) -> None:
+    with MultiProcessContext(rank, world_size, backend="gloo") as ctx:
+        module = _repeated_rank_ebc()
+        kjt = _repeated_rank_kjt(rank)
+        expected = module(kjt).values()
+        for cap in (None, 3):
+            sharded = _shard_repeated_rank_ebc(module, _sharding_env(ctx), cap)
+            torch.testing.assert_close(
+                sharded(kjt).wait().values(), expected, rtol=1e-5, atol=1e-6
+            )
+
+
+def _check_training_matches_uncapped(rank: int, world_size: int) -> None:
+    with MultiProcessContext(rank, world_size, backend="gloo") as ctx:
+        module = _repeated_rank_ebc()
+        kjt = _repeated_rank_kjt(rank)
+        uncapped, capped = (
+            _shard_repeated_rank_ebc(module, _sharding_env(ctx), cap)
+            for cap in (None, 3)
+        )
+        for _ in range(2):
+            outputs = [model(kjt).wait().values() for model in (uncapped, capped)]
+            torch.testing.assert_close(outputs[1], outputs[0], rtol=1e-5, atol=1e-6)
+            for output in outputs:
+                output.square().sum().backward()
+            _assert_tbe_state_equal(capped.state_dict(), uncapped.state_dict())
+            _assert_tbe_state_equal(
+                capped.fused_optimizer.state_dict(),
+                uncapped.fused_optimizer.state_dict(),
+            )
+        # Matching optimizer state only counts if training updated it.
+        for parameter_state in capped.fused_optimizer.state_dict()["state"].values():
+            for momentum in parameter_state.values():
+                for shard in momentum.local_shards():
+                    assert torch.count_nonzero(shard.tensor).item() > 0
+
+
+def _check_checkpoint_transfer(rank: int, world_size: int) -> None:
+    with MultiProcessContext(rank, world_size, backend="gloo") as ctx:
+        module = _repeated_rank_ebc()
+        kjt = _repeated_rank_kjt(rank)
+        for source_cap, destination_cap in ((None, 3), (3, None)):
+            source = _shard_repeated_rank_ebc(module, _sharding_env(ctx), source_cap)
+            # One step, so the transferred optimizer state is not all zeros.
+            source(kjt).wait().values().square().sum().backward()
+            destination = _shard_repeated_rank_ebc(
+                module, _sharding_env(ctx), destination_cap
+            )
+            _restore_tbe_checkpoint(
+                source, source.fused_optimizer, destination, destination.fused_optimizer
+            )
+            # Both models continue identically from the restored state.
+            outputs = [model(kjt).wait().values() for model in (source, destination)]
+            torch.testing.assert_close(outputs[1], outputs[0], rtol=1e-5, atol=1e-6)
+            for output in outputs:
+                output.square().sum().backward()
+            _assert_tbe_state_equal(destination.state_dict(), source.state_dict())
+            _assert_tbe_state_equal(
+                destination.fused_optimizer.state_dict(),
+                source.fused_optimizer.state_dict(),
+            )
+
+
+class TestMaxFeaturesPerTBEDistributed(MultiProcessTestBase):
+    """
+    Two ranks and five column-wise tables, with two of `t2`'s shards on rank 0:
+    the layout where the cap used to split a table's local shards across TBEs.
+    """
+
+    def test_tbe_layout(self) -> None:
+        self._run_multi_process_test(callable=_check_tbe_layout, world_size=2)
+
+    def test_forward_matches_unsharded(self) -> None:
+        self._run_multi_process_test(
+            callable=_check_forward_matches_unsharded, world_size=2
+        )
+
+    def test_training_matches_uncapped(self) -> None:
+        self._run_multi_process_test(
+            callable=_check_training_matches_uncapped, world_size=2
+        )
+
+    def test_checkpoint_transfer(self) -> None:
+        self._run_multi_process_test(callable=_check_checkpoint_transfer, world_size=2)

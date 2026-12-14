@@ -656,10 +656,31 @@ def _max_features_per_tbe_override() -> Optional[_MaxFeaturesPerTBE]:
     return _MaxFeaturesPerTBE(cap, marker)
 
 
+def _local_shard_spans(
+    tables: List[ShardedEmbeddingTable],
+) -> Iterator[List[ShardedEmbeddingTable]]:
+    """
+    Split `tables` into the shortest contiguous runs that hold every local shard
+    of each table they contain.
+
+    Optimizer and checkpoint state expect all local shards of a table in one TBE.
+    Column-wise sharding places a table's local shards next to each other, so a
+    run is usually one table's shards.
+    """
+    last_index = {table.name: i for i, table in enumerate(tables)}
+    start = end = 0
+    for i, table in enumerate(tables):
+        end = max(end, last_index[table.name])
+        if i == end:
+            yield tables[start : i + 1]
+            start = i + 1
+
+
 def _split_group_on_feature_cap(
     tables: List[ShardedEmbeddingTable],
     cap: int,
     marker: str,
+    rank: int,
 ) -> Iterator[List[ShardedEmbeddingTable]]:
     """
     Split one grouping bucket into sub-groups of at most `cap` features.
@@ -669,8 +690,9 @@ def _split_group_on_feature_cap(
     order — and hence the input dist permutation and `_feature_splits` — is
     identical to the unsplit case.
 
-    A single table with more features than `cap` cannot be split further and is
-    emitted on its own, above the cap.
+    All local shards of a table stay in one sub-group. A run of shards with more
+    features than `cap` cannot be split further and is emitted on its own, above
+    the cap.
     """
     if not any(marker in name for t in tables for name in t.feature_names):
         yield tables
@@ -681,12 +703,22 @@ def _split_group_on_feature_cap(
     # 1 features under a cap of 3 give three TBEs, where reordering would give two.
     chunk: List[ShardedEmbeddingTable] = []
     chunk_features = 0
-    for table in tables:
-        num_features = table.num_features()
+    for span in _local_shard_spans(tables):
+        num_features = sum(table.num_features() for table in span)
         if chunk and chunk_features + num_features > cap:
             yield chunk
             chunk, chunk_features = [], 0
-        chunk.append(table)
+        # Every process groups every rank's tables, so only rank 0 logs.
+        if num_features > cap and (not dist.is_initialized() or dist.get_rank() == 0):
+            logger.warning(
+                "Rank %d: TBE group exceeds max features per TBE %d with T=%d; all "
+                "local shards of a table must share a TBE. Tables: %s",
+                rank,
+                cap,
+                num_features,
+                [t.name for t in span],
+            )
+        chunk.extend(span)
         chunk_features += num_features
     if chunk:
         yield chunk
@@ -711,6 +743,7 @@ def group_tables(
 
     def _group_tables_per_rank(
         embedding_tables: List[ShardedEmbeddingTable],
+        rank: int,
     ) -> List[GroupedEmbeddingConfig]:
         grouped_embedding_configs: List[GroupedEmbeddingConfig] = []
 
@@ -802,7 +835,7 @@ def group_tables(
                 [grouped_tables]
                 if feature_cap is None
                 else _split_group_on_feature_cap(
-                    grouped_tables, feature_cap.cap, feature_cap.marker
+                    grouped_tables, feature_cap.cap, feature_cap.marker, rank
                 )
             )
             for tables_chunk in table_chunks:
@@ -831,14 +864,6 @@ def group_tables(
                     fused_params=chunk_fused_params,
                     enable_embedding_update=enable_embedding_update,
                 )
-                if feature_cap is not None and config.num_features() > feature_cap.cap:
-                    logger.warning(
-                        "TBE group exceeds max features per TBE %d with T=%d; a "
-                        "single table cannot be split further. Tables: %s",
-                        feature_cap.cap,
-                        config.num_features(),
-                        [t.name for t in tables_chunk],
-                    )
                 grouped_embedding_configs.append(config)
         return grouped_embedding_configs
 
@@ -851,7 +876,7 @@ def group_tables(
 
     grouped_embedding_configs_by_rank: List[List[GroupedEmbeddingConfig]] = []
     for rank, tables in enumerate(tables_per_rank):
-        grouped_embedding_configs = _group_tables_per_rank(tables)
+        grouped_embedding_configs = _group_tables_per_rank(tables, rank)
         grouped_embedding_configs_by_rank.append(grouped_embedding_configs)
         if grouped_embedding_configs:
             log_tbe_composition(
