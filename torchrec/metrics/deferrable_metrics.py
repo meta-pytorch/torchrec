@@ -11,14 +11,12 @@ from __future__ import annotations
 
 """Unified metrics type for sync and async metric access.
 
-Thread safety: This class relies on CPython's GIL for safe mutation of
-_data and _resolved from Future callback threads. The GIL ensures that
-attribute assignment is atomic, so concurrent reads of is_resolved() or
-resolve() will see a consistent state. If used outside CPython (e.g.,
-free-threaded Python 3.13t), a threading.Lock would be needed.
+Thread safety: ``_data``, ``_resolved`` and ``_future`` are guarded by
+``_lock``, which is never held across ``Future.result()`` or user callbacks.
 """
 
 import logging
+import threading
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future
 from typing import Any, Callable
@@ -145,6 +143,7 @@ class DeferrableMetrics(Mapping[str, Any]):
         self,
         inner: dict[str, Any] | Future[dict[str, Any]],
     ) -> None:
+        self._lock: threading.Lock = threading.Lock()
         if isinstance(inner, Future):
             self._future: Future[dict[str, Any]] | None = inner
             self._data: dict[str, Any] = {}
@@ -174,23 +173,30 @@ class DeferrableMetrics(Mapping[str, Any]):
         If already resolved, callback fires immediately (synchronously).
         If backed by Future, callback fires when Future completes.
         """
-        if self._resolved:
-            callback(self._data)
-        elif self._future is not None:
+        with self._lock:
+            resolved = self._resolved
+            data = self._data
+            future = self._future
+        if resolved:
+            callback(data)
+            return
+        if future is None:
+            return
 
-            def _on_complete(f: Future[dict[str, Any]]) -> None:
-                try:
-                    result = f.result()
+        def _on_complete(f: Future[dict[str, Any]]) -> None:
+            try:
+                result = f.result()
+                with self._lock:
                     self._data = result
                     self._resolved = True
-                    callback(self._data)
-                except Exception as e:
-                    if on_error:
-                        on_error(e)
-                    else:
-                        raise
+                callback(result)
+            except Exception as e:
+                if on_error:
+                    on_error(e)
+                else:
+                    raise
 
-            self._future.add_done_callback(_on_complete)
+        future.add_done_callback(_on_complete)
 
     def resolve(self) -> dict[str, Any]:
         """Synchronously return the resolved metrics dict.
@@ -198,17 +204,21 @@ class DeferrableMetrics(Mapping[str, Any]):
         If backed by a Future, blocks until the Future completes.
         Use subscribe() for non-blocking async access in training paths.
         """
-        if not self._resolved:
-            if self._future is not None:
-                result = self._future.result()
+        with self._lock:
+            if self._resolved:
+                return self._data
+            future = self._future
+        if future is None:
+            raise RuntimeError(
+                "DeferrableMetrics is in an invalid state: "
+                "not resolved and no Future."
+            )
+        result = future.result()
+        with self._lock:
+            if not self._resolved:
                 self._data = result
                 self._resolved = True
-            else:
-                raise RuntimeError(
-                    "DeferrableMetrics is in an invalid state: "
-                    "not resolved and no Future."
-                )
-        return self._data
+            return self._data
 
     def update(self, other: dict[str, Any] | DeferrableMetrics) -> None:
         """Merge additional key-value pairs.
@@ -231,20 +241,7 @@ class DeferrableMetrics(Mapping[str, Any]):
         ensure callbacks see the merged result.
         """
         if isinstance(other, DeferrableMetrics):
-            if other.is_resolved():
-                self.update(other._data)
-            else:
-
-                target_future = self._future
-
-                def _propagate_error(e: Exception) -> None:
-                    if target_future is not None and not target_future.done():
-                        target_future.set_exception(e)
-
-                other.subscribe(
-                    lambda data: self.update(data),
-                    on_error=_propagate_error,
-                )
+            self._merge_deferrable(other)
             return
 
         assert isinstance(other, dict)
@@ -252,30 +249,51 @@ class DeferrableMetrics(Mapping[str, Any]):
         # unchanged with event=None when nothing is on CUDA.
         cpu_other, transfer_event = transfer_tensors_to_cpu(other)
 
-        if self._resolved:
+        merged_future: Future[dict[str, Any]] = Future()
+        with self._lock:
+            resolved = self._resolved
+            original_future = self._future
+            if not resolved and original_future is not None:
+                self._future = merged_future
+
+        if resolved:
             if transfer_event is not None:
                 transfer_event.synchronize()
-            self._data.update(cpu_other)
-        elif self._future is not None:
-            original_future = self._future
-            merged_future: Future[dict[str, Any]] = Future()
+            with self._lock:
+                self._data.update(cpu_other)
+            return
+        if original_future is None:
+            return
 
-            def _on_complete(f: Future[dict[str, Any]]) -> None:
-                try:
-                    if transfer_event is not None:
-                        transfer_event.synchronize()
-                    result = dict(f.result())
-                    result.update(cpu_other)
-                    merged_future.set_result(result)
-                except Exception as e:
-                    merged_future.set_exception(e)
+        def _on_complete(f: Future[dict[str, Any]]) -> None:
+            try:
+                if transfer_event is not None:
+                    transfer_event.synchronize()
+                result = dict(f.result())
+                result.update(cpu_other)
+                merged_future.set_result(result)
+            except Exception as e:
+                merged_future.set_exception(e)
 
-            original_future.add_done_callback(_on_complete)
-            self._future = merged_future
+        original_future.add_done_callback(_on_complete)
+
+    def _merge_deferrable(self, other: DeferrableMetrics) -> None:
+        if other.is_resolved():
+            self.update(other._data)
+            return
+        with self._lock:
+            target_future = self._future
+
+        def _propagate_error(e: Exception) -> None:
+            if target_future is not None and not target_future.done():
+                target_future.set_exception(e)
+
+        other.subscribe(lambda data: self.update(data), on_error=_propagate_error)
 
     def is_resolved(self) -> bool:
         """Check if metrics are available without blocking."""
-        return self._resolved
+        with self._lock:
+            return self._resolved
 
     def __bool__(self) -> bool:
         """Always True. Prevents ``metrics or {}`` from replacing DeferrableMetrics."""
@@ -285,21 +303,22 @@ class DeferrableMetrics(Mapping[str, Any]):
         self.resolve()[key] = value
 
     def __getitem__(self, key: str) -> Any:
-        if not self._resolved:
+        if not self.is_resolved():
             self._warn_sync_access()
         return self.resolve()[key]
 
     def __iter__(self) -> Iterator[str]:
-        if not self._resolved:
+        if not self.is_resolved():
             self._warn_sync_access()
         return iter(self.resolve())
 
     def __len__(self) -> int:
-        if not self._resolved:
+        if not self.is_resolved():
             self._warn_sync_access()
         return len(self.resolve())
 
     def __repr__(self) -> str:
-        if self._resolved:
-            return f"DeferrableMetrics(resolved, {len(self._data)} keys)"
+        with self._lock:
+            if self._resolved:
+                return f"DeferrableMetrics(resolved, {len(self._data)} keys)"
         return "DeferrableMetrics(pending)"

@@ -5,6 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import threading
 import unittest
 from collections.abc import Mapping
 from concurrent.futures import Future
@@ -277,6 +278,51 @@ class TestDeferrableMetrics(unittest.TestCase):
         resolved = dm.resolve()
         self.assertEqual(resolved["b"].item(), 2.0)
         self.assertEqual(resolved["name"], "task1")
+
+    def test_subscribe_callback_can_reenter(self) -> None:
+        f: Future[dict] = Future()
+        pending = DeferrableMetrics(f)
+        resolved = DeferrableMetrics({"a": 1})
+        seen: list[tuple[bool, dict, str]] = []
+
+        def reenter(dm: DeferrableMetrics) -> None:
+            dm.subscribe(
+                lambda d: seen.append((dm.is_resolved(), dm.resolve(), repr(dm)))
+            )
+
+        def run() -> None:
+            reenter(resolved)
+            reenter(pending)
+            f.set_result({"b": 2})
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(
+            [(r, d) for r, d, _ in seen], [(True, {"a": 1}), (True, {"b": 2})]
+        )
+
+    def test_concurrent_updates_on_pending_keep_every_key(self) -> None:
+        f: Future[dict] = Future()
+        dm = DeferrableMetrics(f)
+        num_threads, keys_per_thread = 8, 10
+        barrier = threading.Barrier(num_threads)
+
+        def add_keys(thread_id: int) -> None:
+            barrier.wait()
+            for i in range(keys_per_thread):
+                dm.update({f"k{thread_id}_{i}": i})
+
+        threads = [
+            threading.Thread(target=add_keys, args=(t,)) for t in range(num_threads)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        f.set_result({"original": 0})
+        self.assertEqual(len(dm.resolve()), num_threads * keys_per_thread + 1)
 
 
 class TransferTensorsToCpuTest(unittest.TestCase):
