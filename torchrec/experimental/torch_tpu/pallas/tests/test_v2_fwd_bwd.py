@@ -18,7 +18,10 @@ Requires an attached TPU -- the cases skip off-hardware. On the pod:
     ./run_pod.sh run test_v2_fwd_bwd.py
 """
 
+import sys
+import types
 import unittest
+from typing import Optional
 from unittest.mock import Mock, patch
 
 import torch
@@ -294,6 +297,137 @@ class FusedAdagradCpuTest(unittest.TestCase):
         torch.testing.assert_close(momentum, expected_momentum)
         torch.testing.assert_close(weights, expected_weights)
         self.assertIsNone(weights.grad)
+
+
+class ZipfDispatchCpuTest(unittest.TestCase):
+    """Unit tests for the Zipf vs. baseline kernel dispatch gate in ``pallas.impl``."""
+
+    @staticmethod
+    def _load_impl() -> types.ModuleType:
+        try:
+            from torchrec.experimental.torch_tpu.pallas import impl
+
+            return impl
+        except (ImportError, RuntimeError):
+            pass
+        stub_pkg = types.ModuleType("torch_tpu")
+        stub_internal = types.ModuleType("torch_tpu._internal")
+        stub_pallas = types.ModuleType("torch_tpu._internal.pallas")
+        stub_pallas.__dict__["jax_op"] = lambda name, fn, **kwargs: Mock(name=name)
+        stub_internal.__dict__["pallas"] = stub_pallas
+        stub_pkg.__dict__["_internal"] = stub_internal
+        kernel_stubs = {
+            f"torchrec.experimental.torch_tpu.pallas.{name}": Mock()
+            for name in (
+                "batch_index",
+                "generate_vbe_metadata",
+                "lookup",
+                "permute_embs",
+                "pooled_lookup_offset",
+                "pooled_lookup_offset_bwd",
+                "pooled_lookup_padded",
+                "segment_csr",
+            )
+        }
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "torch_tpu": stub_pkg,
+                    "torch_tpu._internal": stub_internal,
+                    "torch_tpu._internal.pallas": stub_pallas,
+                    **kernel_stubs,
+                },
+            ),
+            patch("torch.library.Library", return_value=Mock()),
+        ):
+            from torchrec.experimental.torch_tpu.pallas import impl
+
+            return impl
+
+    def _run_dispatch(
+        self,
+        *,
+        num_rows: int,
+        num_indices: int,
+        dtype: torch.dtype = torch.float32,
+        emb_dim: int = 16,
+        row_output_offsets: Optional[torch.Tensor] = None,
+    ) -> tuple[Mock, Mock, object]:
+        impl = self._load_impl()
+        # Use meta tensors so 250k+ rows / 1M+ indices allocate zero memory on CPU.
+        weights = torch.empty((num_rows * emb_dim,), dtype=dtype, device="meta")
+        indices = torch.empty((num_indices,), dtype=torch.int32, device="meta")
+        offsets = torch.empty((5,), dtype=torch.int32, device="meta")
+        row_offsets = torch.empty((4,), dtype=torch.int32, device="meta")
+        baseline_out = object()
+        zipf_out = object()
+        with (
+            patch.object(
+                impl, "_pooled_batched_offset_fwd", return_value=baseline_out
+            ) as mock_base,
+            patch.object(
+                impl, "_pooled_batched_offset_zipf_fwd", return_value=zipf_out
+            ) as mock_zipf,
+        ):
+            result = impl.embedding_pooled_batched_lookup_offset_tpu(
+                indices=indices,
+                offsets=offsets,
+                weights=weights,
+                row_offsets=row_offsets,
+                emb_dim=emb_dim,
+                row_output_offsets=row_output_offsets,
+            )
+        return mock_base, mock_zipf, result
+
+    def test_eligible_small_fp32_table_routes_to_zipf_kernel(self) -> None:
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=250_000,
+            num_indices=1_048_576,
+            dtype=torch.float32,
+        )
+        mock_zipf.assert_called_once()
+        mock_base.assert_not_called()
+
+    def test_non_float32_weights_fall_back_to_baseline_kernel(self) -> None:
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                mock_base, mock_zipf, _ = self._run_dispatch(
+                    num_rows=1_024,
+                    num_indices=1_048_576,
+                    dtype=dtype,
+                )
+                mock_base.assert_called_once()
+                mock_zipf.assert_not_called()
+
+    def test_large_table_falls_back_to_baseline_kernel(self) -> None:
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=250_001,
+            num_indices=1_048_576,
+            dtype=torch.float32,
+        )
+        mock_base.assert_called_once()
+        mock_zipf.assert_not_called()
+
+    def test_small_index_count_falls_back_to_baseline_kernel(self) -> None:
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=1_024,
+            num_indices=1_048_575,
+            dtype=torch.float32,
+        )
+        mock_base.assert_called_once()
+        mock_zipf.assert_not_called()
+
+    def test_vbe_row_output_offsets_falls_back_to_baseline_kernel(self) -> None:
+        vbe_offsets = torch.arange(4, dtype=torch.int32) * 16
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=1_024,
+            num_indices=1_048_576,
+            dtype=torch.float32,
+            row_output_offsets=vbe_offsets,
+        )
+        mock_base.assert_called_once()
+        mock_zipf.assert_not_called()
 
 
 @unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
@@ -855,6 +989,99 @@ class V2FwdBwdTest(unittest.TestCase):
         grad_out = torch.randn((num_bags, dim), dtype=torch.float32) * 0.1
         self._assert_fused_adagrad_matches_cpu(
             128, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_zipf_kernel_matches_cpu_edge_cases(self) -> None:
+        from torchrec.experimental.torch_tpu.pallas import impl
+
+        torch.manual_seed(42)
+        device = torch.device("tpu")
+        emb_dim = 64
+        total_rows = 300
+        weights_cpu = torch.randn((total_rows, emb_dim), dtype=torch.float32)
+        weights_tpu = weights_cpu.reshape(-1).to(device)
+
+        def _check(
+            name: str,
+            bag_lists: list[tuple[int, list[int]]],
+        ) -> None:
+            flat_ids: list[int] = []
+            flat_global_ids: list[int] = []
+            offs: list[int] = [0]
+            roffs: list[int] = []
+            for roff, local_ids in bag_lists:
+                flat_ids.extend(local_ids)
+                flat_global_ids.extend(roff + i for i in local_ids)
+                offs.append(len(flat_ids))
+                roffs.append(roff)
+            indices_cpu = torch.tensor(flat_ids, dtype=torch.int32)
+            offsets_cpu = torch.tensor(offs, dtype=torch.int32)
+            row_offsets_cpu = torch.tensor(roffs, dtype=torch.int32)
+            expected = F.embedding_bag(
+                torch.tensor(flat_global_ids, dtype=torch.long),
+                weights_cpu,
+                offsets_cpu[:-1].long(),
+                mode="sum",
+            )
+            actual = impl._pooled_batched_offset_zipf_fwd(
+                indices=indices_cpu.to(device),
+                offsets=offsets_cpu.to(device),
+                dev_weights=weights_tpu,
+                row_offsets=row_offsets_cpu.to(device),
+                emb_dim=emb_dim,
+            ).cpu()
+            with self.subTest(case=name):
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+        # 1. Multi-table straddling 8-bag chunks + partial trailing chunk (29 bags, % 8 == 5).
+        _check(
+            "multi_table_straddle_and_partial_tail",
+            [(0, [0, 1, 0, 2]) for _ in range(5)]
+            + [(50, [0, 0, 3, 1, 2]) for _ in range(7)]
+            + [(120, [1, 1, 0, 4, 2, 1]) for _ in range(17)],
+        )
+
+        # 2. Low-cardinality (< K=8: only 2 unique rows) + unaligned off_start % 8 == 5.
+        _check(
+            "low_cardinality_unaligned_start",
+            [(0, [0, 1, 0, 1, 0])]
+            + [(0, []) for _ in range(7)]
+            + [(50, [0, 1, 0, 1, 1, 0]) for _ in range(16)],
+        )
+
+        # 3. Multi-ID-chunk ping-pong (> 600 IDs in one 8-bag chunk: hits -> misses -> mixed).
+        _check(
+            "multi_chunk_pingpong_hits_misses_mixed",
+            [
+                (0, [0, 1, 2, 3] * 64),  # 256 IDs (chunk 0: all cache hits)
+                (
+                    0,
+                    [20 + (i % 25) for i in range(256)],
+                ),  # 256 IDs (chunk 1: all misses)
+                (
+                    0,
+                    [0, 35, 1, 42, 2, 19] * 30,
+                ),  # 180 IDs (chunk 2: mixed hits + misses)
+            ]
+            + [(0, [0, 1, 25]) for _ in range(5)],
+        )
+
+        # 4. Empty bags & all-empty 8-bag chunks between tables (T0 -> empty -> T0 -> empty -> T1).
+        _check(
+            "empty_chunks_between_tables",
+            [(0, [0, 1, 0, 2]) for _ in range(8)]
+            + [(0, []) for _ in range(8)]
+            + [(0, [1, 2, 0]) for _ in range(8)]
+            + [(100, []) for _ in range(8)]
+            + [(100, [0, 0, 1, 3]) for _ in range(8)],
+        )
+
+        # 5. Cross-p0 strided subcore table revisit: T0 -> mixed(T0, T1) -> T1 -> T0 (> 32 chunks).
+        _check(
+            "cross_p0_table_revisit",
+            [(0, [0, 1, 0, 2, 0]) for _ in range(260)]
+            + [(80, [0, 1, 1, 2, 3]) for _ in range(260)]
+            + [(0, [0, 2, 1, 15, 0]) for _ in range(260)],
         )
 
 
