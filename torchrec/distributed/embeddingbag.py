@@ -38,6 +38,10 @@ from torch.distributed._tensor import DTensor
 from torch.nn.modules.module import _IncompatibleKeys
 from torch.nn.parallel import DistributedDataParallel
 from torchrec.distributed.comm import get_local_size
+from torchrec.distributed.dp_fp32_grad import (
+    lookup_uses_dp_fp32_grad,
+    register_dp_fp32_grad_allreduce,
+)
 from torchrec.distributed.embedding_kernel import _any_weights_off_plan_device
 from torchrec.distributed.embedding_lookup import (
     GroupedPooledEmbeddingsLookup,
@@ -962,6 +966,12 @@ class ShardedEmbeddingBagCollection(
             if isinstance(sharding, DpPooledEmbeddingSharding):
                 if self._skip_data_parallel_grad_sync:
                     init_data_parallel_state(lookup, self._env.process_group)
+                    continue
+                # Skip the DDP wrapping as it does not support fp32 grad on fp16 weight which is used by FUSED Kernel
+                # Register all reduce hooks for Data Parallel since DDP wrap is skiped
+                if lookup_uses_dp_fp32_grad(lookup):
+                    init_data_parallel_state(lookup, self._env.process_group)
+                    register_dp_fp32_grad_allreduce(lookup, self._env.process_group)
                     continue
                 self._lookups[i] = DistributedDataParallel(
                     module=lookup,
