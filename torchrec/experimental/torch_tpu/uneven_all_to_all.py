@@ -31,6 +31,7 @@ from torchrec.experimental.torch_tpu.tpu_utils import (
     pad_2d_rows_tpu,
     sync_tpu_tensors,
     tpu_defer_never,
+    TpuBucketConfig,
 )
 from torchrec.pt2.checks import is_torchdynamo_compiling
 
@@ -254,7 +255,12 @@ def _unpack_kjt_chunks(
 ) -> torch.Tensor:
     """Compact chunk-128 received KJT segments into ``[n_out_words]`` without Python slices."""
     device = rec_flat.device
-    cap_out_words = bucket_capacity(n_out_words, min_capacity=16384)
+    min_out = (
+        (TpuBucketConfig.INDEX if keep_bucketed else TpuBucketConfig.BAG)
+        if device.type == "tpu"
+        else 16384
+    )
+    cap_out_words = bucket_capacity(n_out_words, min_capacity=min_out)
     pallas_perm = _pallas_permute_1d() if device.type == "tpu" else None
     if pallas_perm is not None:
         # Each source's chunk span is [lead, real_data, trail] (3 * world segments total);
@@ -468,10 +474,13 @@ def _maybe_kjt_a2a_ragged_tpu(
 
     all_splits_i32 = all_splits.to(torch.int32)
     outputs: list[torch.Tensor] = []
+    min_kjt_chunks = TpuBucketConfig.KJT_CHUNK if device.type == "tpu" else 16
     for i, (tensor, out_split) in enumerate(zip(input_tensors, output_splits)):
         aligned_128 = bool(summary[1 + 3 * i])
-        cap_in_c = bucket_capacity(int(summary[2 + 3 * i]), min_capacity=16)
-        cap_out_c = bucket_capacity(int(summary[3 + 3 * i]), min_capacity=16)
+        cap_in_c = bucket_capacity(int(summary[2 + 3 * i]), min_capacity=min_kjt_chunks)
+        cap_out_c = bucket_capacity(
+            int(summary[3 + 3 * i]), min_capacity=min_kjt_chunks
+        )
         outputs.append(
             _ragged_exchange_kjt_tensor(
                 tensor.to(device),

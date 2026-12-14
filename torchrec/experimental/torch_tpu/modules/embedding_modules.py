@@ -26,6 +26,7 @@ from torchrec.experimental.torch_tpu.tpu_utils import (
     pad_1d_tpu,
     slice_bucketed_rows_tpu,
     tpu_defer_never,
+    TpuBucketConfig,
 )
 
 
@@ -360,8 +361,9 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
         eps: float = 1e-8,
     ) -> None:
         super().__init__()
-        self.BUCKET_CAPACITY = 16384  # Should match overall pad from start
         self.device = device if device is not None else torch.device("tpu")
+        self.BUCKET_CAPACITY: int = TpuBucketConfig.INDEX
+        self.BAG_BUCKET_CAPACITY: int = TpuBucketConfig.BAG
         if mode not in {PoolingMode.SUM, PoolingMode.MEAN}:
             raise ValueError(
                 f"mode must be PoolingMode.SUM or PoolingMode.MEAN, got {mode}"
@@ -540,7 +542,7 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
         orig_offsets = offsets
         # Bucket VBE bags on TPU only; the CPU op/unit-test path expects exact num_bags.
         cap_bags = (
-            bucket_capacity(num_bags, min_capacity=self.BUCKET_CAPACITY)
+            bucket_capacity(num_bags, min_capacity=self.BAG_BUCKET_CAPACITY)
             if offsets.device.type == "tpu"
             and batch_sizes_per_feature is not None
             and num_bags > 0

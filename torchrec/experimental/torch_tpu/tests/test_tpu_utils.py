@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import torch
 from torchrec.experimental.torch_tpu.tpu_utils import (
+    _pad_1d_tpu_from_base,
     bucket_capacity,
     mark_tpu_bucketed_cumsum,
     pad_1d_tpu,
@@ -22,6 +23,7 @@ from torchrec.experimental.torch_tpu.tpu_utils import (
     slice_bucketed_rows_tpu,
     tpu_defer_never,
     tpu_sync_boundary,
+    TpuBucketConfig,
 )
 
 
@@ -188,7 +190,7 @@ class TpuUtilsTest(unittest.TestCase):
             self.assertTrue(torch.equal(out_2d_eq, base_2d))
             self.assertEqual(sync_calls, [1, 1])
 
-            # 6. slice_bucketed_rows_tpu backward reuses grad_out._base[:cap_rows] on TPU.
+            # 6. slice_bucketed_rows_tpu backward decouples grad_out._base[:cap_rows] on TPU.
             sync_calls.clear()
             fwd_in = torch.zeros(4, 4, requires_grad=True)
             sliced = slice_bucketed_rows_tpu(fwd_in, 2)
@@ -199,7 +201,7 @@ class TpuUtilsTest(unittest.TestCase):
             self.assertIsNotNone(fwd_in.grad)
             assert fwd_in.grad is not None
             self.assertTrue(torch.equal(fwd_in.grad, grad_base[:4]))
-            self.assertEqual(sync_calls, [])
+            self.assertEqual(sync_calls, [1])
 
             # 7. Dtype-reinterpreting view must NOT reuse mismatched-dtype _base.
             sync_calls.clear()
@@ -211,3 +213,26 @@ class TpuUtilsTest(unittest.TestCase):
             self.assertTrue(torch.equal(out_i32[:8], i32_view))
             self.assertTrue(torch.equal(out_i32[8:], torch.zeros(8, dtype=torch.int32)))
             self.assertEqual(sync_calls, [1, 1])
+
+    def test_pad_1d_tpu_from_base_widens_zero_padded_base(self) -> None:
+        base_1d = torch.tensor([1, 2, 3, 0, 0, 0, 0, 0], dtype=torch.int32)
+        view_1d = base_1d[:3]
+        setattr(view_1d, "_tpu_zero_padded_base", base_1d)  # noqa: B010
+        exact = _pad_1d_tpu_from_base(view_1d, 8, zero_tail=True)
+        self.assertIs(exact, base_1d)
+        widened = _pad_1d_tpu_from_base(view_1d, 16, zero_tail=True)
+        self.assertIsNotNone(widened)
+        assert widened is not None
+        self.assertEqual(widened.numel(), 16)
+        self.assertTrue(torch.equal(widened[:8], base_1d))
+        self.assertTrue(torch.equal(widened[8:], torch.zeros(8, dtype=torch.int32)))
+
+    def test_tpu_bucket_config_values(self) -> None:
+        for floor in (
+            TpuBucketConfig.INDEX,
+            TpuBucketConfig.BAG,
+            TpuBucketConfig.KJT_CHUNK,
+        ):
+            self.assertGreater(floor, 0)
+            self.assertEqual(floor & (floor - 1), 0)
+        self.assertGreaterEqual(TpuBucketConfig.INDEX, TpuBucketConfig.BAG)
