@@ -48,6 +48,10 @@ _pooled_batched_offset_fwd = pallas.jax_op(
     "torchrec_pallas::embedding_pooled_batched_lookup_offset",
     pooled_lookup_offset.embedding_pooled_batched_lookup_jax,
 )
+_pooled_batched_offset_zipf_fwd = pallas.jax_op(
+    "torchrec_pallas::embedding_pooled_batched_lookup_offset_zipf",
+    pooled_lookup_offset.embedding_pooled_batched_lookup_zipf_jax,
+)
 _pooled_batched_offset_bwd = pallas.jax_op(
     "torchrec_pallas::embedding_pooled_batched_lookup_offset_bwd",
     pooled_lookup_offset.embedding_pooled_batched_lookup_bwd_jax,
@@ -278,6 +282,20 @@ def embedding_pooled_batched_lookup_offset_tpu(
     row_output_offsets=None,
 ):
     vbe_options = _vbe_options(row_output_offsets, emb_dim)
+    # These parameters would need to be optimized for different scenario
+    if (
+        weights.dtype == torch.float32
+        and row_output_offsets is None
+        and (weights.numel() // emb_dim) <= 250_000
+        and indices.numel() >= 1_048_576
+    ):
+        return _pooled_batched_offset_zipf_fwd(
+            indices=indices,
+            offsets=offsets,
+            dev_weights=weights,
+            row_offsets=row_offsets,
+            emb_dim=emb_dim,
+        )
     return _pooled_batched_offset_fwd(
         indices=indices,
         offsets=offsets,
