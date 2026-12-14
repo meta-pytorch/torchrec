@@ -15,6 +15,7 @@ from torchrec.distributed.test_utils.test_model_parallel_base import (
 # CPU tests for Gloo.
 
 
+# pyrefly: ignore [invalid-inheritance]
 class ModelParallelTestGloo(_ModelParallelBase):
     backend = "gloo"
 

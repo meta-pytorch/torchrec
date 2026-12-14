@@ -1207,7 +1207,10 @@ class EmbeddingQuantizationUtils:
             )
             # pyrefly: ignore[no-matching-overload]
             self._emb_kernel_to_sparse_dtype.setdefault(
-                emb_kernel, emb_kernel.weights_precision
+                # pyrefly: ignore [bad-argument-type]
+                emb_kernel,
+                # pyrefly: ignore [bad-argument-type]
+                emb_kernel.weights_precision,
             )
 
             # pyrefly: ignore[bad-argument-type]

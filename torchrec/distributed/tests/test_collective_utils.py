@@ -265,11 +265,15 @@ class CollectiveUtilsTest(unittest.TestCase):
             constructor=lambda ts: ts[0],  # pyrefly: ignore[bad-argument-type]
         )
 
+        # pyrefly: ignore [missing-attribute]
         assert result.shape == shape, f"Expected shape {shape}, got {result.shape}"
+        # pyrefly: ignore [missing-attribute]
         assert result.dtype == torch.float32, f"Expected float32, got {result.dtype}"
+        # pyrefly: ignore [no-matching-overload]
         assert torch.all(result == fill_value).item(), "Shared tensor data mismatch"
 
         if rank != 0:
+            # pyrefly: ignore [missing-attribute]
             assert result.is_shared(), "Non-creator rank should map shared memory"
 
         dist.destroy_process_group()
@@ -306,7 +310,9 @@ class CollectiveUtilsTest(unittest.TestCase):
                 extractor=lambda t: [t],
                 constructor=lambda ts: ts[0],  # pyrefly: ignore[bad-argument-type]
             )
+            # pyrefly: ignore [missing-attribute]
             assert result.shape == shape, f"Expected shape {shape}, got {result.shape}"
+            # pyrefly: ignore [no-matching-overload]
             assert torch.all(result == fill_value).item(), "Shared tensor data mismatch"
         dist.destroy_process_group()
 
@@ -346,16 +352,25 @@ class CollectiveUtilsTest(unittest.TestCase):
 
         assert len(result) == 3, f"Expected 3 tensors, got {len(result)}"
 
+        # pyrefly: ignore [missing-attribute]
         assert result[0].shape == (8, 4)
+        # pyrefly: ignore [missing-attribute]
         assert result[0].dtype == torch.float32
+        # pyrefly: ignore [no-matching-overload]
         assert torch.all(result[0] == 1.0).item()
 
+        # pyrefly: ignore [missing-attribute]
         assert result[1].shape == (16,)
+        # pyrefly: ignore [missing-attribute]
         assert result[1].dtype == torch.float64
+        # pyrefly: ignore [no-matching-overload]
         assert torch.all(result[1] == 2.0).item()
 
+        # pyrefly: ignore [missing-attribute]
         assert result[2].shape == (3, 5, 7)
+        # pyrefly: ignore [missing-attribute]
         assert result[2].dtype == torch.float16
+        # pyrefly: ignore [no-matching-overload]
         assert torch.all(result[2] == 3.0).item()
 
         dist.destroy_process_group()
@@ -391,6 +406,7 @@ class CollectiveUtilsTest(unittest.TestCase):
                 extractor=lambda t: [t],
                 constructor=lambda ts: ts[0],  # pyrefly: ignore[bad-argument-type]
             )
+            # pyrefly: ignore [no-matching-overload]
             assert torch.all(
                 result == fill_value
             ).item(), f"Iteration {i}: expected {fill_value}, got mismatched data"
@@ -424,7 +440,9 @@ class CollectiveUtilsTest(unittest.TestCase):
             constructor=lambda ts: ts[0],  # pyrefly: ignore[bad-argument-type]
         )
 
+        # pyrefly: ignore [missing-attribute]
         assert result.shape == (16, 8)
+        # pyrefly: ignore [no-matching-overload]
         assert torch.all(result == 99.0).item(), "Data mismatch when creator is rank 1"
 
         dist.destroy_process_group()
