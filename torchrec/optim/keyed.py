@@ -290,22 +290,39 @@ class KeyedOptimizer(optim.Optimizer):
     def init_state(
         self,
         sparse_grad_parameter_names: Optional[Set[str]] = None,
+        free_grads: bool = False,
     ) -> None:
         """
         Runs a dummy optimizer step, which allows to initialize
         optimizer state, which is typically lazy.
         This allows us to do in-place loading of optimizer state from a checkpoint.
+
+        Args:
+            sparse_grad_parameter_names (Optional[Set[str]]): keys of parameters
+                whose dummy gradient is an empty sparse tensor instead of a dense
+                one. Default: ``None``
+            free_grads (bool): set the dummy gradients back to ``None`` after the
+                step, so they do not stay allocated once optimizer state exists.
+                Parameters that get no gradient later are then skipped by
+                ``step()`` instead of updated with a zero gradient (e.g. weight
+                decay). Default: ``False``
         """
         for key, param in self.params.items():
             if param.requires_grad:
-                t = torch.zeros_like(param)
                 if (
                     sparse_grad_parameter_names is not None
                     and key in sparse_grad_parameter_names
                 ):
-                    t = t.to_sparse()
+                    t = torch.zeros_like(param, layout=torch.sparse_coo)
+                else:
+                    t = torch.zeros_like(param)
                 param.grad = torch.autograd.Variable(t)
         self.step(closure=None)
+        if free_grads:
+            # Citrine C14: free the dummy gradient buffers.
+            for param in self.params.values():
+                if param.requires_grad:
+                    param.grad = None
 
     def save_param_groups(self, save: bool) -> None:
         self.defaults["_save_param_groups"] = save
