@@ -284,7 +284,14 @@ def permute_1d_sparse_data_sc(  # noqa: C901
 
         _inner()
 
-    return permuted_lengths, _kernel(metadata, indices)
+    out = _kernel(metadata, indices)
+    total_valid = output_offsets[-1]
+    out = jnp.where(
+        jnp.arange(permuted_lengths_sum, dtype=jnp.int32) < total_valid,
+        out,
+        jnp.zeros((), dtype=out.dtype),
+    )
+    return permuted_lengths, out
 
 
 @jax.jit

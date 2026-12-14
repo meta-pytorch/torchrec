@@ -126,7 +126,7 @@ class _RaggedAlignedAllToAll(torch.autograd.Function):
     ) -> torch.Tensor:
         n_in_rows, row_w = x_rows.shape
         x_contig = x_rows.contiguous()
-        operand = pad_2d_rows_tpu(x_contig, cap_in_rows)
+        operand = pad_2d_rows_tpu(x_contig, cap_in_rows, zero_tail=False)
         out_buf = x_contig.new_zeros((cap_out_rows, row_w))
         received = _ragged_execute(operand, out_buf, in_off, send, out_off, recv, group)
         ctx.save_for_backward(bwd_in_off, bwd_send, bwd_out_off, bwd_recv)
@@ -273,7 +273,12 @@ def _unpack_kjt_chunks(
             permuted_lengths_sum=cap_out_words,
         )
         sync_tpu_tensors([unpacked])
-        return unpacked if keep_bucketed else unpacked[:n_out_words]
+        if keep_bucketed:
+            return unpacked
+        res_u = unpacked[:n_out_words]
+        if n_out_words < unpacked.numel():
+            setattr(res_u, "_tpu_zero_padded_base", unpacked)  # noqa: B010
+        return res_u
 
     # CPU/mock fallback: explicit ceil(log2(world)) binary search + single gather.
     recv_end = torch.cumsum(recv_e, dim=0, dtype=torch.int32)
@@ -371,7 +376,7 @@ def _ragged_exchange_kjt_tensor(
         out_off_c = col_c[rank].contiguous()
         recv_c = all_sc[:, rank].contiguous()
 
-        op_in = pad_1d_tpu(x_flat, target_words).reshape(
+        op_in = pad_1d_tpu(x_flat, target_words, zero_tail=False).reshape(
             cap_in_chunks, _RAGGED_ROW_WIDTH
         )
         out_buf = x_flat.new_zeros((cap_out_chunks, _RAGGED_ROW_WIDTH))

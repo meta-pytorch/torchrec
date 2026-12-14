@@ -126,12 +126,14 @@ def _cpu_vbe_lookup(
     weights: torch.Tensor,
     row_offsets: torch.Tensor,
     emb_dim: int,
-    row_output_offsets: torch.Tensor,
+    row_output_offsets: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """CPU stand-in for the Pallas VBE forward kernel."""
     feature_major = ops.embedding_pooled_batched_lookup_offset_cpu(
         indices, offsets, weights, row_offsets, emb_dim
     )
+    if row_output_offsets is None:
+        return feature_major
     output_rows = torch.div(row_output_offsets, emb_dim, rounding_mode="floor").long()
     return torch.zeros_like(feature_major).index_copy(0, output_rows, feature_major)
 

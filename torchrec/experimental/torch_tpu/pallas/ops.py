@@ -71,6 +71,9 @@ lib.define(
     "Tensor output_offsets_feature_rank, int num_bags, int emb_dim, "
     "int max_B_feature_rank) -> Tensor"
 )
+lib.define(
+    "build_vbe_row_offsets(int cap_bags, Tensor b_offsets, Tensor deltas) -> Tensor"
+)
 
 lib.define("embedding_lookup(Tensor indices, Tensor weights, int emb_dim) -> Tensor")
 lib.define(
@@ -531,6 +534,22 @@ def permute_pooled_embs_backward_cpu(
     )
 
 
+def build_vbe_row_offsets_cpu(
+    cap_bags: int, b_offsets: torch.Tensor, deltas: torch.Tensor
+) -> torch.Tensor:
+    buf = deltas.new_zeros((cap_bags + 1,), dtype=torch.int32)
+    buf.index_add_(0, b_offsets.long(), deltas.to(torch.int32))
+    return buf[:-1].cumsum(0, dtype=torch.int32)
+
+
+def build_vbe_row_offsets_meta(
+    cap_bags: int, b_offsets: torch.Tensor, deltas: torch.Tensor
+) -> torch.Tensor:
+    return torch.empty((cap_bags,), dtype=torch.int32, device=b_offsets.device)
+
+
+lib.impl("build_vbe_row_offsets", build_vbe_row_offsets_cpu, "CPU")
+lib.impl("build_vbe_row_offsets", build_vbe_row_offsets_meta, "Meta")
 lib.impl("embedding_pooled_lookup", embedding_pooled_lookup_cpu, "CPU")
 lib.impl(
     "embedding_pooled_lookup_backward", embedding_pooled_lookup_backward_cpu, "CPU"

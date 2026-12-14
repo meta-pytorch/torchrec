@@ -3566,11 +3566,17 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
                 torch.ops.fbgemm.asynchronous_complete_cumsum(stride_per_rank_per_key)
             )
 
-            cumsum_lengths = torch.ops.fbgemm.asynchronous_complete_cumsum(lengths)
+            if lengths.device.type == "tpu" and lengths.numel() > 0:
+                length_per_key_tensor = torch.ops.fbgemm.segment_sum_csr(
+                    1, strides_cumsum, lengths
+                )
+            else:
+                cumsum_lengths = torch.ops.fbgemm.asynchronous_complete_cumsum(lengths)
 
-            length_per_key_tensor = (
-                cumsum_lengths[strides_cumsum[1:]] - cumsum_lengths[strides_cumsum[:-1]]
-            )
+                length_per_key_tensor = (
+                    cumsum_lengths[strides_cumsum[1:]]
+                    - cumsum_lengths[strides_cumsum[:-1]]
+                )
 
             with record_function("## dist_init:recat_values vb ##"):
                 if recat is not None:

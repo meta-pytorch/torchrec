@@ -150,8 +150,20 @@ _generate_vbe_metadata = pallas.jax_op(
     "torchrec_pallas::generate_vbe_row_output_offsets",
     generate_vbe_metadata.generate_vbe_metadata_sc,
 )
+_build_vbe_row_offsets_op = pallas.jax_op(
+    "torchrec_pallas::build_vbe_row_offsets",
+    generate_vbe_metadata.build_vbe_row_offsets_jax,
+)
 
 
+@tpu_defer_never
+def build_vbe_row_offsets_tpu(
+    cap_bags: int, b_offsets: torch.Tensor, deltas: torch.Tensor
+) -> torch.Tensor:
+    return _build_vbe_row_offsets_op(cap_bags, b_offsets, deltas)
+
+
+@tpu_defer_never
 def generate_vbe_row_output_offsets_tpu(
     B_offsets,
     B_offsets_rank_per_feature,
@@ -459,6 +471,7 @@ def batch_index_select_dim0_backward_tpu_impl(
 
 lib: torch.library.Library = torch.library.Library("torchrec", "IMPL")
 lib.impl("generate_vbe_row_output_offsets", generate_vbe_row_output_offsets_tpu, "TPU")
+lib.impl("build_vbe_row_offsets", build_vbe_row_offsets_tpu, "TPU")
 lib.impl("embedding_lookup", embedding_lookup_tpu, "TPU")
 lib.impl("embedding_lookup_backward", embedding_lookup_backward_tpu, "TPU")
 lib.impl("embedding_pooled_lookup", embedding_pooled_lookup_tpu, "TPU")
