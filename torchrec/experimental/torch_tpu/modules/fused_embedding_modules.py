@@ -390,11 +390,13 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
         auto_stack: bool = False,
         activation_mem_bytes_limit: int = 6 * 1024 * 1024,
         use_custom_embedding_formatting: bool = True,
+        wrap_dtensor: bool = True,
     ) -> None:
         super().__init__()
         self._tables = tables
         self._optimizer_type = optimizer_type
         self._use_custom_embedding_formatting = use_custom_embedding_formatting
+        self._wrap_dtensor = wrap_dtensor
 
         # Normalize optimizer kwargs to canonical keys (lr, eps, beta1, beta2).
         optimizer_kwargs = (
@@ -425,10 +427,8 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
 
         self._device = torch.device("tpu")
         self._device_mesh = None
-        if dist.is_initialized() and self._global_device_count > 1:
+        if wrap_dtensor and dist.is_initialized() and self._global_device_count > 1:
             self._device_mesh = dt.init_device_mesh("tpu", (self._global_device_count,))
-
-        self.learning_rates = nn.ParameterDict()
 
         if auto_stack:
             table_stacking.auto_stack_tables(
@@ -444,20 +444,15 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
             num_sc_per_device=num_sc_per_device,
         )
 
-        for stack_config in self._stacked_configs:
-            lr_value = (
-                0.0
-                if self._optimizer_type is None
-                else self._optimizer_kwargs.get("lr", 0.01)
-            )
-            self.learning_rates[stack_config.stack_name] = nn.Parameter(
-                torch.tensor(
-                    lr_value,
-                    dtype=torch.float32,
-                    device=self._device,
-                ),
-                requires_grad=False,
-            )
+        lr_value = (
+            0.0
+            if self._optimizer_type is None
+            else self._optimizer_kwargs.get("lr", 0.01)
+        )
+        self.register_buffer(
+            "learning_rate",
+            torch.tensor(lr_value, dtype=torch.float32, device=self._device),
+        )
 
         weight_modules = nn.ModuleDict()
         setattr(self, weight_dict_name, weight_modules)
@@ -653,16 +648,10 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
         return self._optimizer_kwargs
 
     def get_initial_lr(self) -> float:
-        for tensor in self.learning_rates.values():
-            return tensor.item()
-        lr = self._optimizer_kwargs.get("lr")
-        if lr is not None:
-            return float(lr)
-        return 0.01
+        return self.learning_rate.item()
 
     def set_learning_rate(self, lr: float) -> None:
-        for name in self.learning_rates:
-            self.learning_rates[name].fill_(lr)
+        self.learning_rate.fill_(lr)
 
     def _shard_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         num_shards = self._global_device_count * self._num_sc_per_device
@@ -796,7 +785,7 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
             stack_inputs.sample_ids,
             stack_inputs.gains,
             local_weight,
-            self.learning_rates[stack_config.stack_name],
+            self.learning_rate,
             batch_size,
             max_ids,
             max_unique_ids,
@@ -1052,7 +1041,7 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                 * stack_config.total_features
             )
 
-            lr = self.learning_rates[stack_name]
+            lr = self.learning_rate
             max_ids = (
                 table_inputs.max_ids_per_partition
                 if table_inputs.max_ids_per_partition is not None
@@ -1248,6 +1237,7 @@ class SparseCoreFusedEmbeddingBagCollection(
         auto_stack: bool = False,
         activation_mem_bytes_limit: int = 6 * 1024 * 1024,
         use_custom_embedding_formatting: bool = True,
+        wrap_dtensor: bool = True,
     ) -> None:
         super().__init__(
             tables=tables,
@@ -1260,6 +1250,7 @@ class SparseCoreFusedEmbeddingBagCollection(
             auto_stack=auto_stack,
             activation_mem_bytes_limit=activation_mem_bytes_limit,
             use_custom_embedding_formatting=use_custom_embedding_formatting,
+            wrap_dtensor=wrap_dtensor,
         )
 
     def embedding_bag_configs(self) -> List[EmbeddingBagConfig]:
@@ -1318,6 +1309,7 @@ class SparseCoreFusedEmbeddingCollection(
         auto_stack: bool = False,
         activation_mem_bytes_limit: int = 6 * 1024 * 1024,
         use_custom_embedding_formatting: bool = True,
+        wrap_dtensor: bool = True,
     ) -> None:
         if optimizer_kwargs is None:
             optimizer_kwargs = {} if optimizer_type is None else {"lr": 0.01}
@@ -1342,6 +1334,7 @@ class SparseCoreFusedEmbeddingCollection(
             auto_stack=auto_stack,
             activation_mem_bytes_limit=activation_mem_bytes_limit,
             use_custom_embedding_formatting=use_custom_embedding_formatting,
+            wrap_dtensor=wrap_dtensor,
         )
 
     def embedding_configs(self) -> List[EmbeddingConfig]:
