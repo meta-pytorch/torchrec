@@ -108,7 +108,6 @@ def _group_tables_for_stacking(
             key = (
                 "EC",
                 padded_dim,
-                table.max_seq_len,
             )
         table_groups[key].append(table)
 
@@ -127,9 +126,12 @@ def _group_tables_for_stacking(
                     " unpooled tables to compute activation memory requirements for"
                     " table stacking."
                 )
-            sample_count = (
-                len(table.feature_names) * table.max_seq_len * batch_size
-            ) // max(1, num_sc_per_device)
+            total_seq_len = (
+                sum(table.max_seq_len.values())
+                if isinstance(table.max_seq_len, dict)
+                else len(table.feature_names) * table.max_seq_len
+            )
+            sample_count = (total_seq_len * batch_size) // max(1, num_sc_per_device)
         table_to_mem_bytes[table.name] = padded_dim * sample_count * 4
 
     return _split_groups_by_memory_limit(
@@ -244,7 +246,9 @@ def stack_tables(
                     " unpooled tables to stack tables."
                 )
             total_sample_count_multiplier += (
-                len(table.feature_names) * table.max_seq_len
+                sum(table.max_seq_len.values())
+                if isinstance(table.max_seq_len, dict)
+                else len(table.feature_names) * table.max_seq_len
             )
 
         num_rows_in_shard = padded_vocab // num_sparsecores

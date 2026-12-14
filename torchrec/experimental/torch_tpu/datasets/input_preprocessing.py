@@ -592,9 +592,9 @@ class SparseCoreInputPreprocessor:
 
                 for feature_name in table.feature_names:
                     if isinstance(table.config, EmbeddingConfig):
-                        max_seq_len_table = table.max_seq_len
-                        assert max_seq_len_table is not None
-                        seq_batch_size = batch_size * max_seq_len_table
+                        max_seq_len_feat = table.get_max_seq_len(feature_name)
+                        assert max_seq_len_feat is not None
+                        seq_batch_size = batch_size * max_seq_len_feat
                         batch_size_global = seq_batch_size * global_device_count
                         feat_batch_size = seq_batch_size
                         combiner = "sum"
@@ -604,6 +604,13 @@ class SparseCoreInputPreprocessor:
                         combiner = "sum" if table.pooling == PoolingType.SUM else "mean"
                     else:
                         raise TypeError(f"Unsupported table type: {type(table.config)}")
+
+                    if feat_batch_size % self._num_sc_per_device != 0:
+                        raise ValueError(
+                            f"Feature '{feature_name}' batch_size ({feat_batch_size})"
+                            " must be divisible by num_sc_per_device"
+                            f" ({self._num_sc_per_device})."
+                        )
 
                     features.append(
                         {
@@ -658,16 +665,23 @@ class SparseCoreInputPreprocessor:
                 lengths_dict = {}
                 actual_num_ids_dict = {}
                 for table in stack_config.tables:
-                    max_seq_len_table = table.max_seq_len
-                    assert max_seq_len_table is not None
-                    seq_batch_size = self._batch_size * max_seq_len_table
                     for feature_name in table.feature_names:
+                        max_seq_len_feat = table.get_max_seq_len(feature_name)
+                        assert max_seq_len_feat is not None
+                        seq_batch_size = self._batch_size * max_seq_len_feat
                         f = feature_dict[feature_name]
                         indices = f.values().to("cpu", torch.int32)
                         lengths = f.lengths().to("cpu")
                         lengths_dict[feature_name] = lengths
 
                         actual_num_ids = indices.numel()
+                        if actual_num_ids > seq_batch_size:
+                            raise ValueError(
+                                f"Feature '{feature_name}' has {actual_num_ids} IDs,"
+                                " exceeding batch_size * max_seq_len"
+                                f" ({self._batch_size} * {max_seq_len_feat} ="
+                                f" {seq_batch_size}) for table '{table.name}'."
+                            )
                         actual_num_ids_dict[feature_name] = actual_num_ids
 
                         # Pad indices to max_ids
