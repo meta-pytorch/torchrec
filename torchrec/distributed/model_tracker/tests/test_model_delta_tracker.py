@@ -5,6 +5,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import inspect
+import tempfile
 import unittest
 from dataclasses import dataclass, field
 from typing import cast, Dict, Iterable, List, Optional, Tuple, Type, Union
@@ -15,12 +17,21 @@ from fbgemm_gpu.split_embedding_configs import EmbOptimType as OptimType
 from fbgemm_gpu.split_table_batched_embeddings_ops import (
     SplitTableBatchedEmbeddingBagsCodegen,
 )
+from fbgemm_gpu.tbe.ssd import SSDTableBatchedEmbeddingBags
 from parameterized import parameterized
 from torch import nn
 from torchrec import KeyedJaggedTensor
 from torchrec.distributed import DistributedModelParallel
-from torchrec.distributed.embedding import EmbeddingCollectionSharder
-from torchrec.distributed.embedding_types import ModuleSharder, ShardingType
+from torchrec.distributed.batched_embedding_kernel import KeyValueEmbedding
+from torchrec.distributed.embedding import (
+    EmbeddingCollectionSharder,
+    ShardedEmbeddingCollection,
+)
+from torchrec.distributed.embedding_types import (
+    EmbeddingComputeKernel,
+    ModuleSharder,
+    ShardingType,
+)
 from torchrec.distributed.embeddingbag import EmbeddingBagCollectionSharder
 from torchrec.distributed.model_tracker.model_delta_tracker import ModelDeltaTrackerTrec
 from torchrec.distributed.model_tracker.tests.utils import (
@@ -30,10 +41,18 @@ from torchrec.distributed.model_tracker.tests.utils import (
     TestECModel,
 )
 from torchrec.distributed.model_tracker.types import DeltaTrackerConfig, TrackingMode
-from torchrec.distributed.planner import EmbeddingShardingPlanner, Topology
+from torchrec.distributed.planner import (
+    EmbeddingShardingPlanner,
+    ParameterConstraints,
+    Topology,
+)
 from torchrec.distributed.test_utils.multi_process import (
     MultiProcessContext,
     MultiProcessTestBase,
+)
+from torchrec.distributed.test_utils.process_runner import (
+    run_local_multi_process_func,
+    SingleProcessContext,
 )
 from torchrec.distributed.utils import none_throws
 from torchrec.modules.embedding_configs import (
@@ -198,6 +217,114 @@ class ModelDeltaTrackerTest(MultiProcessTestBase):
     def __init__(self, methodName="runTest") -> None:
         super().__init__(methodName)
         self.world_size = 2
+
+    @skip_if_asan
+    @unittest.skipIf(not torch.cuda.is_available(), "test requires CUDA")
+    def test_momentum_last_for_plain_ssd(self) -> None:
+        parameters = inspect.signature(SSDTableBatchedEmbeddingBags.__init__).parameters
+        if "device" not in parameters:
+            self.skipTest("Installed FBGEMM SSD TBE does not accept device=")
+
+        names = ["ssd_table_a", "ssd_table_b"]
+        key = "shared"
+        constraints = {
+            name: ParameterConstraints(
+                sharding_types=[ShardingType.ROW_WISE.value],
+                compute_kernels=[EmbeddingComputeKernel.KEY_VALUE.value],
+            )
+            for name in names
+        }
+
+        def check(ctx: SingleProcessContext, rank: int, world_size: int) -> None:
+            pg = none_throws(ctx.pg)
+            for use_uvm in (False, True):
+                with self.subTest(
+                    use_uvm=use_uvm
+                ), tempfile.TemporaryDirectory() as path:
+                    if (
+                        use_uvm
+                        and "use_uvm_for_elementwise_optimizer_state" not in parameters
+                    ):
+                        self.skipTest(
+                            "Installed FBGEMM SSD TBE does not support UVM optimizer state"
+                        )
+                    table_names = names if use_uvm else names[:1]
+                    model = TestECModel(
+                        tables=[
+                            EmbeddingConfig(
+                                name=name,
+                                num_embeddings=NUM_EMBEDDINGS,
+                                embedding_dim=EMBEDDING_DIM,
+                                feature_names=[key],
+                            )
+                            for name in table_names
+                        ]
+                    )
+                    sharders: List[ModuleSharder[nn.Module]] = [
+                        cast(
+                            ModuleSharder[nn.Module],
+                            EmbeddingCollectionSharder(
+                                fused_params={
+                                    "optimizer": OptimType.PARTIAL_ROWWISE_ADAM,
+                                    "use_uvm_for_elementwise_optimizer_state": use_uvm,
+                                    "ssd_storage_directory": path,
+                                    "use_passed_in_path": True,
+                                }
+                            ),
+                        )
+                    ]
+                    planner = EmbeddingShardingPlanner(
+                        topology=Topology(1, "cuda"), constraints=constraints
+                    )
+                    dmp = DistributedModelParallel(
+                        module=model,
+                        device=ctx.device,
+                        env=torchrec.distributed.ShardingEnv.from_process_group(pg),
+                        plan=planner.collective_plan(model, sharders, pg),
+                        sharders=sharders,
+                    )
+                    dmp.init_torchrec_delta_tracker(
+                        delta_tracker_config=DeltaTrackerConfig(
+                            tracking_mode=TrackingMode.MOMENTUM_LAST,
+                        )
+                    )
+                    sharded_ec = dmp.module.get_submodule("ec")
+                    assert isinstance(sharded_ec, ShardedEmbeddingCollection)
+                    (emb,) = [
+                        m
+                        for lookup in sharded_ec._lookups
+                        for m in lookup.modules()
+                        if isinstance(m, KeyValueEmbedding)
+                    ]
+                    tbe = emb.emb_module
+                    self.assertEqual(tbe.momentum1_dev.numel() == 0, use_uvm)
+                    states_by_table = tbe.split_optimizer_states()
+                    self.assertEqual(len(states_by_table), len(table_names))
+                    for name, states in zip(
+                        tbe.table_names, states_by_table, strict=True
+                    ):
+                        states[0][1].fill_(names.index(name) + 1)
+                    features = KeyedJaggedTensor.from_lengths_sync(
+                        keys=[key],
+                        values=torch.tensor([1], device=ctx.device),
+                        lengths=torch.tensor([1], device=ctx.device),
+                    )
+                    dmp(features)
+                    tracker = dmp.get_delta_tracker()
+                    assert isinstance(tracker, ModelDeltaTrackerTrec)
+                    deltas = tracker.get_unique()
+                    for i, name in enumerate(table_names):
+                        delta = deltas[f"ec.embeddings.{name}"]
+                        self.assertEqual(delta.ids.tolist(), [1])
+                        torch.testing.assert_close(
+                            none_throws(delta.states),
+                            torch.tensor(
+                                [(i + 1) * EMBEDDING_DIM**0.5], device=ctx.device
+                            ),
+                        )
+                    del tbe, emb, sharded_ec, tracker, dmp
+
+        run_local_multi_process_func(check, world_size=1, backend="nccl")
 
     @parameterized.expand(
         [

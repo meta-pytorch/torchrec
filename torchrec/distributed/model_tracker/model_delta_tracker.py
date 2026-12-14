@@ -8,16 +8,23 @@
 import logging as logger
 from abc import ABC, abstractmethod
 from collections import Counter, OrderedDict
-from typing import Dict, Iterable, List, Optional, Tuple
+from collections.abc import Sequence
+from functools import partial
+from typing import cast, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import torch
 from fbgemm_gpu.split_embedding_configs import EmbOptimType as OptimType
 from fbgemm_gpu.split_table_batched_embeddings_ops import (
+    EmbeddingLocation,
     SplitTableBatchedEmbeddingBagsCodegen,
 )
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
-from torchrec.distributed.batched_embedding_kernel import BatchedFusedEmbedding
+from torchrec.distributed.batched_embedding_kernel import (
+    BatchedFusedEmbedding,
+    KeyValueEmbedding,
+    KeyValueEmbeddingBag,
+)
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
 from torchrec.distributed.embedding_lookup import (
     BatchedFusedEmbeddingBag,
@@ -60,6 +67,30 @@ UPDATE_MODE_MAP: Dict[TrackingMode, UpdateMode] = {
 
 # Tracking is current only supported for ShardedEmbeddingCollection and ShardedEmbeddingBagCollection.
 SUPPORTED_MODULES = (ShardedEmbeddingCollection, ShardedEmbeddingBagCollection)
+
+
+def _uses_ssd_uvm_momentum(emb: KeyValueEmbedding | KeyValueEmbeddingBag) -> bool:
+    tbe = emb.emb_module
+    return (
+        tbe.kv_zch_params is None
+        and tbe.optimizer in (OptimType.ADAM, OptimType.PARTIAL_ROWWISE_ADAM)
+        and EmbeddingLocation.MANAGED
+        in cast(
+            Sequence[EmbeddingLocation],
+            getattr(tbe, "momentum1_physical_placements", ()),
+        )
+    )
+
+
+class _MomentumRoute(NamedTuple):
+    use_uvm: bool
+    feature_fqns: tuple[str | None, ...]
+
+
+_MomentumHook = tuple[
+    GroupedEmbeddingsLookup | GroupedPooledEmbeddingsLookup,
+    dict[int, _MomentumRoute],
+]
 
 
 class ModelDeltaTracker(ABC):
@@ -171,7 +202,7 @@ class ModelDeltaTrackerTrec(ModelDeltaTracker):
         self._auto_compact = auto_compact
         self._mode = mode
         self._fqn_to_feature_map: Dict[str, List[str]] = {}
-        self._fqns_to_skip: Iterable[str] = fqns_to_skip
+        self._fqns_to_skip: tuple[str, ...] = tuple(fqns_to_skip)
 
         logger.info(f"Model tracker enabled for {type(model.module)}")
 
@@ -343,22 +374,91 @@ class ModelDeltaTrackerTrec(ModelDeltaTracker):
                 states=torch.cat(per_table_emb[table_fqn]),
             )
 
+    def _record_registered_momentum(
+        self,
+        kjt: KeyedJaggedTensor,
+        states: torch.Tensor,
+        emb_module: nn.Module | None,
+        *,
+        routes: dict[int, _MomentumRoute],
+    ) -> None:
+        module = none_throws(emb_module)
+        route = routes.get(id(module))
+        if route is not None and all(fqn is None for fqn in route.feature_fqns):
+            return
+        if route is None or not route.use_uvm:
+            self.record_momentum(
+                module, kjt, feature_fqns=route.feature_fqns if route else None
+            )
+            return
+
+        assert isinstance(module, (KeyValueEmbedding, KeyValueEmbeddingBag))
+        tbe = module.emb_module
+        iter_data = none_throws(tbe.current_iter_data)
+        states_by_table = tbe.split_optimizer_states()
+        # Use the indices and offsets SSD actually consumed after bounds checking.
+        # Fetch one offset per feature slot, not every per-bag offset.
+        feature_slots = torch.tensor(
+            kjt.lengths_offset_per_key(),
+            device=iter_data.offsets.device,
+            dtype=torch.long,
+        )
+        offsets = iter_data.offsets.index_select(0, feature_slots).tolist()
+        for fqn, table_idx, start, end in zip(
+            route.feature_fqns,
+            tbe.feature_table_map,
+            offsets[:-1],
+            offsets[1:],
+            strict=True,
+        ):
+            if fqn is None:
+                continue
+            momentum1 = states_by_table[table_idx][0]
+            if momentum1.size(0) == 0:
+                continue
+            # Feature names can repeat. SSD assigns IDs by feature slot.
+            ids = iter_data.indices[start:end]
+            ids = ids[(ids >= 0) & (ids < momentum1.size(0))]
+            self.store.append(
+                batch_idx=self.curr_batch_idx,
+                fqn=fqn,
+                ids=ids,
+                states=momentum1[ids].norm(dim=1),
+            )
+
     def record_momentum(
         self,
         emb_module: nn.Module,
         kjt: KeyedJaggedTensor,
+        *,
+        feature_fqns: tuple[str | None, ...] | None = None,
     ) -> None:
         # FIXME: this is the momentum from last iteration, use momentum from current iter
         # for correctness.
+        if feature_fqns is not None and all(fqn is None for fqn in feature_fqns):
+            return
         # pyrefly: ignore[missing-attribute]
         momentum = emb_module._emb_module.momentum1_dev
         # FIXME: support multiple tables per group, information can be extracted from
         # module._config (i.e., GroupedEmbeddingConfig)
         # pyrefly: ignore[missing-attribute]
-        states = momentum.view(-1, emb_module._config.embedding_dims()[0])[
-            kjt.values()
-        ].norm(dim=1)
+        momentum_rows = momentum.view(-1, emb_module._config.embedding_dims()[0])
+        if feature_fqns is not None and None in feature_fqns:
+            ranges = kjt.offset_per_key()
+            for fqn, start, end in zip(
+                feature_fqns, ranges[:-1], ranges[1:], strict=True
+            ):
+                if fqn is not None:
+                    ids = kjt.values()[start:end]
+                    self.store.append(
+                        batch_idx=self.curr_batch_idx,
+                        fqn=fqn,
+                        ids=ids,
+                        states=momentum_rows[ids].norm(dim=1),
+                    )
+            return
 
+        states = momentum_rows[kjt.values()].norm(dim=1)
         offsets: torch.Tensor = torch.ops.fbgemm.asynchronous_complete_cumsum(
             torch.tensor(kjt.length_per_key(), dtype=torch.int64)
         )
@@ -366,14 +466,25 @@ class ModelDeltaTrackerTrec(ModelDeltaTracker):
             kjt.values().numel() == states.numel()
         ), f"number of ids and states mismatch, expect {kjt.values()=}, {kjt.values().numel()}, but got {states.numel()} "
 
+        if feature_fqns is not None:
+            for fqn, start, end in zip(
+                feature_fqns, offsets[:-1], offsets[1:], strict=True
+            ):
+                if fqn is not None:
+                    self.store.append(
+                        batch_idx=self.curr_batch_idx,
+                        fqn=fqn,
+                        ids=kjt.values()[start:end],
+                        states=states[start:end],
+                    )
+            return
+
         for i, key in enumerate(kjt.keys()):
-            fqn = self.feature_to_fqn[key]
-            per_key_states = states[offsets[i] : offsets[i + 1]]
             self.store.append(
                 batch_idx=self.curr_batch_idx,
-                fqn=fqn,
+                fqn=self.feature_to_fqn[key],
                 ids=kjt[key].values(),
-                states=per_key_states,
+                states=states[offsets[i] : offsets[i + 1]],
             )
 
     def record_rowwise_optim_state(
@@ -596,8 +707,78 @@ class ModelDeltaTrackerTrec(ModelDeltaTracker):
                 return fqn[len(prefix) :]
         return fqn
 
+    def _prepare_momentum_last_hooks(
+        self,
+        raw_module_fqn: str,
+        module: ShardedEmbeddingCollection | ShardedEmbeddingBagCollection,
+    ) -> list[_MomentumHook]:
+        is_pooled = isinstance(module, ShardedEmbeddingBagCollection)
+        table_container = "embedding_bags" if is_pooled else "embeddings"
+        scoped_prefix = ".".join(filter(None, (raw_module_fqn, table_container)))
+        skipped = set(self._fqns_to_skip)
+        seen_uvm_tables: set[str] = set()
+        hooks: list[_MomentumHook] = []
+        for lookup in module._lookups:
+            assert isinstance(
+                lookup, (GroupedEmbeddingsLookup, GroupedPooledEmbeddingsLookup)
+            )
+            routes: dict[int, _MomentumRoute] = {}
+            for emb, config in zip(
+                lookup._emb_modules, lookup.grouped_configs, strict=True
+            ):
+                use_uvm = isinstance(
+                    emb, (KeyValueEmbedding, KeyValueEmbeddingBag)
+                ) and (_uses_ssd_uvm_momentum(emb))
+                feature_fqns: list[str | None] = []
+                for table in config.embedding_tables:
+                    raw_fqn = f"{scoped_prefix}.{table.name}"
+                    if not skipped.isdisjoint(raw_fqn.split(".")):
+                        feature_fqns.extend(None for _ in table.feature_names)
+                        continue
+                    fqn = self._clean_fqn_fn(raw_fqn)
+                    if use_uvm:
+                        if (
+                            table.local_cols != table.embedding_dim
+                            or table.name in seen_uvm_tables
+                        ):
+                            raise ValueError(
+                                f"MOMENTUM_LAST with UVM optimizer state does not support "
+                                f"column-sharded or repeated table {fqn!r} on this rank"
+                            )
+                        seen_uvm_tables.add(table.name)
+                    feature_fqns.extend(fqn for _ in table.feature_names)
+                    self._fqn_to_feature_map.setdefault(fqn, table.feature_names)
+                routes[id(emb)] = _MomentumRoute(use_uvm, tuple(feature_fqns))
+            hooks.append((lookup, routes))
+        return hooks
+
     def _validate_and_init_tracker_fns(self) -> None:
         "To validate the mode is supported for the given module"
+        if self._mode == TrackingMode.MOMENTUM_LAST:
+            # Validate every lookup before installing any callback.
+            tracked_ids = {id(module) for module in self.tracked_modules.values()}
+            hooks = [
+                hook
+                for raw_fqn, module in self._model.named_modules()
+                if id(module) in tracked_ids
+                and isinstance(
+                    module, (ShardedEmbeddingCollection, ShardedEmbeddingBagCollection)
+                )
+                for hook in self._prepare_momentum_last_hooks(raw_fqn, module)
+            ]
+            for lookup, routes in hooks:
+                lookup.register_optim_state_tracker_fn(
+                    partial(self._record_registered_momentum, routes=routes)
+                )
+            if self._auto_compact:
+                for module in self.tracked_modules.values():
+                    assert isinstance(
+                        module,
+                        (ShardedEmbeddingCollection, ShardedEmbeddingBagCollection),
+                    )
+                    module.register_post_odist_tracker_fn(self.trigger_compaction)
+            return
+
         for module in self.tracked_modules.values():
             # EMBEDDING mode is only supported for ShardedEmbeddingCollection
             assert not (
@@ -612,14 +793,6 @@ class ModelDeltaTrackerTrec(ModelDeltaTracker):
                 # register post lookup function
                 # pyrefly: ignore[not-callable]
                 module.register_post_lookup_tracker_fn(self.record_lookup)
-            elif self._mode == TrackingMode.MOMENTUM_LAST:
-                # pyrefly: ignore[not-iterable]
-                for lookup in module._lookups:
-                    assert isinstance(
-                        lookup,
-                        (GroupedEmbeddingsLookup, GroupedPooledEmbeddingsLookup),
-                    )
-                    lookup.register_optim_state_tracker_fn(self.record_lookup)
             elif (
                 self._mode == TrackingMode.ROWWISE_ADAGRAD
                 or self._mode == TrackingMode.MOMENTUM_DIFF
