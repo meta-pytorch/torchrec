@@ -101,6 +101,7 @@ def default_pipeline_input_transformer(inp):
 
 
 def register_fake_classes() -> None:
+    # pyrefly: ignore [not-callable]
     @torch._library.register_fake_class("fbgemm::AtomicCounter")
     class FakeAtomicCounter:
         def __init__(self, counter_):
@@ -127,6 +128,7 @@ def register_fake_classes() -> None:
         def set(self, val):
             self.counter_ = val
 
+    # pyrefly: ignore [not-callable]
     @torch._library.register_fake_class("fbgemm::TensorQueue")
     class FakeTensorQueue:
         def __init__(self, queue, init_tensor):
