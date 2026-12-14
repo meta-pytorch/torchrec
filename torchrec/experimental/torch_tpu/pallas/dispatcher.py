@@ -25,6 +25,7 @@ from torchrec.experimental.torch_tpu.tpu_utils import (
     mark_tpu_bucketed_cumsum,
     pad_1d_tpu,
     tpu_defer_never,
+    TpuBucketConfig,
 )
 
 
@@ -73,8 +74,9 @@ def permute_2D_sparse_data(
 ):
     if permuted_lengths_sum is not None and weights is None:
         if permuted_lengths_sum > 0 and not values.requires_grad:
-            cap_in = bucket_capacity(values.numel())
-            cap_out = bucket_capacity(permuted_lengths_sum)
+            min_idx = TpuBucketConfig.INDEX
+            cap_in = bucket_capacity(values.numel(), min_capacity=min_idx)
+            cap_out = bucket_capacity(permuted_lengths_sum, min_capacity=min_idx)
             vals_in = pad_1d_tpu(values, cap_in, zero_tail=False)
             vals_in = (
                 vals_in.to(torch.int32) if vals_in.dtype == torch.int64 else vals_in
@@ -121,8 +123,9 @@ def permute_1D_sparse_data(
     # TODO: Re-evaluate the int32 path that is used.
     if permuted_lengths_sum is not None and weights is None:
         if permuted_lengths_sum > 0 and not indices.requires_grad:
-            cap_in = bucket_capacity(indices.numel())
-            cap_out = bucket_capacity(permuted_lengths_sum)
+            min_bag = TpuBucketConfig.BAG
+            cap_in = bucket_capacity(indices.numel(), min_capacity=min_bag)
+            cap_out = bucket_capacity(permuted_lengths_sum, min_capacity=min_bag)
             idx_in = pad_1d_tpu(indices, cap_in, zero_tail=False)
             idx_in = idx_in.to(torch.int32) if idx_in.dtype == torch.int64 else idx_in
             permuted_lengths, permuted_indices = _permute_1d_sparse_data(
@@ -259,7 +262,7 @@ def segment_sum_csr_tpu(
 ) -> torch.Tensor:
     n = values.numel()
     if batch_size == 1 and n > 0 and values.ndim == 1 and not values.requires_grad:
-        cap = bucket_capacity(n, min_capacity=1024)
+        cap = bucket_capacity(n, min_capacity=TpuBucketConfig.BAG)
         values_in = pad_1d_tpu(values, cap, zero_tail=False)
         values_i32 = (
             values_in.to(torch.int32) if values_in.dtype == torch.int64 else values_in
@@ -274,7 +277,7 @@ def segment_sum_csr_tpu(
 def asynchronous_complete_cumsum_tpu(array):
     n = array.numel()
     if n > 0 and array.ndim == 1 and not array.requires_grad:
-        cap = bucket_capacity(n, min_capacity=16384)
+        cap = bucket_capacity(n, min_capacity=TpuBucketConfig.BAG)
         padded = pad_1d_tpu(array, cap)
         padded_i32 = padded.to(torch.int32) if padded.dtype != torch.int32 else padded
         out = _complete_cumsum(array=padded_i32)

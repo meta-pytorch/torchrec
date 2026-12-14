@@ -19,6 +19,14 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
+class TpuBucketConfig:
+    """Fixed minimum TPU streaming bucket floors."""
+
+    INDEX: int = 2**23
+    BAG: int = 2**21
+    KJT_CHUNK: int = 2**15
+
+
 def bucket_capacity(
     size: int, min_capacity: int = 1024, steps_per_pow2: int = 1
 ) -> int:
@@ -124,9 +132,15 @@ def _pad_1d_tpu_from_base(
         and zp_base.dtype == x.dtype
         and zp_base.is_contiguous()
         and x.storage_offset() == 0
-        and zp_base.numel() == capacity
+        and zp_base.numel() <= capacity
     ):
-        return zp_base
+        if zp_base.numel() == capacity:
+            return zp_base
+        out = zp_base.new_zeros((capacity,))
+        sync_tpu_tensors([out])
+        out[: zp_base.numel()] = zp_base
+        sync_tpu_tensors([out])
+        return out
     if zero_tail:
         return None
     base = x._base
@@ -272,7 +286,11 @@ class _ZeroCopyBucketSlice(torch.autograd.Function):
             and grad_out.storage_offset() == 0
             and base.shape[0] >= cap
         ):
-            return base[:cap], None
+            if base.shape[0] == cap:
+                return base, None
+            out = base[:cap].clone()
+            sync_tpu_tensors([out])
+            return out, None
         return pad_2d_rows_tpu(grad_out, cap), None
 
 
