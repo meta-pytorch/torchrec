@@ -134,6 +134,50 @@ class TestDMPCollectionConfig(unittest.TestCase):
         self.assertFalse(config.use_inter_host_allreduce)
         self.assertEqual(config.sharding_strategy, ShardingStrategy.DEFAULT)
         self.assertFalse(config.reuse_process_groups)
+        self.assertFalse(config.excluded_from_sync)
+
+    def test_excluded_from_sync_explicit(self) -> None:
+        mock_plan = MagicMock(spec=ShardingPlan)
+
+        config = DMPCollectionConfig(
+            module=MockModule,
+            plan=mock_plan,
+            sharding_group_size=4,
+            excluded_from_sync=True,
+        )
+
+        self.assertTrue(config.excluded_from_sync)
+        self.assertIn("excluded_from_sync=True", repr(config))
+
+    def test_excluded_from_sync_affects_equality(self) -> None:
+        mock_plan = MagicMock(spec=ShardingPlan)
+
+        config1 = DMPCollectionConfig(
+            module=MockModule,
+            plan=mock_plan,
+            sharding_group_size=4,
+            excluded_from_sync=False,
+        )
+        config2 = DMPCollectionConfig(
+            module=MockModule,
+            plan=mock_plan,
+            sharding_group_size=4,
+            excluded_from_sync=True,
+        )
+
+        self.assertNotEqual(config1, config2)
+
+    def test_excluded_from_sync_rejects_fully_sharded(self) -> None:
+        mock_plan = MagicMock(spec=ShardingPlan)
+
+        with self.assertRaisesRegex(ValueError, "FULLY_SHARDED"):
+            DMPCollectionConfig(
+                module=MockModule,
+                plan=mock_plan,
+                sharding_group_size=4,
+                sharding_strategy=ShardingStrategy.FULLY_SHARDED,
+                excluded_from_sync=True,
+            )
 
     def test_construction_with_all_args(self) -> None:
         mock_plan = MagicMock(spec=ShardingPlan)
@@ -230,14 +274,27 @@ class TestDMPCollectionContext(unittest.TestCase):
             sharding_group_size=4,
             node_group_size=2,
             use_inter_host_allreduce=True,
-            sharding_strategy=ShardingStrategy.FULLY_SHARDED,
+            sharding_strategy=ShardingStrategy.PER_MODULE,
+            excluded_from_sync=True,
         )
 
         self.assertEqual(context.module, MockModule)
         self.assertEqual(context.sharding_group_size, 4)
         self.assertEqual(context.node_group_size, 2)
         self.assertTrue(context.use_inter_host_allreduce)
-        self.assertEqual(context.sharding_strategy, ShardingStrategy.FULLY_SHARDED)
+        self.assertEqual(context.sharding_strategy, ShardingStrategy.PER_MODULE)
+        self.assertTrue(context.excluded_from_sync)
+
+    def test_excluded_from_sync_default(self) -> None:
+        mock_plan = MagicMock(spec=ShardingPlan)
+
+        context = DMPCollectionContext(
+            module=MockModule,
+            plan=mock_plan,
+            sharding_group_size=4,
+        )
+
+        self.assertFalse(context.excluded_from_sync)
 
     def test_runtime_fields_have_defaults(self) -> None:
         mock_plan = MagicMock(spec=ShardingPlan)
@@ -517,6 +574,20 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
         self.assertEqual(context.weights_by_dtype, {})
         self.assertEqual(context.optimizer_tensors_by_dtype, {})
         self.assertEqual(context.hash_zch_modules, [(kernel, "table_0")])
+
+    def test_excluded_context_rejects_managed_collision_tables(self) -> None:
+        kernel = MockManagedCollisionKernel()
+        dmp = self._dmp_shell(kernel)
+        context = self._context()
+        context.excluded_from_sync = True
+        context.modules_to_sync = [(kernel, kernel)]
+
+        with patch(
+            "torchrec.distributed.model_parallel.BaseShardedManagedCollisionEmbeddingCollection",
+            MockManagedCollisionKernel,
+        ):
+            with self.assertRaisesRegex(ValueError, "managed-collision"):
+                dmp._cache_sync_tensors([context])
 
     def test_sync_skips_default_allreduce_for_single_replica(self) -> None:
         dmp = self._dmp_shell(MockModule())
@@ -1102,6 +1173,61 @@ class TestDMPCollectionProcessGroupReuse(MultiProcessTestBase):
             submodule_override_kind="gloo_options",
             expect_pg_reuse=False,
         )
+
+
+class TestDMPCollectionSyncExclusion(unittest.TestCase):
+    """Tests that DMPCollection.sync() skips contexts flagged excluded_from_sync."""
+
+    def _make_ctx(self, excluded_from_sync: bool) -> DMPCollectionContext:
+        mock_plan = MagicMock(spec=ShardingPlan)
+        return DMPCollectionContext(
+            module=MockModule,
+            plan=mock_plan,
+            sharding_group_size=4,
+            excluded_from_sync=excluded_from_sync,
+        )
+
+    def _run_sync(
+        self, ctxs: "list[DMPCollectionContext]"
+    ) -> "list[DMPCollectionContext]":
+        from torchrec.distributed.model_parallel import DMPCollection
+
+        stub = MagicMock()
+        stub._ctxs = ctxs
+        synced: "list[DMPCollectionContext]" = []
+        stub._sync = lambda ctx, include_optimizer_state=True: synced.append(ctx)
+        stub._sync_mcc_modules = MagicMock()
+        DMPCollection.sync(stub)
+        return synced
+
+    def test_cache_sync_tensors_skips_excluded_ctx(self) -> None:
+        from torchrec.distributed.model_parallel import DMPCollection
+
+        default_ctx = self._make_ctx(excluded_from_sync=False)
+        excluded_ctx = self._make_ctx(excluded_from_sync=True)
+        default_weights = default_ctx.weights_by_dtype
+        excluded_weights = excluded_ctx.weights_by_dtype
+
+        DMPCollection._cache_sync_tensors(MagicMock(), [default_ctx, excluded_ctx])
+
+        self.assertIsNot(default_ctx.weights_by_dtype, default_weights)
+        self.assertIs(excluded_ctx.weights_by_dtype, excluded_weights)
+
+    def test_excluded_ctx_skipped_others_synced(self) -> None:
+        default_ctx = self._make_ctx(excluded_from_sync=False)
+        excluded_ctx = self._make_ctx(excluded_from_sync=True)
+
+        synced = self._run_sync([default_ctx, excluded_ctx])
+
+        self.assertEqual(synced, [default_ctx])
+
+    def test_all_synced_when_none_excluded(self) -> None:
+        ctx1 = self._make_ctx(excluded_from_sync=False)
+        ctx2 = self._make_ctx(excluded_from_sync=False)
+
+        synced = self._run_sync([ctx1, ctx2])
+
+        self.assertEqual(synced, [ctx1, ctx2])
 
 
 if __name__ == "__main__":

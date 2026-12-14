@@ -8,6 +8,7 @@
 # pyre-strict
 
 import copy
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
@@ -315,6 +316,8 @@ def construct_jagged_tensors(
     use_gather_select: bool = False,
     use_sorted_select: bool = False,
     use_lean_gather_backward: bool = False,
+    sorted_select_direct_rows: bool = False,
+    sorted_select_batch_segment_rows: bool = False,
 ) -> Dict[str, JaggedTensor]:
     """Construct feature tensors, optionally expanding deduplicated embeddings.
 
@@ -332,11 +335,21 @@ def construct_jagged_tensors(
             ):
                 # sorted segment-reduce backward (fp32, atomic-light): faster and
                 # more accurate than index_add on AMD. Forward is the same gather.
-                # Opt-in via the explicit use_sorted_select flag (threaded from the
-                # EmbeddingCollection config); torchrec reads no env/global state.
+                # The EmbeddingCollection config opts into the sorted path.
                 from torchrec.modules.sorted_index_select import sorted_index_select
 
-                embeddings = sorted_index_select(embeddings, reverse_indices)
+                direct_rows = (
+                    sorted_select_direct_rows
+                    and torch.version.hip is not None
+                    and reverse_indices.numel() > 2 * embeddings.size(0)
+                )
+                embeddings = sorted_index_select(
+                    embeddings,
+                    reverse_indices,
+                    direct_rows=direct_rows,
+                    atomic_free=direct_rows,
+                    batch_segment_rows=sorted_select_batch_segment_rows,
+                )
             elif use_gather_select:
                 # gather has better backward performance than index_select in many cases
                 expanded_indices = reverse_indices.unsqueeze(1).expand(

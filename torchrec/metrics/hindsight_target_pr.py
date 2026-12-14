@@ -187,12 +187,16 @@ class HindsightTargetPRMetricComputation(RecMetricComputation):
             MetricComputationReport(
                 name=MetricName.HINDSIGHT_TARGET_PR,
                 metric_prefix=MetricPrefix.LIFETIME,
-                value=torch.Tensor(threshold_idx),
+                value=torch.tensor(
+                    threshold_idx, dtype=torch.double, device=true_pos_sum.device
+                ),
             ),
             MetricComputationReport(
                 name=MetricName.HINDSIGHT_TARGET_PR,
                 metric_prefix=MetricPrefix.WINDOW,
-                value=torch.Tensor(window_threshold_idx),
+                value=torch.tensor(
+                    window_threshold_idx, dtype=torch.double, device=true_pos_sum.device
+                ),
             ),
             MetricComputationReport(
                 name=MetricName.HINDSIGHT_TARGET_PRECISION,

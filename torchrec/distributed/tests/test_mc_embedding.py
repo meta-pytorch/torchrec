@@ -64,6 +64,7 @@ from torchrec.optim.apply_optimizer_in_backward import apply_optimizer_in_backwa
 from torchrec.optim.rowwise_adagrad import RowWiseAdagrad
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
 from torchrec.test_utils import skip_if_asan_class
+from torchrec.test_utils.gpu import require_cuda_devices
 
 
 def _test_sharding_and_remapping(  # noqa C901
@@ -844,15 +845,12 @@ class ShardedMCEmbeddingCollectionParallelTest(MultiProcessTestBase):
             backend=backend,
         )
 
-    @unittest.skip("Temporarily disabled")
-    @unittest.skipIf(
-        torch.cuda.device_count() <= 2,
-        "Not enough GPUs, this test requires at least two GPUs",
-    )
+    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @given(backend=st.sampled_from(["nccl"]))
     @settings(deadline=None)
     def test_sharding_zch_uneven_buckets_per_rank(self, backend: str) -> None:
         WORLD_SIZE = 2
+        require_cuda_devices(WORLD_SIZE)
         # Test on one feature having infinite input space, and other finite
         HASH_SIZES = [0, 40]  # hash sizes per feature
         BUCKETS = [3, 5]  # uneven buckets for worldsize=2

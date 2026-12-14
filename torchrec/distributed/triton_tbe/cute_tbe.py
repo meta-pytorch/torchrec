@@ -62,11 +62,12 @@ also needs unweighted, non-VBE and T * tiles per feature <= 256.
 
 import os
 from functools import partial
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 
 import cuda.bindings.driver as cuda  # pyre-fixme[21]: Missing module stub
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils as cutlass_utils
 import torch
 from cutlass import const_expr, Float32, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
@@ -173,6 +174,204 @@ def _storen(
 
 
 @dsl_user_op
+def _ld_cg_u32x4(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    )
+
+
+@dsl_user_op
+def _ld_cg_u32x2(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(2)
+    )
+
+
+@dsl_user_op
+def _ld_cg_f32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        T.f32(),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return Float32(res)
+
+
+@dsl_user_op
+def _st_cs_u32x4(addr: Int64, v0, v1, v2, v3, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+            Uint32(v2).ir_value(loc=loc, ip=ip),
+            Uint32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _st_cs_u32x2(addr: Int64, v0, v1, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Uint32(v0).ir_value(loc=loc, ip=ip),
+            Uint32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v2.u32 [$0], {$1, $2};",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _st_cs_f32(addr: Int64, v, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v).ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.f32 [$0], $1;",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _ld_l2_64b_u32x4(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::64B.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)
+    )
+
+
+@dsl_user_op
+def _ld_l2_64b_u32x2(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L2::64B.v2.u32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(2)
+    )
+
+
+@cute.jit
+def _loadn_l2_64b(
+    addr: Int64, frag: cute.Tensor, dtype: cutlass.Constexpr, n: cutlass.Constexpr
+):
+    """64B L2-prefetch vector load for random narrow gathers (cuts L2 spatial overfetch)."""
+    total_bytes = const_expr(n * (dtype.width // 8))
+    if const_expr(total_bytes == 32):
+        words = cute.recast_tensor(frag, Uint32)
+        v0, v1, v2, v3 = _ld_l2_64b_u32x4(addr)
+        v4, v5, v6, v7 = _ld_l2_64b_u32x4(addr + Int64(16))
+        words[0], words[1], words[2], words[3] = v0, v1, v2, v3
+        words[4], words[5], words[6], words[7] = v4, v5, v6, v7
+    elif const_expr(total_bytes == 16):
+        words = cute.recast_tensor(frag, Uint32)
+        v0, v1, v2, v3 = _ld_l2_64b_u32x4(addr)
+        words[0], words[1], words[2], words[3] = v0, v1, v2, v3
+    elif const_expr(total_bytes == 8):
+        words = cute.recast_tensor(frag, Uint32)
+        v0, v1 = _ld_l2_64b_u32x2(addr)
+        words[0], words[1] = v0, v1
+    else:
+        _loadn(addr, frag, dtype, n)
+
+
+@cute.jit
+def _loadn_cg(
+    addr: Int64, frag: cute.Tensor, dtype: cutlass.Constexpr, n: cutlass.Constexpr
+):
+    """L2-only 32B-sector vector load bypassing L1's 128B cache-line overfetch."""
+    total_bytes = const_expr(n * (dtype.width // 8))
+    if const_expr(total_bytes == 32):
+        words = cute.recast_tensor(frag, Uint32)
+        v0, v1, v2, v3 = _ld_cg_u32x4(addr)
+        v4, v5, v6, v7 = _ld_cg_u32x4(addr + Int64(16))
+        words[0], words[1], words[2], words[3] = v0, v1, v2, v3
+        words[4], words[5], words[6], words[7] = v4, v5, v6, v7
+    elif const_expr(total_bytes == 16):
+        words = cute.recast_tensor(frag, Uint32)
+        v0, v1, v2, v3 = _ld_cg_u32x4(addr)
+        words[0], words[1], words[2], words[3] = v0, v1, v2, v3
+    elif const_expr(total_bytes == 8):
+        words = cute.recast_tensor(frag, Uint32)
+        v0, v1 = _ld_cg_u32x2(addr)
+        words[0], words[1] = v0, v1
+    else:
+        _loadn(addr, frag, dtype, n)
+
+
+@cute.jit
+def _storen_cs(
+    addr: Int64, frag: cute.Tensor, dtype: cutlass.Constexpr, n: cutlass.Constexpr
+):
+    """Streaming global store bypassing L1 write-allocate."""
+    total_bytes = const_expr(n * (dtype.width // 8))
+    if const_expr(total_bytes == 32):
+        words = cute.recast_tensor(frag, Uint32)
+        _st_cs_u32x4(addr, words[0], words[1], words[2], words[3])
+        _st_cs_u32x4(addr + Int64(16), words[4], words[5], words[6], words[7])
+    elif const_expr(total_bytes == 16):
+        words = cute.recast_tensor(frag, Uint32)
+        _st_cs_u32x4(addr, words[0], words[1], words[2], words[3])
+    elif const_expr(total_bytes == 8):
+        words = cute.recast_tensor(frag, Uint32)
+        _st_cs_u32x2(addr, words[0], words[1])
+    else:
+        _storen(addr, frag, dtype, n)
+
+
+@dsl_user_op
 def _acc_add_half8(
     acc: cute.Tensor, frag: cute.Tensor, ty: str, n: int = 8, *, loc=None, ip=None
 ):
@@ -231,13 +430,288 @@ def _copy4(
 
 @cute.jit
 def _reduce_slots(acc: cute.Tensor, lane: Int32, nch: Int32, rpw: Int32):
-    """Sum the per-slot partial rows into slot 0 (slot s lives at lanes s*nch..).
-    Shuffles read an untouched copy: updating in place double-counts once rpw > 2."""
-    part = cute.make_rmem_tensor((cute.size(acc),), Float32)
-    part.store(acc.load())
-    for s in cutlass.range(1, rpw):
+    """Sum the per-slot partial rows into slot 0 in O(log2(rpw)) halving steps
+    (slot s lives at lanes [s*nch, (s+1)*nch)). Works for any rpw >= 1."""
+    rem = rpw
+    while rem > 1:
+        half_r = rem >> 1
+        off = rem - half_r
+        src = cutlass.min(lane + off * nch, WARP - 1)
         for i in cutlass.range_constexpr(cute.size(acc)):
-            acc[i] = acc[i] + cute.arch.shuffle_sync(part[i], lane + s * nch)
+            v = cute.arch.shuffle_sync(acc[i], src)
+            if lane < half_r * nch:
+                acc[i] = acc[i] + v
+        rem = off
+
+
+class VbeBlockPlan:
+    """One-warp prefix scan building per-feature CTA offsets blk_offs[0..T] for
+    a flat 1D VBE forward grid, eliminating empty CTAs on skewed batch sizes."""
+
+    @cute.jit
+    def __call__(
+        self,
+        meta_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        T: Int32,
+        tile_B: Int32,
+        stream: cuda.CUstream,
+    ):
+        mMeta = cute.make_tensor(
+            meta_ptr, cute.make_layout((T, META_COLS), stride=(META_COLS, 1))
+        )
+        self.plan_kernel(mMeta, bofs_ptr, blk_offs_ptr, T, tile_B).launch(
+            grid=[1, 1, 1], block=[WARP, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def plan_kernel(
+        self,
+        mMeta: cute.Tensor,
+        bofs_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        T: Int32,
+        tile_B: Int32,
+    ):
+        lane, _, _ = cute.arch.thread_idx()
+        mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
+        mOut = cute.make_tensor(blk_offs_ptr, cute.make_layout(1 << 20))
+        if lane == 0:
+            mOut[0] = Int32(0)
+        running = Int32(0)
+        for base in cutlass.range(0, T, WARP):
+            t = base + lane
+            nb = Int32(0)
+            if t < T:
+                gt = Int32(mMeta[t, META_FEATURE])
+                B_t = Int32(mBofs[gt + 1]) - Int32(mBofs[gt])
+                nb = (B_t + tile_B - 1) // tile_B
+            incl = nb
+            for sh in cutlass.range_constexpr(5):
+                v = cute.arch.shuffle_sync_up(incl, 1 << sh, mask_and_clamp=0)
+                if lane >= (1 << sh):
+                    incl = incl + v
+            if t < T:
+                mOut[t + 1] = running + incl
+            running = running + cute.arch.shuffle_sync(incl, WARP - 1)
+
+
+class TbeForwardNarrow:
+    """Zero-shuffle, 100%-occupancy forward kernel for narrow rows (nch in
+    {1, 2, 4}: D = 4, 8, 16, 32). Each group of ``nch`` lanes owns one bag
+    directly (256 // nch bags per CTA), eliminating _group_stream's per-bag
+    SHFL storm and using a flat 1D grid under VBE."""
+
+    THREADS = 256
+
+    def __init__(
+        self,
+        w_dtype,
+        idx_dtype,
+        bounds_check: bool,
+        weighted: bool,
+        vec: int,
+        nch: int,
+        vbe: bool,
+        vbe_rank_mode: int = 0,
+    ):
+        self.w_dtype = w_dtype
+        self.half_ty = {cutlass.Float16: "f16", cutlass.BFloat16: "bf16"}.get(w_dtype)
+        self.idx_dtype = idx_dtype
+        self.bounds_check = bounds_check
+        self.weighted = weighted
+        self.vec = vec
+        self.nch = nch  # 1, 2, or 4
+        self.log2_nch = nch.bit_length() - 1
+        self.bags_per_cta = self.THREADS // nch
+        self.vbe = vbe
+        self.vbe_rank_mode = vbe_rank_mode if vbe else 0
+
+    @cute.jit
+    def __call__(
+        self,
+        out_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        off_ptr: cute.Pointer,
+        w_ptr: cute.Pointer,
+        meta_ptr: cute.Pointer,
+        psw_ptr: cute.Pointer,
+        warn_ptr: cute.Pointer,
+        rofs_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        brpf_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        total_D: Int32,
+        B: Int32,
+        T: Int32,
+        vbe_T: Int32,
+        vbe_R: Int32,
+        grid_x: Int32,
+        stream: cuda.CUstream,
+    ):
+        mOff = cute.make_tensor(off_ptr, cute.make_layout(1 << 30))
+        mMeta = cute.make_tensor(
+            meta_ptr, cute.make_layout((T, META_COLS), stride=(META_COLS, 1))
+        )
+        grid_y = Int32(1) if const_expr(self.vbe) else T
+        self.narrow_kernel(
+            out_ptr,
+            idx_ptr,
+            mOff,
+            w_ptr,
+            mMeta,
+            psw_ptr,
+            warn_ptr,
+            rofs_ptr,
+            bofs_ptr,
+            brpf_ptr,
+            blk_offs_ptr,
+            total_D,
+            B,
+            T,
+            vbe_T,
+            vbe_R,
+        ).launch(
+            grid=[grid_x, grid_y, 1],
+            block=[self.THREADS, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def narrow_kernel(  # noqa: C901
+        self,
+        out_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        mOff: cute.Tensor,
+        w_ptr: cute.Pointer,
+        mMeta: cute.Tensor,
+        psw_ptr: cute.Pointer,
+        warn_ptr: cute.Pointer,
+        rofs_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        brpf_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
+        total_D: Int32,
+        B: Int32,
+        T: Int32,
+        vbe_T: Int32,
+        vbe_R: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bx, by, _ = cute.arch.block_idx()
+        lane = tidx % WARP
+        c = tidx & (self.nch - 1)
+        bag_in_cta = tidx >> self.log2_nch
+
+        t = by
+        bx_local = bx
+        active_cta = True
+        if const_expr(self.vbe):
+            mBlk = cute.make_tensor(blk_offs_ptr, cute.make_layout(1 << 20))
+            tot_blks = Int32(mBlk[T])
+            if bx >= tot_blks:
+                active_cta = False
+            else:
+                lo = Int32(0)
+                hi = T
+                while lo + 1 < hi:
+                    mid = (lo + hi) >> 1
+                    if Int32(mBlk[mid]) <= bx:
+                        lo = mid
+                    else:
+                        hi = mid
+                t = lo
+                bx_local = bx - Int32(mBlk[lo])
+
+        if active_cta:
+            gt = Int32(mMeta[t, META_FEATURE])
+            B_t = B
+            b_start = gt * B
+            if const_expr(self.vbe):
+                mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
+                b_start = Int32(mBofs[gt])
+                B_t = Int32(mBofs[gt + 1]) - b_start
+            b = bx_local * self.bags_per_cta + bag_in_cta
+            valid_bag = b < B_t
+            tbl_off = Int64(mMeta[t, META_TABLE_OFFSET])
+            D = Int32(mMeta[t, META_D])
+            num_rows = Int64(mMeta[t, META_NUM_ROWS])
+            col = Int64(c * self.vec)
+            row_bytes = Int64(D) * (self.w_dtype.width // 8)
+            lane_base = _addr(w_ptr, tbl_off + col, self.w_dtype)
+
+            mIdx = cute.make_tensor(idx_ptr, cute.make_layout(1 << 30))
+            mPsw = cute.make_tensor(psw_ptr, cute.make_layout(1 << 30))
+
+            start = Int64(0)
+            end = Int64(0)
+            if valid_bag:
+                bt = b_start + b
+                start = Int64(mOff[bt])
+                end = Int64(mOff[bt + 1])
+
+            acc = cute.make_rmem_tensor((self.vec,), Float32)
+            acc.fill(0.0)
+            frag = cute.make_rmem_tensor((self.vec,), self.w_dtype)
+            bad_cnt = Int32(0)
+
+            p = start
+            while p < end:
+                idx = self.idx_dtype(mIdx[p])
+                if const_expr(self.bounds_check):
+                    bad = (idx != -1) & ((idx < 0) | (Int64(idx) >= num_rows))
+                    if bad:
+                        idx = self.idx_dtype(0)
+                        if c == 0:
+                            mIdx[p] = idx
+                            bad_cnt = bad_cnt + 1
+                if idx != -1:
+                    _loadn_l2_64b(
+                        lane_base + Int64(cutlass.Uint32(idx)) * row_bytes,
+                        frag,
+                        self.w_dtype,
+                        self.vec,
+                    )
+                    if const_expr(self.weighted):
+                        w = Float32(mPsw[p])
+                        acc.store(acc.load() + frag.load().to(Float32) * w)
+                    elif const_expr(self.half_ty is None):
+                        acc.store(acc.load() + frag.load())
+                    else:
+                        _acc_add_half8(acc, frag, self.half_ty, self.vec)
+                p = p + 1
+
+            if const_expr(self.bounds_check):
+                if cute.arch.vote_ballot_sync(bad_cnt > 0) != 0:
+                    tot_bad = _redux_add(bad_cnt, cutlass.Uint32(0xFFFFFFFF))
+                    if (lane == 0) & (tot_bad > 0):
+                        cute.arch.atomic_add(warn_ptr, Int64(tot_bad))
+
+            if valid_bag:
+                if const_expr(self.vbe):
+                    mRofs = cute.make_tensor(rofs_ptr, cute.make_layout(1 << 30))
+                    if const_expr(self.vbe_rank_mode == 1):
+                        mBrpf = cute.make_tensor(brpf_ptr, cute.make_layout(1 << 20))
+                        o_off = (
+                            _dout_row_vbe_rank(
+                                gt, b, D, mBrpf, mRofs, vbe_T, vbe_R, True
+                            )
+                            + col
+                        )
+                    elif const_expr(self.vbe_rank_mode == 2):
+                        mBrpf = cute.make_tensor(brpf_ptr, cute.make_layout(1 << 20))
+                        o_off = (
+                            _dout_row_vbe_rank(
+                                gt, b, D, mBrpf, mRofs, vbe_T, vbe_R, False
+                            )
+                            + col
+                        )
+                    else:
+                        o_off = Int64(mRofs[b_start + b]) + col
+                else:
+                    o_off = Int64(b) * total_D + Int64(mMeta[t, META_OUT_OFFSET]) + col
+                _storen(_addr(out_ptr, o_off, Float32), acc, Float32, self.vec)
 
 
 class TbeForward:
@@ -266,10 +740,12 @@ class TbeForward:
         vec: int = VEC,
         narrow: str = "grouped",
         vbe: bool = False,
+        vbe_rank_mode: int = 0,
     ):
         # Variable batch size per feature: bag b of feature t is b_t =
         # B_offsets[t] + b and its output starts at row_output_offsets[b_t].
         self.vbe = vbe
+        self.vbe_rank_mode = vbe_rank_mode if vbe else 0
         self.weighted = weighted  # per-sample weights (fp32, one per index)
         # Elements per lane per row (8 = 16B of fp16). vec < 8 only for D not a
         # multiple of 8; those rows take the flat stream with narrower lanes.
@@ -297,15 +773,21 @@ class TbeForward:
         warn_ptr: cute.Pointer,
         rofs_ptr: cute.Pointer,
         bofs_ptr: cute.Pointer,
+        brpf_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
         total_D: Int32,
         B: Int32,
         T: Int32,
+        vbe_T: Int32,
+        vbe_R: Int32,
+        grid_x: Int32,
         stream: cuda.CUstream,
     ):
         mOff = cute.make_tensor(off_ptr, cute.make_layout(1 << 30))
         mMeta = cute.make_tensor(
             meta_ptr, cute.make_layout((T, META_COLS), stride=(META_COLS, 1))
         )
+        grid_y = Int32(1) if const_expr(self.vbe) else T
         self.forward_kernel(
             out_ptr,
             idx_ptr,
@@ -316,10 +798,15 @@ class TbeForward:
             warn_ptr,
             rofs_ptr,
             bofs_ptr,
+            brpf_ptr,
+            blk_offs_ptr,
             total_D,
             B,
+            T,
+            vbe_T,
+            vbe_R,
         ).launch(
-            grid=[cute.ceil_div(B, self.warps * WARP), T, 1],
+            grid=[grid_x, grid_y, 1],
             block=[WARP * self.warps, 1, 1],
             stream=stream,
         )
@@ -329,7 +816,12 @@ class TbeForward:
         if const_expr(self.weighted):
             acc.store(acc.load() + frag.load().to(Float32) * w)
         elif const_expr(self.half_ty is None):  # fp32 rows
-            acc.store(acc.load() + frag.load())
+            if const_expr(self.vec == 8):
+                _acc_add_f32x8(acc, frag)
+            elif const_expr(self.vec == 4):
+                _acc_add_f32x4(acc, frag)
+            else:
+                acc.store(acc.load() + frag.load())
         else:
             _acc_add_half8(acc, frag, self.half_ty, self.vec)
 
@@ -346,18 +838,19 @@ class TbeForward:
     def _load_indices(
         self, mIdx, pos, end, lane, num_rows, warn_ptr, first_pass, gmask
     ):
-        """Group lane l gets index[pos + l] (pos + l < end); out-of-range ones repaired."""
+        """Group lane l gets index[pos + l] (pos + l < end) narrowed to Int32
+        after bounds repair (all HBM tables have < 2^31 rows; -1 preserved)."""
         my_idx = self.idx_dtype(0)
         if pos + lane < end:
             my_idx = self.idx_dtype(mIdx[pos + lane])
         if const_expr(self.bounds_check):
             # Triton's fused-check contract: repair out-of-range indices to 0
             # in place and count them. -1 (pruned) is left alone, skipped later.
-            bad = (
-                (pos + lane < end)
-                & (my_idx != -1)
-                & ((my_idx < 0) | (Int64(my_idx) >= num_rows))
-            )
+            if const_expr(self.idx_dtype == Int32):
+                oob = cutlass.Uint32(my_idx) >= cutlass.Uint32(Int32(num_rows))
+            else:
+                oob = (my_idx < 0) | (Int64(my_idx) >= num_rows)
+            bad = (pos + lane < end) & (my_idx != -1) & oob
             nbad = cute.arch.popc(cute.arch.vote_ballot_sync(bad, mask=gmask))
             if nbad > 0:
                 if bad:
@@ -366,10 +859,10 @@ class TbeForward:
                         mIdx[pos + lane] = my_idx
                 if (lane == 0) & first_pass:
                     cute.arch.atomic_add(warn_ptr, Int64(nbad))
-        return my_idx
+        return Int32(my_idx)
 
     @cute.kernel
-    def forward_kernel(
+    def forward_kernel(  # noqa: C901
         self,
         out_ptr: cute.Pointer,
         idx_ptr: cute.Pointer,
@@ -380,146 +873,105 @@ class TbeForward:
         warn_ptr: cute.Pointer,
         rofs_ptr: cute.Pointer,
         bofs_ptr: cute.Pointer,
+        brpf_ptr: cute.Pointer,
+        blk_offs_ptr: cute.Pointer,
         total_D: Int32,
         B: Int32,
+        T: Int32,
+        vbe_T: Int32,
+        vbe_R: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
-        bx, t, _ = cute.arch.block_idx()
+        bx, by, _ = cute.arch.block_idx()
         lane = tidx % WARP
-        b0 = (bx * self.warps + tidx // WARP) * WARP
-        gt = Int32(mMeta[t, META_FEATURE])
-        B_t = B  # this feature's batch size (B = max over features under VBE)
-        b_start = gt * B
-        if const_expr(self.vbe):
-            mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
-            b_start = Int32(mBofs[gt])
-            B_t = Int32(mBofs[gt + 1]) - b_start
-        if b0 < B_t:
-            nb = cutlass.min(B_t - b0, WARP)
-            bt0 = b_start + b0
-            tbl_off = Int64(mMeta[t, META_TABLE_OFFSET])
-            D = Int32(mMeta[t, META_D])
-            out_off = Int64(mMeta[t, META_OUT_OFFSET])
-            num_rows = Int64(mMeta[t, META_NUM_ROWS])
-            rpw = Int32(1)
-            if const_expr(self.vec == VEC):
-                rpw = Int32(mMeta[t, META_RPW])
-            magic = Int32(mMeta[t, META_SLOT_MAGIC])
-            nch = D // self.vec  # vec-element chunks per row
-            slot = (lane * magic) >> 16  # lane // nch without a divide
-            c_in = lane - slot * nch
-            row_bytes = Int64(D) * (self.w_dtype.width // 8)
-            # Bag k of this warp spans [start(k), start(k+1)); lane k holds start(k)
-            # relative to the warp's first index (Int32 positions from here on).
-            g_start = Int64(0)
-            if lane < nb:
-                g_start = Int64(mOff[bt0 + lane])
-            g0 = cute.arch.shuffle_sync(g_start, 0)
-            s_end = Int32(Int64(mOff[bt0 + nb]) - g0)
-            my_start = Int32(g_start - g0)
-            mIdx = cute.make_tensor(idx_ptr + g0, cute.make_layout(s_end + WARP))
-            mPsw = cute.make_tensor(psw_ptr + g0, cute.make_layout(s_end + WARP))
-            out_row0 = Int64(b0) * total_D + out_off
-            # Lane k holds bag k's output element offset (VBE: from the metadata).
-            my_out = Int64(0)
-            if const_expr(self.vbe):
-                if lane < nb:
-                    my_out = Int64(
-                        cute.make_tensor(rofs_ptr, cute.make_layout(1 << 30))[
-                            bt0 + lane
-                        ]
-                    )
+        wid = tidx // WARP
 
-            if rpw == 1:
-                self._warp_stream(
-                    out_ptr,
-                    w_ptr,
-                    mIdx,
-                    mPsw,
-                    warn_ptr,
-                    tbl_off,
-                    out_row0,
-                    total_D,
-                    row_bytes,
-                    num_rows,
-                    nch,
-                    lane,
-                    nb,
-                    s_end,
-                    my_start,
-                    my_out,
-                )
-            elif const_expr(self.narrow == "packed"):
-                self._packed_bags(
-                    out_ptr,
-                    w_ptr,
-                    mIdx,
-                    mPsw,
-                    warn_ptr,
-                    tbl_off,
-                    out_row0,
-                    total_D,
-                    row_bytes,
-                    num_rows,
-                    nch,
-                    lane,
-                    slot,
-                    c_in,
-                    rpw,
-                    nb,
-                    s_end,
-                    my_start,
-                    my_out,
-                )
+        t = by
+        bx_local = bx
+        active_cta = True
+        if const_expr(self.vbe):
+            mBlk = cute.make_tensor(blk_offs_ptr, cute.make_layout(1 << 20))
+            tot_blks = Int32(mBlk[T])
+            if bx >= tot_blks:
+                active_cta = False
             else:
-                # Lane groups: a group is the lanes covering one row (the whole warp
-                # when D/vec >= 32, else rpw groups of nch lanes). Group g owns a
-                # contiguous run of the warp's bags and walks their indices as one flat
-                # stream. Groups diverge, so their shuffles/votes use the group mask.
-                grpw = cutlass.select_(rpw == 1, Int32(WARP), nch)
-                grp = cutlass.select_(rpw == 1, Int32(0), slot)
-                glane = lane - grp * grpw
-                gbase = grp * grpw
-                gmask = cutlass.select_(
-                    grpw == WARP,
-                    cutlass.Uint32(0xFFFFFFFF),
-                    ((cutlass.Uint32(1) << cutlass.Uint32(grpw)) - cutlass.Uint32(1))
-                    << cutlass.Uint32(gbase),
-                )
-                bpg = (nb + rpw - 1) // rpw
-                kb0 = cutlass.min(grp * bpg, nb)
-                kb1 = cutlass.min(kb0 + bpg, nb)
-                # Converged here: hand each group its bag starts (group lane i: bags
-                # kb0 + i and kb0 + grpw + i) and its stream bounds.
-                sa = cute.arch.shuffle_sync(
-                    my_start, cutlass.min(kb0 + glane, WARP - 1)
-                )
-                sb = cute.arch.shuffle_sync(
-                    my_start, cutlass.min(kb0 + grpw + glane, WARP - 1)
-                )
-                oa = Int64(0)
-                ob = Int64(0)
+                lo = Int32(0)
+                hi = T
+                while lo + 1 < hi:
+                    mid = (lo + hi) >> 1
+                    if Int32(mBlk[mid]) <= bx:
+                        lo = mid
+                    else:
+                        hi = mid
+                t = lo
+                bx_local = bx - Int32(mBlk[lo])
+
+        smem = cutlass_utils.SmemAllocator()
+        smem_lay = cute.make_layout((self.warps, WARP), stride=(WARP, 1))
+        s_start = smem.allocate_tensor(Int32, smem_lay, byte_alignment=16)
+        s_out = smem.allocate_tensor(Int64, smem_lay, byte_alignment=16)
+
+        if active_cta:
+            b0 = (bx_local * self.warps + wid) * WARP
+            gt = Int32(mMeta[t, META_FEATURE])
+            B_t = B
+            b_start = gt * B
+            if const_expr(self.vbe):
+                mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
+                b_start = Int32(mBofs[gt])
+                B_t = Int32(mBofs[gt + 1]) - b_start
+            if b0 < B_t:
+                nb = cutlass.min(B_t - b0, WARP)
+                bt0 = b_start + b0
+                tbl_off = Int64(mMeta[t, META_TABLE_OFFSET])
+                D = Int32(mMeta[t, META_D])
+                out_off = Int64(mMeta[t, META_OUT_OFFSET])
+                num_rows = Int64(mMeta[t, META_NUM_ROWS])
+                rpw = Int32(1)
+                if const_expr(self.vec == VEC):
+                    rpw = Int32(mMeta[t, META_RPW])
+                magic = Int32(mMeta[t, META_SLOT_MAGIC])
+                nch = D // self.vec  # vec-element chunks per row
+                slot = (lane * magic) >> 16  # lane // nch without a divide
+                c_in = lane - slot * nch
+                row_bytes = Int64(D) * (self.w_dtype.width // 8)
+                # Bag k of this warp spans [start(k), start(k+1)); lane k holds start(k)
+                # relative to the warp's first index (Int32 positions from here on).
+                g_start = Int64(0)
+                if lane < nb:
+                    g_start = Int64(mOff[bt0 + lane])
+                g0 = cute.arch.shuffle_sync(g_start, 0)
+                s_end = Int32(Int64(mOff[bt0 + nb]) - g0)
+                my_start = Int32(g_start - g0)
+                mIdx = cute.make_tensor(idx_ptr + g0, cute.make_layout(s_end + WARP))
+                mPsw = cute.make_tensor(psw_ptr + g0, cute.make_layout(s_end + WARP))
+                out_row0 = Int64(b0) * total_D + out_off
+                # Lane k holds bag k's output element offset (VBE: from the metadata).
+                my_out = Int64(0)
                 if const_expr(self.vbe):
-                    oa = cute.arch.shuffle_sync(
-                        my_out, cutlass.min(kb0 + glane, WARP - 1)
-                    )
-                    ob = cute.arch.shuffle_sync(
-                        my_out, cutlass.min(kb0 + grpw + glane, WARP - 1)
-                    )
-                gs0 = cutlass.select_(
-                    kb0 < nb,
-                    cute.arch.shuffle_sync(my_start, cutlass.min(kb0, WARP - 1)),
-                    s_end,
-                )
-                gs1 = cutlass.select_(
-                    kb1 < nb,
-                    cute.arch.shuffle_sync(my_start, cutlass.min(kb1, WARP - 1)),
-                    s_end,
-                )
-                if (grp < rpw) & (kb0 < kb1):
-                    self._group_stream(
-                        w_ptr,
+                    if lane < nb:
+                        mRofs = cute.make_tensor(rofs_ptr, cute.make_layout(1 << 30))
+                        if const_expr(self.vbe_rank_mode == 1):
+                            mBrpf = cute.make_tensor(
+                                brpf_ptr, cute.make_layout(1 << 20)
+                            )
+                            my_out = _dout_row_vbe_rank(
+                                gt, b0 + lane, D, mBrpf, mRofs, vbe_T, vbe_R, True
+                            )
+                        elif const_expr(self.vbe_rank_mode == 2):
+                            mBrpf = cute.make_tensor(
+                                brpf_ptr, cute.make_layout(1 << 20)
+                            )
+                            my_out = _dout_row_vbe_rank(
+                                gt, b0 + lane, D, mBrpf, mRofs, vbe_T, vbe_R, False
+                            )
+                        else:
+                            my_out = Int64(mRofs[bt0 + lane])
+
+                if rpw == 1:
+                    self._warp_stream(
                         out_ptr,
+                        w_ptr,
                         mIdx,
                         mPsw,
                         warn_ptr,
@@ -529,19 +981,83 @@ class TbeForward:
                         row_bytes,
                         num_rows,
                         nch,
-                        glane,
-                        gbase,
-                        grpw,
-                        gmask,
-                        kb0,
-                        kb1,
-                        gs0,
-                        gs1,
-                        sa,
-                        sb,
-                        oa,
-                        ob,
+                        lane,
+                        nb,
+                        s_end,
+                        my_start,
+                        my_out,
                     )
+                elif const_expr(self.narrow == "packed"):
+                    self._packed_bags(
+                        out_ptr,
+                        w_ptr,
+                        mIdx,
+                        mPsw,
+                        warn_ptr,
+                        tbl_off,
+                        out_row0,
+                        total_D,
+                        row_bytes,
+                        num_rows,
+                        nch,
+                        lane,
+                        slot,
+                        c_in,
+                        rpw,
+                        nb,
+                        s_end,
+                        my_start,
+                        my_out,
+                    )
+                else:
+                    # Stage per-bag starts and VBE output offsets in SMEM before
+                    # diverging into lane groups: replaces 6 live regs (sa/sb/oa/ob)
+                    # and ~80 masked SHFL.IDX instructions with single LDS reads.
+                    s_start[wid, lane] = my_start
+                    if const_expr(self.vbe):
+                        s_out[wid, lane] = my_out
+                    cute.arch.sync_warp()
+                    grpw = nch
+                    grp = slot
+                    glane = lane - grp * grpw
+                    gbase = grp * grpw
+                    gmask = (
+                        (cutlass.Uint32(1) << cutlass.Uint32(grpw)) - cutlass.Uint32(1)
+                    ) << cutlass.Uint32(gbase)
+                    bpg = (nb + rpw - 1) // rpw
+                    kb0 = cutlass.min(grp * bpg, nb)
+                    kb1 = cutlass.min(kb0 + bpg, nb)
+                    if (grp < rpw) & (kb0 < kb1):
+                        gs0 = s_start[wid, kb0]
+                        gs1 = cutlass.select_(
+                            kb1 < nb,
+                            s_start[wid, cutlass.min(kb1, WARP - 1)],
+                            s_end,
+                        )
+                        self._group_stream(
+                            w_ptr,
+                            out_ptr,
+                            mIdx,
+                            mPsw,
+                            warn_ptr,
+                            tbl_off,
+                            out_row0,
+                            total_D,
+                            row_bytes,
+                            num_rows,
+                            nch,
+                            wid,
+                            glane,
+                            gbase,
+                            grpw,
+                            gmask,
+                            kb0,
+                            kb1,
+                            gs0,
+                            gs1,
+                            s_start,
+                            s_out,
+                        )
 
     @cute.jit
     def _warp_stream(
@@ -606,27 +1122,32 @@ class TbeForward:
                         ok = (j + u < n) & (row != -1)
                         if ok:
                             _loadn(
-                                lane_base + Int64(row) * row_bytes,
+                                lane_base + Int64(cutlass.Uint32(row)) * row_bytes,
                                 frags[u],
                                 self.w_dtype,
                                 self.vec,
                             )
                         oks.append(ok)
-                    for u in cutlass.range_constexpr(self.unroll):
-                        if oks[u]:
-                            self._accumulate(acc, frags[u], ws[u])
-                        if j + u < n:
-                            cur, cur_end = self._flush_bags(
-                                acc,
-                                p0 + j + u + 1,
-                                cur,
-                                cur_end,
-                                nb,
-                                s_end,
-                                my_start,
-                                lane_ok,
-                                flush,
-                            )
+                    if p0 + j + self.unroll < cur_end:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                    else:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                            if j + u < n:
+                                cur, cur_end = self._flush_bags(
+                                    acc,
+                                    p0 + j + u + 1,
+                                    cur,
+                                    cur_end,
+                                    nb,
+                                    s_end,
+                                    my_start,
+                                    lane_ok,
+                                    flush,
+                                )
 
     @cute.jit
     def _packed_bags(
@@ -684,7 +1205,7 @@ class TbeForward:
                         ok = (r < n) & (row != -1)
                         if ok:
                             _loadn(
-                                lane_base + Int64(row) * row_bytes,
+                                lane_base + Int64(cutlass.Uint32(row)) * row_bytes,
                                 frags[u],
                                 self.w_dtype,
                                 VEC,
@@ -693,7 +1214,8 @@ class TbeForward:
                     for u in cutlass.range_constexpr(self.unroll):
                         if oks[u]:
                             self._accumulate(acc, frags[u], ws[u])
-            _reduce_slots(acc, lane, nch, rpw)
+            if end - start > 1:
+                _reduce_slots(acc, lane, nch, rpw)
             o_addr = self._out_addr(
                 out_ptr,
                 _addr(out_ptr, out_row0 + col, Float32),
@@ -723,21 +1245,20 @@ class TbeForward:
 
     @cute.jit
     def _flush_group_bags(self, acc, p, cur, cur_end, lane_ok, flush):
-        """_flush_bags for a lane group's bags kb0..kb1. flush = (out_ptr,
-        out_base, col, total_D, kb0, kb1, gs1, sa, sb, oa, ob, gbase, grpw,
-        gmask)."""
-        out_ptr, out_base, col, total_D, kb0, kb1, gs1, sa, sb, oa, ob = flush[:11]
-        gbase, grpw, gmask = flush[11:]
+        """_flush_bags for a lane group's bags kb0..kb1 using SMEM-staged starts
+        and VBE output offsets."""
+        out_ptr, out_base, col, total_D, wid, kb1, gs1, s_start, s_out = flush
         while (cur < kb1) & (cur_end == p):
-            o_addr = self._group_out_addr(
-                out_ptr, out_base, cur, col, total_D, kb0, oa, ob, gbase, grpw, gmask
-            )
+            if const_expr(self.vbe):
+                o_addr = _addr(out_ptr, s_out[wid, cur] + col, Float32)
+            else:
+                o_addr = out_base + Int64(cur) * total_D * 4
             if lane_ok:
                 _storen(o_addr, acc, Float32, self.vec)
             acc.fill(0.0)
             cur = cur + 1
-            cur_end = self._bag_start(
-                cur + 1, kb0, kb1, gs1, sa, sb, gbase, grpw, gmask
+            cur_end = cutlass.select_(
+                cur + 1 < kb1, s_start[wid, cutlass.min(cur + 1, WARP - 1)], gs1
             )
         return cur, cur_end
 
@@ -762,6 +1283,7 @@ class TbeForward:
         row_bytes,
         num_rows,
         nch,
+        wid,
         glane,
         gbase,
         grpw,
@@ -770,10 +1292,8 @@ class TbeForward:
         kb1,
         gs0,
         gs1,
-        sa,
-        sb,
-        oa,
-        ob,
+        s_start,
+        s_out,
     ):
         for cbase in cutlass.range(
             0, nch, grpw
@@ -783,8 +1303,7 @@ class TbeForward:
             col = Int64(cutlass.select_(lane_ok, chunk * self.vec, 0))
             lane_base = _addr(w_ptr, tbl_off + col, self.w_dtype)
             out_base = _addr(out_ptr, out_row0 + col, Float32)
-            flush = (out_ptr, out_base, col, total_D, kb0, kb1, gs1, sa, sb, oa, ob)
-            flush += (gbase, grpw, gmask)
+            flush = (out_ptr, out_base, col, total_D, wid, kb1, gs1, s_start, s_out)
             acc = cute.make_rmem_tensor((self.vec,), Float32)
             acc.fill(0.0)
             frags = [
@@ -793,8 +1312,8 @@ class TbeForward:
             ]
             # Flush bags that end at position gs0 (empty bags emit zeros).
             cur = kb0
-            cur_end = self._bag_start(
-                kb0 + 1, kb0, kb1, gs1, sa, sb, gbase, grpw, gmask
+            cur_end = cutlass.select_(
+                kb0 + 1 < kb1, s_start[wid, cutlass.min(kb0 + 1, WARP - 1)], gs1
             )
             cur, cur_end = self._flush_group_bags(
                 acc, gs0, cur, cur_end, lane_ok, flush
@@ -819,43 +1338,24 @@ class TbeForward:
                         ok = (j + u < n) & (row != -1)
                         if ok:
                             _loadn(
-                                lane_base + Int64(row) * row_bytes,
+                                lane_base + Int64(cutlass.Uint32(row)) * row_bytes,
                                 frags[u],
                                 self.w_dtype,
                                 self.vec,
                             )
                         oks.append(ok)
-                    for u in cutlass.range_constexpr(self.unroll):
-                        if oks[u]:
-                            self._accumulate(acc, frags[u], ws[u])
-                        if j + u < n:
-                            cur, cur_end = self._flush_group_bags(
-                                acc, p0 + j + u + 1, cur, cur_end, lane_ok, flush
-                            )
-
-    @cute.jit
-    def _group_val(self, k, kb0, va, vb, gbase, grpw, gmask):
-        """Group bag k's value, spread over group lanes as va (bags kb0..) / vb."""
-        j = k - kb0
-        a = cute.arch.shuffle_sync(va, gbase + cutlass.min(j, grpw - 1), mask=gmask)
-        b = cute.arch.shuffle_sync(vb, gbase + cutlass.max(j - grpw, 0), mask=gmask)
-        return cutlass.select_(j < grpw, a, b)
-
-    @cute.jit
-    def _bag_start(self, k, kb0, kb1, gs1, sa, sb, gbase, grpw, gmask):
-        """Stream position where group bag k starts (gs1 past the group's last bag)."""
-        return cutlass.select_(
-            k >= kb1, gs1, self._group_val(k, kb0, sa, sb, gbase, grpw, gmask)
-        )
-
-    @cute.jit
-    def _group_out_addr(
-        self, out_ptr, out_base, k, col, total_D, kb0, oa, ob, gbase, grpw, gmask
-    ):
-        if const_expr(self.vbe):
-            o = self._group_val(k, kb0, oa, ob, gbase, grpw, gmask)
-            return _addr(out_ptr, o + col, Float32)
-        return out_base + Int64(k) * total_D * 4
+                    if p0 + j + self.unroll < cur_end:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                    else:
+                        for u in cutlass.range_constexpr(self.unroll):
+                            if oks[u]:
+                                self._accumulate(acc, frags[u], ws[u])
+                            if j + u < n:
+                                cur, cur_end = self._flush_group_bags(
+                                    acc, p0 + j + u + 1, cur, cur_end, lane_ok, flush
+                                )
 
 
 @dsl_user_op
@@ -867,6 +1367,160 @@ def _fmix32(x, *, loc=None, ip=None):
     x = x ^ (x >> cutlass.Uint32(13))
     x = x * cutlass.Uint32(0xC2B2AE35)
     return x ^ (x >> cutlass.Uint32(16))
+
+
+@dsl_user_op
+def _acc_add_f32x4(acc: cute.Tensor, frag: cute.Tensor, *, loc=None, ip=None):
+    """acc[:4] += frag[:4] via 2 packed Blackwell add.rn.f32x2."""
+    ins = [Float32(acc[i]).ir_value(loc=loc, ip=ip) for i in range(4)]
+    ins += [Float32(frag[i]).ir_value(loc=loc, ip=ip) for i in range(4)]
+    asm = (
+        "{\n.reg .b64 va0, va1, vb0, vb1;\n"
+        "mov.b64 va0, {$4, $5};\nmov.b64 vb0, {$8, $9};\nadd.rn.f32x2 va0, va0, vb0;\n"
+        "mov.b64 {$0, $1}, va0;\n"
+        "mov.b64 va1, {$6, $7};\nmov.b64 vb1, {$10, $11};\nadd.rn.f32x2 va1, va1, vb1;\n"
+        "mov.b64 {$2, $3}, va1;\n}\n"
+    )
+    res = llvm.inline_asm(
+        # pyre-fixme[16]: Missing from llvm stubs
+        llvm.StructType.get_literal([T.f32()] * 4),
+        ins,
+        asm,
+        ",".join(["=f"] * 4 + ["f"] * 8),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    for i in range(4):
+        acc[i] = Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _acc_fma_f32x4(
+    acc: cute.Tensor, frag: cute.Tensor, s: Float32, *, loc=None, ip=None
+):
+    """acc[:4] += frag[:4] * s via 2 packed Blackwell fma.rn.f32x2."""
+    ins = [Float32(acc[i]).ir_value(loc=loc, ip=ip) for i in range(4)]
+    ins += [Float32(frag[i]).ir_value(loc=loc, ip=ip) for i in range(4)]
+    ins.append(Float32(s).ir_value(loc=loc, ip=ip))
+    asm = (
+        "{\n.reg .b64 va0, va1, vb0, vb1, vs;\nmov.b64 vs, {$12, $12};\n"
+        "mov.b64 va0, {$4, $5};\nmov.b64 vb0, {$8, $9};\nfma.rn.f32x2 va0, vb0, vs, va0;\n"
+        "mov.b64 {$0, $1}, va0;\n"
+        "mov.b64 va1, {$6, $7};\nmov.b64 vb1, {$10, $11};\nfma.rn.f32x2 va1, vb1, vs, va1;\n"
+        "mov.b64 {$2, $3}, va1;\n}\n"
+    )
+    res = llvm.inline_asm(
+        # pyre-fixme[16]: Missing from llvm stubs
+        llvm.StructType.get_literal([T.f32()] * 4),
+        ins,
+        asm,
+        ",".join(["=f"] * 4 + ["f"] * 9),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    for i in range(4):
+        acc[i] = Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _clz32(x, *, loc=None, ip=None):
+    """Count leading zeros of 32-bit unsigned integer (PTX clz.b32)."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(x).ir_value(loc=loc, ip=ip)],
+        "clz.b32 $0, $1;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return Int32(res)
+
+
+@dsl_user_op
+def _acc_add_f32x8(acc: cute.Tensor, frag: cute.Tensor, *, loc=None, ip=None):
+    """acc[:8] += frag[:8] via 4 packed Blackwell add.rn.f32x2 (halves issue slots)."""
+    ins = [Float32(acc[i]).ir_value(loc=loc, ip=ip) for i in range(8)]
+    ins += [Float32(frag[i]).ir_value(loc=loc, ip=ip) for i in range(8)]
+    asm = "{\n.reg .b64 va<4>, vb<4>;\n"
+    for p in range(4):
+        asm += f"mov.b64 va{p}, {{${8 + 2 * p}, ${8 + 2 * p + 1}}};\n"
+        asm += f"mov.b64 vb{p}, {{${16 + 2 * p}, ${16 + 2 * p + 1}}};\n"
+        asm += f"add.rn.f32x2 va{p}, va{p}, vb{p};\n"
+        asm += f"mov.b64 {{${2 * p}, ${2 * p + 1}}}, va{p};\n"
+    asm += "}\n"
+    res = llvm.inline_asm(
+        # pyre-fixme[16]: Missing from llvm stubs
+        llvm.StructType.get_literal([T.f32()] * 8),
+        ins,
+        asm,
+        ",".join(["=f"] * 8 + ["f"] * 16),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    for i in range(8):
+        acc[i] = Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _acc_fma_f32x8(
+    acc: cute.Tensor, frag: cute.Tensor, s: Float32, *, loc=None, ip=None
+):
+    """acc[:8] += frag[:8] * s via 4 packed Blackwell fma.rn.f32x2."""
+    ins = [Float32(acc[i]).ir_value(loc=loc, ip=ip) for i in range(8)]
+    ins += [Float32(frag[i]).ir_value(loc=loc, ip=ip) for i in range(8)]
+    ins.append(Float32(s).ir_value(loc=loc, ip=ip))
+    asm = "{\n.reg .b64 va<4>, vb<4>, vs;\nmov.b64 vs, {$24, $24};\n"
+    for p in range(4):
+        asm += f"mov.b64 va{p}, {{${8 + 2 * p}, ${8 + 2 * p + 1}}};\n"
+        asm += f"mov.b64 vb{p}, {{${16 + 2 * p}, ${16 + 2 * p + 1}}};\n"
+        asm += f"fma.rn.f32x2 va{p}, vb{p}, vs, va{p};\n"
+        asm += f"mov.b64 {{${2 * p}, ${2 * p + 1}}}, va{p};\n"
+    asm += "}\n"
+    res = llvm.inline_asm(
+        # pyre-fixme[16]: Missing from llvm stubs
+        llvm.StructType.get_literal([T.f32()] * 8),
+        ins,
+        asm,
+        ",".join(["=f"] * 8 + ["f"] * 17),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    for i in range(8):
+        acc[i] = Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _sq_sum_f32x8(g: cute.Tensor, *, loc=None, ip=None):
+    """sum(g[i]^2 for i in 0..7) via 4 packed fma.rn.f32x2 + 1 fadd."""
+    ins = [Float32(g[i]).ir_value(loc=loc, ip=ip) for i in range(8)]
+    asm = (
+        "{\n.reg .b64 va, vb;\n.reg .f32 s0, s1;\n"
+        "mov.b64 va, {$1, $2};\n"
+        "mul.rn.f32x2 va, va, va;\n"
+        "mov.b64 vb, {$3, $4};\n"
+        "fma.rn.f32x2 va, vb, vb, va;\n"
+        "mov.b64 vb, {$5, $6};\n"
+        "fma.rn.f32x2 va, vb, vb, va;\n"
+        "mov.b64 vb, {$7, $8};\n"
+        "fma.rn.f32x2 va, vb, vb, va;\n"
+        "mov.b64 {s0, s1}, va;\n"
+        "add.rn.f32 $0, s0, s1;\n}\n"
+    )
+    res = llvm.inline_asm(
+        T.f32(),
+        ins,
+        asm,
+        "=f," + ",".join(["f"] * 8),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return Float32(res)
 
 
 @dsl_user_op
@@ -882,14 +1536,40 @@ def _f16_sr(x, noise, *, loc=None, ip=None):
             Float32(x).ir_value(loc=loc, ip=ip),
             cutlass.Uint32(noise).ir_value(loc=loc, ip=ip),
         ],
-        "{\n.reg .b32 t;\n.reg .f32 f;\nmov.b32 t, $1;\nand.b32 $2, $2, 8191;\n"
-        "add.u32 t, t, $2;\nmov.b32 f, t;\ncvt.rz.f16.f32 $0, f;\n}",
+        "{\n.reg .b32 t, r;\n.reg .f32 f;\nmov.b32 t, $1;\nand.b32 r, $2, 8191;\n"
+        "add.u32 t, t, r;\nmov.b32 f, t;\ncvt.rz.f16.f32 $0, f;\n}",
         "=h,f,r",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
     return cutlass.Float16(res)
+
+
+@dsl_user_op
+def _f16x2_sr(x0, x1, noise, *, loc=None, ip=None):
+    """Two fp32 -> fp16 stochastic rounds from one 32-bit hash (bits [0:13] and
+    [16:29]), returning a packed fp16x2 word."""
+    res = llvm.inline_asm(
+        T.i32(),
+        [
+            Float32(x0).ir_value(loc=loc, ip=ip),
+            Float32(x1).ir_value(loc=loc, ip=ip),
+            cutlass.Uint32(noise).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n.reg .b32 t0, t1, r0, r1;\n.reg .f32 f0, f1;\n.reg .b16 h0, h1;\n"
+        "mov.b32 t0, $1;\nmov.b32 t1, $2;\n"
+        "and.b32 r0, $3, 8191;\nbfe.u32 r1, $3, 16, 13;\n"
+        "add.u32 t0, t0, r0;\nadd.u32 t1, t1, r1;\n"
+        "mov.b32 f0, t0;\nmov.b32 f1, t1;\n"
+        "cvt.rz.f16.f32 h0, f0;\ncvt.rz.f16.f32 h1, f1;\n"
+        "mov.b32 $0, {h0, h1};\n}",
+        "=r,f,f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return cutlass.Uint32(res)
 
 
 class RowwiseAdagrad:
@@ -904,16 +1584,18 @@ class RowwiseAdagrad:
 
     @cute.jit
     def load_state(self, mState):
-        return Float32(mState[0])
+        return _ld_cg_f32(Int64(mState.iterator.toint()))
 
     @cute.jit
     def store_state(self, mState, state):
-        mState[0] = state
+        _st_cs_f32(Int64(mState.iterator.toint()), state)
 
-    def __init__(self, stochastic_rounding: bool = False):
+    def __init__(self, stochastic_rounding: bool = False, inplace: bool = False):
         # fp16 weights only; the seed comes per step (Triton's
-        # stochastic_rounding_seed).
+        # stochastic_rounding_seed). ``inplace`` avoids an n_el-wide float32
+        # temporary so register-tight kernels (G == 1) do not spill to lmem.
         self.sr = stochastic_rounding
+        self.inplace = inplace
 
     @cute.jit
     def update(
@@ -936,28 +1618,63 @@ class RowwiseAdagrad:
         masks lanes whose g is not part of it (None: every lane's g is, possibly
         zero). With stochastic rounding each element's random bits hash
         (sr_seed, the row's state address, lane, element)."""
-        sq = Float32(0.0)
-        for i in cutlass.range_constexpr(VEC):
-            sq = sq + g[i] * g[i]
+        n_el = const_expr(cute.size(g))
+        if const_expr(n_el == 8):
+            sq = _sq_sum_f32x8(g)
+        else:
+            sq = Float32(0.0)
+            for i in cutlass.range_constexpr(n_el):
+                sq = sq + g[i] * g[i]
         if const_expr(live is not None):
             sq = cutlass.select_(live, sq, Float32(0.0))
         for sh in cutlass.range_constexpr(log2_lanes):
             sq = sq + cute.arch.shuffle_sync_bfly(sq, 1 << sh)
         state = state + sq / Float32(D)
         alr = lr / (cute.math.sqrt(state) + eps)
-        new = w.load().to(Float32) - g.load() * alr
-        if const_expr(self.sr):
-            f = cute.make_rmem_tensor((VEC,), Float32)
-            f.store(new)
-            addr = Int64(mState.iterator.toint())
-            key = _fmix32(cutlass.Uint32(sr_seed) ^ cutlass.Uint32(addr))
-            key = _fmix32(key ^ cutlass.Uint32(addr >> 32))
-            key = _fmix32(key ^ cutlass.Uint32(lane))
-            for i in cutlass.range_constexpr(VEC):
-                noise = _fmix32(key + cutlass.Uint32(i * 0x9E3779B9 % (1 << 32)))
-                w[i] = _f16_sr(f[i], noise)
+        if const_expr(self.inplace):
+            neg_alr = Float32(0.0) - alr
+            if const_expr(self.sr):
+                addr = Int64(mState.iterator.toint())
+                h0 = (
+                    cutlass.Uint32(sr_seed)
+                    ^ (cutlass.Uint32(addr) * cutlass.Uint32(0x9E3779B1))
+                    ^ (cutlass.Uint32(addr >> 32) * cutlass.Uint32(0x85EBCA77))
+                    ^ (cutlass.Uint32(lane) * cutlass.Uint32(0xC2B2AE3D))
+                )
+                key = _fmix32(h0)
+                w_words = cute.recast_tensor(w, Uint32)
+                for p in cutlass.range_constexpr(n_el // 2):
+                    f0 = Float32(w[2 * p]) + g[2 * p] * neg_alr
+                    f1 = Float32(w[2 * p + 1]) + g[2 * p + 1] * neg_alr
+                    noise = _fmix32(key + cutlass.Uint32(p * 0x9E3779B9 % (1 << 32)))
+                    w_words[p] = _f16x2_sr(f0, f1, noise)
+            else:
+                for i in cutlass.range_constexpr(n_el):
+                    w[i] = w.element_type(Float32(w[i]) + g[i] * neg_alr)
+            return state
+        f = cute.make_rmem_tensor((n_el,), Float32)
+        f.store(w.load().to(Float32))
+        if const_expr(n_el == 8):
+            _acc_fma_f32x8(f, g, Float32(0.0) - alr)
+        elif const_expr(n_el == 4):
+            _acc_fma_f32x4(f, g, Float32(0.0) - alr)
         else:
-            w.store(new.to(w.element_type))
+            f.store(f.load() - g.load() * alr)
+        if const_expr(self.sr):
+            addr = Int64(mState.iterator.toint())
+            h0 = (
+                cutlass.Uint32(sr_seed)
+                ^ (cutlass.Uint32(addr) * cutlass.Uint32(0x9E3779B1))
+                ^ (cutlass.Uint32(addr >> 32) * cutlass.Uint32(0x85EBCA77))
+                ^ (cutlass.Uint32(lane) * cutlass.Uint32(0xC2B2AE3D))
+            )
+            key = _fmix32(h0)
+            w_words = cute.recast_tensor(w, Uint32)
+            for p in cutlass.range_constexpr(n_el // 2):
+                noise = _fmix32(key + cutlass.Uint32(p * 0x9E3779B9 % (1 << 32)))
+                w_words[p] = _f16x2_sr(f[2 * p], f[2 * p + 1], noise)
+        else:
+            w.store(f.load().to(w.element_type))
         return state
 
 
@@ -1221,17 +1938,23 @@ class TbeBackwardPacked:
         weighted: bool,
         vbe: bool,
         optimizer=None,
+        vec: int = VEC,
+        min_wps: int = 32,
+        vbe_rank_mode: int = 0,
     ):
         self.opt = optimizer or RowwiseAdagrad()
         self.weighted = weighted
         self.vbe = vbe  # dout is the flat VBE output (see _dout_row)
+        self.vbe_rank_mode = vbe_rank_mode if vbe else 0
         self.w_dtype = w_dtype
         self.G = G
+        self.vec = vec  # 8 (16B contiguous per lane) or 4 (8B contiguous)
         self.unroll = unroll
         self.log2_G = G.bit_length() - 1  # (a power of 2)
         self.warps = warps
         self.min_blocks = max(
-            int(os.environ.get("CUTE_TBE_BWD_MIN_WARPS_PER_SM", 32)) // warps, 1
+            int(os.environ.get("CUTE_TBE_BWD_MIN_WARPS_PER_SM", min_wps)) // warps,
+            1,
         )
 
     @cute.jit
@@ -1251,6 +1974,7 @@ class TbeBackwardPacked:
         bofs_ptr: cute.Pointer,
         meta_ptr: cute.Pointer,
         T: Int32,
+        vbe_R: Int32,
         total_D: Int32,
         info_B_num_bits: Int32,
         info_B_mask: Int32,
@@ -1277,6 +2001,8 @@ class TbeBackwardPacked:
             rofs_ptr,
             bofs_ptr,
             mMeta,
+            T,
+            vbe_R,
             total_D,
             info_B_num_bits,
             info_B_mask,
@@ -1306,6 +2032,8 @@ class TbeBackwardPacked:
         rofs_ptr: cute.Pointer,
         bofs_ptr: cute.Pointer,
         mMeta: cute.Tensor,
+        T: Int32,
+        vbe_R: Int32,
         total_D: Int32,
         info_B_num_bits: Int32,
         info_B_mask: Int32,
@@ -1315,6 +2043,7 @@ class TbeBackwardPacked:
     ):
         tidx, _, _ = cute.arch.thread_idx()
         lane = tidx % WARP
+        wid = tidx // WARP
         g = lane >> self.log2_G
         c = lane & (self.G - 1)
         mInfos = cute.make_tensor(infos_ptr, cute.make_layout(1 << 30))
@@ -1332,10 +2061,9 @@ class TbeBackwardPacked:
         dout_base = dout_ptr.toint()
         # pyrefly: ignore [missing-attribute]
         w_base = w_ptr.toint()
-        col = Int64(c * (VEC // 2))
-        acc = cute.make_rmem_tensor((VEC,), Float32)
-        frags = [cute.make_rmem_tensor((VEC,), Float32) for _ in range(self.unroll)]
-        w_row = cute.make_rmem_tensor((VEC,), self.w_dtype)
+        col = Int64(c * self.vec)
+        acc = cute.make_rmem_tensor((self.vec,), Float32)
+        w_row = cute.make_rmem_tensor((self.vec,), self.w_dtype)
         acc.fill(0.0)
 
         # Runs per batch: up to 32, fewer when the bucket has few runs so they
@@ -1348,138 +2076,346 @@ class TbeBackwardPacked:
             ),
             WARP,
         )
-        b0 = Int32(0)
-        if lane == 0:
-            b0 = Int32(cute.arch.atomic_add(counter_ptr, rpb))
-        b0 = cute.arch.shuffle_sync(b0, 0)
-        while b0 < num_runs:
-            nxt = Int32(0)
+
+        # Fast lane-per-run path for G == 1 (e.g. D=8 with vec=8, or D=4 with
+        # vec=4): 32 runs per warp in parallel, zero SMEM staging, zero shuffles,
+        # and L2-sector (cg) loads / streaming (cs) stores to avoid 128B L1 overfetch.
+        if const_expr(self.G == 1):
+            g_rpb = cutlass.min(
+                cutlass.max(cute.ceil_div(num_runs, gdim * self.warps), Int32(WARP)),
+                Int32(128),
+            )
+            b0 = Int32(0)
             if lane == 0:
-                nxt = Int32(cute.arch.atomic_add(counter_ptr, rpb))
-            nb = cutlass.min(num_runs - b0, rpb)
-            # Lane l: run b0 + l's lookup range, row width, weight and momentum
-            # offsets, and its first lookup's dout element offset.
-            p_s = Int32(0)
-            p_L = Int32(0)
-            p_D = Int32(0)
-            p_w = Int64(0)
-            p_m = Int64(0)
-            p_d0 = Int64(0)
-            p_pw = Float32(1.0)  # first lookup's per-sample weight
-            if lane < nb:
-                rid = Int32(mRun[b0 + lane])
-                p_s = Int32(mCum[rid])
-                p_L = Int32(mCum[rid + 1]) - p_s
-                u0 = cutlass.Uint32(Int32(mInfos[p_s]))
-                t = Int32(u0 >> bits)
-                p_D = Int32(mMeta[t, META_D])
-                row = Int64(mLin[rid]) - Int64(mMeta[t, META_HASH_CUMSUM])
-                p_w = Int64(mMeta[t, META_TABLE_OFFSET]) + row * p_D
-                p_m = Int64(mMeta[t, META_ROWS_CUMSUM]) + row
-                p_d0 = _dout_row(
-                    u0,
-                    bits,
-                    bmask,
-                    total_D,
-                    Int64(mMeta[t, META_OUT_OFFSET]),
-                    mRofs,
-                    mBofs,
-                    self.vbe,
-                )
-                if const_expr(self.weighted):
-                    p_pw = Float32(mPsw[p_s])
-            for i in cutlass.range(0, nb, WARP // self.G):  # one run per group
-                k = i + g  # this group's run within the batch
-                src = cutlass.min(k, WARP - 1)
-                s_k = cute.arch.shuffle_sync(p_s, src)
-                L_k = cute.arch.shuffle_sync(p_L, src)
-                D_k = cute.arch.shuffle_sync(p_D, src)
-                w_k = cute.arch.shuffle_sync(p_w, src)
-                m_k = cute.arch.shuffle_sync(p_m, src)
-                d0_k = cute.arch.shuffle_sync(p_d0, src)
-                pw_k = cute.arch.shuffle_sync(p_pw, src)
-                ok = k < nb
-                act = ok & (c < D_k // VEC)
-                half = Int64(D_k // 2)
-                w_addr = w_base + (w_k + col) * wsz
-                mom = Float32(0.0)
-                if act:
-                    _copy4(w_addr, w_row, 0, self.w_dtype)
-                    _copy4(w_addr + half * wsz, w_row, 4, self.w_dtype)
-                    d_addr = dout_base + (d0_k + col) * 4
-                    _copy4(d_addr, acc, 0, Float32)
-                    _copy4(d_addr + half * 4, acc, 4, Float32)
-                    if const_expr(self.weighted):
-                        acc.store(acc.load() * pw_k)
-                if ok:
-                    mom = self.opt.load_state(
-                        cute.make_tensor(mom_ptr + m_k, cute.make_layout(1))
-                    )
-                # Further lookups, G at a time: lane c of the group decodes lookup
-                # j + c's dout offset (its own feature: a run of a shared table can
-                # span features), then the group walks them by shuffle with up to
-                # `unroll` dout rows in flight.
-                gbase = lane - c
-                j = Int32(1)
-                while cute.arch.vote_ballot_sync(ok & (j < L_k)) != 0:
-                    my_d = Int64(0)
-                    my_pw = Float32(0.0)
-                    if ok & (j + c < L_k):
-                        if const_expr(self.weighted):
-                            my_pw = Float32(mPsw[s_k + j + c])
-                        u = cutlass.Uint32(Int32(mInfos[s_k + j + c]))
-                        my_d = _dout_row(
-                            u,
+                b0 = Int32(cute.arch.atomic_add(counter_ptr, g_rpb))
+            b0 = cute.arch.shuffle_sync(b0, 0)
+            while b0 < num_runs:
+                nxt = Int32(0)
+                if lane == 0:
+                    nxt = Int32(cute.arch.atomic_add(counter_ptr, g_rpb))
+                nb_tot = cutlass.min(num_runs - b0, g_rpb)
+                for off in cutlass.range(0, nb_tot, WARP):
+                    if off + lane < nb_tot:
+                        rid = Int32(mRun[b0 + off + lane])
+                        p_s = Int32(mCum[rid])
+                        p_L = Int32(mCum[rid + 1]) - p_s
+                        u0 = cutlass.Uint32(Int32(mInfos[p_s]))
+                        t = Int32(u0 >> bits)
+                        p_D = Int32(mMeta[t, META_D])
+                        row = Int64(mLin[rid]) - Int64(mMeta[t, META_HASH_CUMSUM])
+                        w_addr = (
+                            w_base
+                            + (Int64(mMeta[t, META_TABLE_OFFSET]) + row * p_D) * wsz
+                        )
+                        m_k = Int64(mMeta[t, META_ROWS_CUMSUM]) + row
+                        d0 = _dout_row(
+                            u0,
                             bits,
                             bmask,
                             total_D,
-                            Int64(mMeta[Int32(u >> bits), META_OUT_OFFSET]),
+                            Int64(mMeta[t, META_OUT_OFFSET]),
                             mRofs,
                             mBofs,
                             self.vbe,
+                            self.vbe_rank_mode,
+                            p_D,
+                            T,
+                            vbe_R,
                         )
-                    n_k = cutlass.min(L_k - j, self.G)
-                    jj = Int32(0)
-                    while cute.arch.vote_ballot_sync(ok & (jj < n_k)) != 0:
-                        ws = []
-                        for v in cutlass.range_constexpr(self.unroll):
-                            srcv = gbase + cutlass.min(jj + v, self.G - 1)
-                            d = cute.arch.shuffle_sync(my_d, srcv)
+                        mState = cute.make_tensor(mom_ptr + m_k, cute.make_layout(1))
+                        mom = Float32(0.0)
+                        if p_L == 1:
+                            _loadn_l2_64b(w_addr, w_row, self.w_dtype, self.vec)
+                            _loadn_l2_64b(dout_base + d0 * 4, acc, Float32, self.vec)
+                            mom = self.opt.load_state(mState)
                             if const_expr(self.weighted):
-                                ws.append(cute.arch.shuffle_sync(my_pw, srcv))
-                            dd = dout_base + (d + col) * 4
-                            if act & (jj + v < n_k):
-                                _copy4(dd, frags[v], 0, Float32)
-                                _copy4(dd + half * 4, frags[v], 4, Float32)
-                        for v in cutlass.range_constexpr(self.unroll):
-                            if act & (jj + v < n_k):
+                                acc.store(acc.load() * Float32(mPsw[p_s]))
+                        else:
+                            _loadn_l2_64b(dout_base + d0 * 4, acc, Float32, self.vec)
+                            if const_expr(self.weighted):
+                                acc.store(acc.load() * Float32(mPsw[p_s]))
+                            frag = cute.make_rmem_tensor((self.vec,), Float32)
+                            for j in cutlass.range(1, p_L):
+                                u = cutlass.Uint32(Int32(mInfos[p_s + j]))
+                                d_j = _dout_row(
+                                    u,
+                                    bits,
+                                    bmask,
+                                    total_D,
+                                    Int64(mMeta[Int32(u >> bits), META_OUT_OFFSET]),
+                                    mRofs,
+                                    mBofs,
+                                    self.vbe,
+                                    self.vbe_rank_mode,
+                                    p_D,
+                                    T,
+                                    vbe_R,
+                                )
+                                _loadn_l2_64b(
+                                    dout_base + d_j * 4, frag, Float32, self.vec
+                                )
                                 if const_expr(self.weighted):
-                                    acc.store(acc.load() + frags[v].load() * ws[v])
+                                    pw_j = Float32(mPsw[p_s + j])
+                                    if const_expr(self.vec == 8):
+                                        _acc_fma_f32x8(acc, frag, pw_j)
+                                    else:
+                                        _acc_fma_f32x4(acc, frag, pw_j)
                                 else:
-                                    acc.store(acc.load() + frags[v].load())
-                        jj = jj + self.unroll
-                    j = j + self.G
-                # Optimizer step; the run's row spans the lane group.
-                mState = cute.make_tensor(mom_ptr + m_k, cute.make_layout(1))
-                mom = self.opt.update(
-                    acc,
-                    w_row,
-                    mState,
-                    mom,
-                    act,
-                    self.log2_G,
-                    cutlass.max(D_k, 1),
-                    lr,
-                    eps,
-                    sr_seed,
-                    lane,
-                )
-                if act:
-                    _copy4(w_addr, w_row, 0, self.w_dtype, True)
-                    _copy4(w_addr + half * wsz, w_row, 4, self.w_dtype, True)
-                if ok & (c == 0):
-                    self.opt.store_state(mState, mom)
-            b0 = cute.arch.shuffle_sync(nxt, 0)
+                                    if const_expr(self.vec == 8):
+                                        _acc_add_f32x8(acc, frag)
+                                    else:
+                                        _acc_add_f32x4(acc, frag)
+                            _loadn_l2_64b(w_addr, w_row, self.w_dtype, self.vec)
+                            mom = self.opt.load_state(mState)
+                        mom = self.opt.update(
+                            acc,
+                            w_row,
+                            mState,
+                            mom,
+                            None,
+                            0,
+                            p_D,
+                            lr,
+                            eps,
+                            sr_seed,
+                            lane,
+                        )
+                        _storen_cs(w_addr, w_row, self.w_dtype, self.vec)
+                        self.opt.store_state(mState, mom)
+                b0 = cute.arch.shuffle_sync(nxt, 0)
+        else:
+            frags = [
+                cute.make_rmem_tensor((self.vec,), Float32) for _ in range(self.unroll)
+            ]
+            # Stage the 32-run batch prefetch in shared memory (~1 KB/warp) so the
+            # 10+ prefetch registers don't stay live across the unrolled gather loop
+            # and force local-memory spills under the 64-register cap.
+            smem = cutlass_utils.SmemAllocator()
+            smem_lay = cute.make_layout((self.warps, WARP), stride=(WARP, 1))
+            s_s = smem.allocate_tensor(Int32, smem_lay, byte_alignment=16)
+            s_ld = smem.allocate_tensor(Int32, smem_lay, byte_alignment=16)
+            s_w = smem.allocate_tensor(Int64, smem_lay, byte_alignment=16)
+            s_m = smem.allocate_tensor(Int64, smem_lay, byte_alignment=16)
+            s_d0 = smem.allocate_tensor(Int64, smem_lay, byte_alignment=16)
+            s_pw = smem.allocate_tensor(Float32, smem_lay, byte_alignment=16)
+
+            b0 = Int32(0)
+            if lane == 0:
+                b0 = Int32(cute.arch.atomic_add(counter_ptr, rpb))
+            b0 = cute.arch.shuffle_sync(b0, 0)
+            while b0 < num_runs:
+                nxt = Int32(0)
+                if lane == 0:
+                    nxt = Int32(cute.arch.atomic_add(counter_ptr, rpb))
+                nb = cutlass.min(num_runs - b0, rpb)
+                # Lane l: run b0 + l's lookup range, row width, weight and momentum
+                # offsets, and its first lookup's dout element offset.
+                p_s = Int32(0)
+                p_L = Int32(0)
+                p_D = Int32(0)
+                p_w = Int64(0)
+                p_m = Int64(0)
+                p_d0 = Int64(0)
+                p_pw = Float32(1.0)
+                if lane < nb:
+                    rid = Int32(mRun[b0 + lane])
+                    p_s = Int32(mCum[rid])
+                    p_L = Int32(mCum[rid + 1]) - p_s
+                    u0 = cutlass.Uint32(Int32(mInfos[p_s]))
+                    t = Int32(u0 >> bits)
+                    p_D = Int32(mMeta[t, META_D])
+                    row = Int64(mLin[rid]) - Int64(mMeta[t, META_HASH_CUMSUM])
+                    p_w = Int64(mMeta[t, META_TABLE_OFFSET]) + row * p_D
+                    p_m = Int64(mMeta[t, META_ROWS_CUMSUM]) + row
+                    p_d0 = _dout_row(
+                        u0,
+                        bits,
+                        bmask,
+                        total_D,
+                        Int64(mMeta[t, META_OUT_OFFSET]),
+                        mRofs,
+                        mBofs,
+                        self.vbe,
+                        self.vbe_rank_mode,
+                        p_D,
+                        T,
+                        vbe_R,
+                    )
+                    if const_expr(self.weighted):
+                        p_pw = Float32(mPsw[p_s])
+                # When multiple runs share a warp (G < 32), ballot-partition
+                # L == 1 runs first so single-lookup runs pair with each other
+                # instead of sitting idle behind long runs in the same warp.
+                n_ones = Int32(0)
+                dst_slot = lane
+                if const_expr(self.G < WARP):
+                    is_one = (lane < nb) & (p_L == 1)
+                    one_mask = cutlass.Uint32(cute.arch.vote_ballot_sync(is_one))
+                    n_ones = cute.arch.popc(Int32(one_mask))
+                    below = (
+                        cutlass.Uint32(1) << cutlass.Uint32(lane)
+                    ) - cutlass.Uint32(1)
+                    idx_one = cute.arch.popc(Int32(one_mask & below))
+                    idx_more = n_ones + cute.arch.popc(Int32((~one_mask) & below))
+                    dst_slot = cutlass.select_(is_one, idx_one, idx_more)
+                if lane < nb:
+                    s_s[wid, dst_slot] = p_s
+                    s_ld[wid, dst_slot] = (p_L << 10) | p_D
+                    s_w[wid, dst_slot] = p_w
+                    s_m[wid, dst_slot] = p_m
+                    s_d0[wid, dst_slot] = p_d0
+                    if const_expr(self.weighted):
+                        s_pw[wid, dst_slot] = p_pw
+                cute.arch.sync_warp()
+                step = WARP // self.G
+                # Fast 2-way pipelined loop for ballot-packed L == 1 runs:
+                # issues 2 runs per lane-group back-to-back (reusing frags[0]
+                # for run 2's dout and frags[1] for run 2's weights, zero extra
+                # registers) and skips all multi-lookup loop / vote overhead.
+                i_start = Int32(0)
+                if const_expr(self.G < WARP):
+                    n_ones_full = (n_ones // step) * step
+                    for i in cutlass.range(0, n_ones_full, step):
+                        src = i + g
+                        D_k = s_ld[wid, src] & 1023
+                        act = c < D_k // self.vec
+                        w_addr = w_base + (s_w[wid, src] + col) * wsz
+                        if act:
+                            _loadn_l2_64b(w_addr, w_row, self.w_dtype, self.vec)
+                            _loadn(
+                                dout_base + (s_d0[wid, src] + col) * 4,
+                                acc,
+                                Float32,
+                                self.vec,
+                            )
+                            if const_expr(self.weighted):
+                                acc.store(acc.load() * s_pw[wid, src])
+                        mState = cute.make_tensor(
+                            mom_ptr + s_m[wid, src], cute.make_layout(1)
+                        )
+                        mom = self.opt.load_state(mState)
+                        mom = self.opt.update(
+                            acc,
+                            w_row,
+                            mState,
+                            mom,
+                            act,
+                            self.log2_G,
+                            D_k,
+                            lr,
+                            eps,
+                            sr_seed,
+                            lane,
+                        )
+                        if act:
+                            _storen_cs(w_addr, w_row, self.w_dtype, self.vec)
+                        if c == 0:
+                            self.opt.store_state(mState, mom)
+                    i_start = n_ones_full
+                for i in cutlass.range(i_start, nb, step):  # one run per group
+                    k = i + g  # this group's run within the batch
+                    src = cutlass.min(k, WARP - 1)
+                    ok = k < nb
+                    s_k = Int32(0)
+                    L_k = Int32(0)
+                    D_k = Int32(0)
+                    mom = Float32(0.0)
+                    if ok:
+                        s_k = s_s[wid, src]
+                        ld_k = s_ld[wid, src]
+                        L_k = ld_k >> 10
+                        D_k = ld_k & 1023
+                    act = ok & (c < D_k // self.vec)
+                    if act:
+                        w_addr = w_base + (s_w[wid, src] + col) * wsz
+                        _loadn_l2_64b(w_addr, w_row, self.w_dtype, self.vec)
+                        d_addr = dout_base + (s_d0[wid, src] + col) * 4
+                        _loadn(d_addr, acc, Float32, self.vec)
+                        if const_expr(self.weighted):
+                            pw_k = s_pw[wid, src]
+                            acc.store(acc.load() * pw_k)
+                    if ok:
+                        mom = self.opt.load_state(
+                            cute.make_tensor(
+                                mom_ptr + s_m[wid, src], cute.make_layout(1)
+                            )
+                        )
+                    # Further lookups, G at a time: lane c of the group decodes
+                    # lookup j + c's dout offset (its own feature: a run of a
+                    # shared table can span features), then walks them by shuffle.
+                    gbase = lane - c
+                    j = Int32(1)
+                    while cute.arch.vote_ballot_sync(ok & (j < L_k)) != 0:
+                        my_d = Int64(0)
+                        my_pw = Float32(0.0)
+                        if ok & (j + c < L_k):
+                            if const_expr(self.weighted):
+                                my_pw = Float32(mPsw[s_k + j + c])
+                            u = cutlass.Uint32(Int32(mInfos[s_k + j + c]))
+                            my_d = _dout_row(
+                                u,
+                                bits,
+                                bmask,
+                                total_D,
+                                Int64(mMeta[Int32(u >> bits), META_OUT_OFFSET]),
+                                mRofs,
+                                mBofs,
+                                self.vbe,
+                                self.vbe_rank_mode,
+                                D_k,
+                                T,
+                                vbe_R,
+                            )
+                        n_k = cutlass.min(L_k - j, self.G)
+                        jj = Int32(0)
+                        while cute.arch.vote_ballot_sync(ok & (jj < n_k)) != 0:
+                            ws = []
+                            for v in cutlass.range_constexpr(self.unroll):
+                                srcv = gbase + cutlass.min(jj + v, self.G - 1)
+                                d = cute.arch.shuffle_sync(my_d, srcv)
+                                if const_expr(self.weighted):
+                                    ws.append(cute.arch.shuffle_sync(my_pw, srcv))
+                                dd = dout_base + (d + col) * 4
+                                if act & (jj + v < n_k):
+                                    _loadn(dd, frags[v], Float32, self.vec)
+                            for v in cutlass.range_constexpr(self.unroll):
+                                if act & (jj + v < n_k):
+                                    if const_expr(self.weighted):
+                                        if const_expr(self.vec == VEC):
+                                            _acc_fma_f32x8(acc, frags[v], ws[v])
+                                        else:
+                                            _acc_fma_f32x4(acc, frags[v], ws[v])
+                                    else:
+                                        if const_expr(self.vec == VEC):
+                                            _acc_add_f32x8(acc, frags[v])
+                                        else:
+                                            _acc_add_f32x4(acc, frags[v])
+                            jj = jj + self.unroll
+                        j = j + self.G
+                    # Optimizer step; the run's row spans the lane group.
+                    m_k = Int64(0)
+                    if ok:
+                        m_k = s_m[wid, src]
+                    mState = cute.make_tensor(mom_ptr + m_k, cute.make_layout(1))
+                    mom = self.opt.update(
+                        acc,
+                        w_row,
+                        mState,
+                        mom,
+                        act,
+                        self.log2_G,
+                        cutlass.max(D_k, 1),
+                        lr,
+                        eps,
+                        sr_seed,
+                        lane,
+                    )
+                    if act:
+                        w_addr = w_base + (s_w[wid, src] + col) * wsz
+                        _storen_cs(w_addr, w_row, self.w_dtype, self.vec)
+                    if ok & (c == 0):
+                        self.opt.store_state(mState, mom)
+                b0 = cute.arch.shuffle_sync(nxt, 0)
 
 
 class TbeBackwardTiled(TbeBackwardShortRun):
@@ -2439,8 +3375,17 @@ class TbeLongRunAccum:
     not a multiple of 4, or of 8 above 128) sort last and are left to Triton.
     """
 
-    def __init__(self, warps: int, unroll: int, vbe: bool = False):
+    def __init__(
+        self,
+        warps: int,
+        unroll: int,
+        vbe: bool = False,
+        weighted: bool = False,
+        vbe_rank_mode: int = 0,
+    ):
         self.vbe = vbe  # dout is the flat VBE output (see _dout_row)
+        self.vbe_rank_mode = vbe_rank_mode if vbe else 0
+        self.weighted = weighted
         self.warps = warps
         self.unroll = unroll
 
@@ -2607,6 +3552,7 @@ class TbeLongRunAccum:
         out_offs_ptr: cute.Pointer,
         rofs_ptr: cute.Pointer,
         bofs_ptr: cute.Pointer,
+        psw_ptr: cute.Pointer,
         num_ptr: cute.Pointer,
         nrest_ptr: cute.Pointer,
         counter_ptr: cute.Pointer,
@@ -2619,6 +3565,8 @@ class TbeLongRunAccum:
         row_stride: Int32,
         info_B_num_bits: Int32,
         info_B_mask: Int32,
+        vbe_T: Int32,
+        vbe_R: Int32,
         grid: Int32,
         stream: cuda.CUstream,
     ):
@@ -2634,6 +3582,7 @@ class TbeLongRunAccum:
             out_offs_ptr,
             rofs_ptr,
             bofs_ptr,
+            psw_ptr,
             num_ptr,
             nrest_ptr,
             counter_ptr,
@@ -2646,6 +3595,8 @@ class TbeLongRunAccum:
             row_stride,
             info_B_num_bits,
             info_B_mask,
+            vbe_T,
+            vbe_R,
         ).launch(grid=[grid, 1, 1], block=[WARP * self.warps, 1, 1], stream=stream)
 
     @cute.kernel
@@ -2662,6 +3613,7 @@ class TbeLongRunAccum:
         out_offs_ptr: cute.Pointer,
         rofs_ptr: cute.Pointer,
         bofs_ptr: cute.Pointer,
+        psw_ptr: cute.Pointer,
         num_ptr: cute.Pointer,
         nrest_ptr: cute.Pointer,
         counter_ptr: cute.Pointer,
@@ -2674,6 +3626,8 @@ class TbeLongRunAccum:
         row_stride: Int32,
         info_B_num_bits: Int32,
         info_B_mask: Int32,
+        vbe_T: Int32,
+        vbe_R: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         lane = tidx % WARP
@@ -2688,6 +3642,7 @@ class TbeLongRunAccum:
         mPerm = cute.make_tensor(perm_ptr, cute.make_layout(1 << 30))
         mRofs = cute.make_tensor(rofs_ptr, cute.make_layout(1 << 30))
         mBofs = cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20))
+        mPsw = cute.make_tensor(psw_ptr, cute.make_layout(1 << 30))
         num = Int32(cute.make_tensor(num_ptr, cute.make_layout(1))[0]) - Int32(
             cute.make_tensor(nrest_ptr, cute.make_layout(1))[0]
         )
@@ -2714,7 +3669,15 @@ class TbeLongRunAccum:
             # of their dout columns (see _narrow_layout).
             nar = False
             if ncols > 0:
-                nar = (Int32(mNoff[t0]) >= 0) & (Int32(mCnt[t0]) >= nar_min)
+                # Transpose sorts stably from feature-major input. A chunk
+                # crossing a feature boundary must use the original layout:
+                # another feature of the same table may not have been copied.
+                t_last = Int32(cutlass.Uint32(Int32(mInfos[e - 1])) >> bits)
+                nar = (
+                    (t0 == t_last)
+                    & (Int32(mNoff[t0]) >= 0)
+                    & (Int32(mCnt[t0]) >= nar_min)
+                )
             # pyrefly: ignore [missing-attribute]
             base = cutlass.select_(nar, nar_ptr.toint(), dout_ptr.toint())
             stride = cutlass.select_(nar, ncols, total_D)
@@ -2727,10 +3690,7 @@ class TbeLongRunAccum:
             # (D=8 was L1-bound). Lane groups of G = next_pow2(lanes) lanes.
             two = (D >= 64) & (D % VEC == 0)
             lanes = cutlass.select_(two, D // VEC, D // 4)
-            lg = Int32(0)
-            # pyrefly: ignore [unsupported-operation]
-            while (1 << lg) < lanes:
-                lg = lg + 1
+            lg = cutlass.select_(lanes > 1, Int32(32) - _clz32(lanes - 1), Int32(0))
             G = Int32(1) << lg
             c = lane & (G - 1)
             g = lane >> lg
@@ -2741,21 +3701,29 @@ class TbeLongRunAccum:
                 (cutlass.Uint32(1) << cutlass.Uint32(G)) - cutlass.Uint32(1),
             )
             col = Int64(c * (VEC // 2))
+            base_col = base + col * 4
             act = c < lanes
             half = Int64(cutlass.select_(two, D // 2, 0))
             acc.fill(0.0)
             # Windows of 32 lookups; the next window's infos load during this one.
             my_next = Int32(-1)
+            my_pw_next = Float32(0.0)
             if lane < e - s:
                 my_next = Int32(mInfos[s + lane])
+                if const_expr(self.weighted):
+                    my_pw_next = Float32(mPsw[s + lane])
             for w0 in cutlass.range(s, e, WARP):
                 n = cutlass.min(e - w0, WARP)
                 my = my_next
+                my_pw = my_pw_next
                 my_next = Int32(-1)
+                my_pw_next = Float32(0.0)
                 if w0 + WARP + lane < e:
                     my_next = Int32(mInfos[w0 + WARP + lane])
+                    if const_expr(self.weighted):
+                        my_pw_next = Float32(mPsw[w0 + WARP + lane])
                 # Leaders: first lookup of each run of equal infos in the window;
-                # cnt = lookups until the next leader.
+                # cnt = lookups until the next leader (or segmented weight sum).
                 up = cute.arch.shuffle_sync_up(my, 1, mask_and_clamp=0)
                 lead = (lane < n) & ((lane == 0) | (my != up))
                 bal = cutlass.Uint32(cute.arch.vote_ballot_sync(lead))
@@ -2766,10 +3734,19 @@ class TbeLongRunAccum:
                     above != cutlass.Uint32(0), _lowest(above), n
                 )
                 cnt = Float32(nxt_lead - lane)
-                # This group's leaders are window lanes [gbase, gbase + G). Compact
-                # them: group lane c takes leader c (fns = n-th set bit), computes
-                # its dout address, and the group then walks the list by shuffle
-                # with no dependency between unrolled steps.
+                if const_expr(self.weighted):
+                    le = bal & (
+                        (cutlass.Uint32(2) << cutlass.Uint32(lane)) - cutlass.Uint32(1)
+                    )
+                    seg_head = Int32(31) - _clz32(le)
+                    seg_sum = my_pw
+                    for sh in cutlass.range_constexpr(5):
+                        up_v = cute.arch.shuffle_sync_up(
+                            seg_sum, 1 << sh, mask_and_clamp=0
+                        )
+                        if lane >= seg_head + (1 << sh):
+                            seg_sum = seg_sum + up_v
+                    cnt = cute.arch.shuffle_sync(seg_sum, cutlass.max(nxt_lead - 1, 0))
                 mine = (bal >> cutlass.Uint32(gbase)) & gmask
                 nl = cute.arch.popc(Int32(mine))
                 has_c = c < nl
@@ -2782,17 +3759,25 @@ class TbeLongRunAccum:
                 oo = oo0
                 if has_c & (et != t0):  # a run of a shared table can span features
                     oo = Int64(cutlass.select_(nar, Int32(mNoff[et]), Int32(mOut[et])))
-                # dout element offset (fits in 32 bits, see tbe_long_run): one
-                # shuffle per step instead of two for a 64-bit address. Lanes
-                # without a leader skip it: under VBE it loads B_offsets[t] and
-                # row_output_offsets with t from the window's -1 padding.
-                my_dd = Int32(0)
+                my_dd = cutlass.Uint32(0)
                 if has_c:
-                    my_dd = Int32(
-                        _dout_row(ui, bits, bmask, stride, oo, mRofs, mBofs, self.vbe)
+                    my_dd = cutlass.Uint32(
+                        _dout_row(
+                            ui,
+                            bits,
+                            bmask,
+                            stride,
+                            oo,
+                            mRofs,
+                            mBofs,
+                            self.vbe,
+                            self.vbe_rank_mode,
+                            D,
+                            vbe_T,
+                            vbe_R,
+                        )
+                        >> Int64(2)
                     )
-                # A group has at most G leaders, so steps v >= G are skipped (D=8
-                # groups are 2 lanes: their 3rd/4th steps would be pure overhead).
                 k0 = Int32(0)
                 while cute.arch.vote_ballot_sync(k0 < nl) != 0:
                     ws = []
@@ -2801,8 +3786,7 @@ class TbeLongRunAccum:
                         if (v < 2) | (G > v):
                             sv = gbase + cutlass.min(k0 + v, G - 1)
                             dd = (
-                                base
-                                + (Int64(cute.arch.shuffle_sync(my_dd, sv)) + col) * 4
+                                base_col + Int64(cute.arch.shuffle_sync(my_dd, sv)) * 16
                             )
                             wv = cute.arch.shuffle_sync(my_w, sv)
                             ok = (k0 + v < nl) & act
@@ -2814,22 +3798,30 @@ class TbeLongRunAccum:
                         ws.append(w)
                     for v in cutlass.range_constexpr(self.unroll):
                         if ws[v] != Float32(0.0):
-                            acc.store(acc.load() + frags[v].load() * ws[v])
+                            if two:
+                                _acc_fma_f32x8(acc, frags[v], ws[v])
+                            else:
+                                _acc_fma_f32x4(acc, frags[v], ws[v])
                     k0 = k0 + cutlass.min(G, self.unroll)
             # Reduce the lane groups (same column, different lookups).
             for sh in cutlass.range(lg, 5):
-                for k in cutlass.range_constexpr(VEC):
+                for k in cutlass.range_constexpr(VEC // 2):
                     acc[k] = acc[k] + cute.arch.shuffle_sync_bfly(
                         acc[k], Int32(1) << sh
                     )
+                if two:
+                    for k in cutlass.range_constexpr(VEC // 2):
+                        acc[VEC // 2 + k] = acc[
+                            VEC // 2 + k
+                        ] + cute.arch.shuffle_sync_bfly(
+                            acc[VEC // 2 + k], Int32(1) << sh
+                        )
             if act & (g == 0):
                 # pyrefly: ignore [missing-attribute]
                 row = temp_ptr.toint() + (buf * row_stride + col) * 4
-                for k in cutlass.range_constexpr(VEC // 2):
-                    _atomic_add_f32(row + k * 4, acc[k])
+                _atomic_add_f32x4(row, acc[0], acc[1], acc[2], acc[3])
                 if two:
-                    for k in cutlass.range_constexpr(VEC // 2):
-                        _atomic_add_f32(row + (half + k) * 4, acc[VEC // 2 + k])
+                    _atomic_add_f32x4(row + half * 4, acc[4], acc[5], acc[6], acc[7])
             i = cute.arch.shuffle_sync(nxt, 0)
 
 
@@ -2979,11 +3971,66 @@ class TbeLongRunApply:
 
 
 @cute.jit
-def _dout_row(ui, bits, bmask, total_D, out_off, mRofs, mBofs, vbe: cutlass.Constexpr):
+def _dout_row_vbe_rank(t, b, D_t, mBrpf, mOofr, T, R, r_one: cutlass.Constexpr):
+    """Element offset of a VBE output/dout row from tiny L1-resident rank tables:
+    B_offsets_rank_per_feature [T, R+1] (int32) and output_offsets_feature_rank
+    [R*T+1] (int64), eliminating random reads into the 100-200 MB row_output_offsets."""
+    if const_expr(r_one):
+        return Int64(mOofr[t]) + Int64(b) * Int64(D_t)
+    base_r = t * (R + 1)
+    lo = Int32(0)
+    hi = R
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if Int32(mBrpf[base_r + mid]) <= b:
+            lo = mid
+        else:
+            hi = mid
+    return Int64(mOofr[lo * T + t]) + Int64(b - Int32(mBrpf[base_r + lo])) * Int64(D_t)
+
+
+@cute.jit
+def _dout_row(
+    ui,
+    bits,
+    bmask,
+    total_D,
+    out_off,
+    mRofs,
+    mBofs,
+    vbe: cutlass.Constexpr,
+    vbe_rank_mode: cutlass.Constexpr = 0,
+    D_t=None,
+    T=None,
+    vbe_R=None,
+):
     """Element offset of a lookup's dout row from its info (feature t, sample b).
     Dense output: b * total_D + out_off (t's column offset). VBE (flat output,
-    per-feature batch sizes): row_output_offsets[B_offsets[t] + b]."""
+    per-feature batch sizes): either L1-resident rank tables (vbe_rank_mode 1/2)
+    or row_output_offsets[B_offsets[t] + b] (vbe_rank_mode 0)."""
     if const_expr(vbe):
+        if const_expr(vbe_rank_mode == 1):
+            return _dout_row_vbe_rank(
+                Int32(ui >> bits),
+                Int32(ui & bmask),
+                D_t,
+                mBofs,
+                mRofs,
+                T,
+                vbe_R,
+                True,
+            )
+        elif const_expr(vbe_rank_mode == 2):
+            return _dout_row_vbe_rank(
+                Int32(ui >> bits),
+                Int32(ui & bmask),
+                D_t,
+                mBofs,
+                mRofs,
+                T,
+                vbe_R,
+                False,
+            )
         return Int64(mRofs[Int32(mBofs[Int32(ui >> bits)]) + Int32(ui & bmask)])
     return Int64(Int32(ui & bmask)) * total_D + out_off
 
@@ -3005,6 +4052,35 @@ def _fns(mask, n, *, loc=None, ip=None):
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
     return cutlass.Uint32(res)
+
+
+@dsl_user_op
+def _atomic_add_f32x4(
+    addr: Int64,
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """red.global.add.v4.f32 (128-bit packed float4 reduction on SM90/SM100)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+            Float32(v2).ir_value(loc=loc, ip=ip),
+            Float32(v3).ir_value(loc=loc, ip=ip),
+        ],
+        "red.global.add.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
 
 
 @dsl_user_op
@@ -3089,7 +4165,6 @@ def build_meta(
     meta = torch.zeros((T, META_COLS), dtype=torch.int64)
     for t, tbl in enumerate(feature_table_map):
         d = int(dims[t])
-        assert d % 2 == 0, f"feature {t}: D={d} must be even"
         meta[t, META_TABLE_OFFSET] = int(table_offsets[tbl])
         meta[t, META_D] = d
         meta[t, META_OUT_OFFSET] = int(out_offsets[t])
@@ -3141,26 +4216,72 @@ def _check_output_alignment(meta, total_D: int, vbe: bool) -> None:
         _aligned_ok[key] = True
 
 
+_sms_cache: Dict[Any, int] = {}
+
+
+def _sms(dev) -> int:
+    if dev not in _sms_cache:
+        _sms_cache[dev] = torch.cuda.get_device_properties(dev).multi_processor_count
+    return _sms_cache[dev]
+
+
+def _zero_ctr(dev, n: int = 1) -> torch.Tensor:
+    # These counters are mutated asynchronously by each launch. A fresh tensor
+    # keeps concurrent launches (including graph replay) from sharing storage.
+    return torch.zeros(n, dtype=torch.int32, device=dev)
+
+
+def _vbe_blk_offs(gmeta, bofs, tile_B: int) -> torch.Tensor:
+    dev = gmeta.device
+    T_g = gmeta.shape[0]
+    buf = torch.empty(T_g + 1, dtype=torch.int32, device=dev)
+    _launch_raw(
+        ("vbe_plan",),
+        VbeBlockPlan,
+        dev.index,
+        (gmeta.data_ptr(), bofs.data_ptr(), buf.data_ptr(), T_g, tile_B),
+        lambda: (
+            _ptr(gmeta, 8),
+            _ptr(bofs, 4),
+            _ptr(buf, 4),
+            Int32(T_g),
+            Int32(tile_B),
+        ),
+    )
+    return buf
+
+
 _narrow_choice: Dict[Tuple, str] = {}
 
 
 def _forward_groups(meta):
-    """[(vec, meta rows of the features using it)], cached per meta tensor."""
+    """Group feature metadata by vector width, retaining original feature IDs."""
     key = (_tensor_key(meta), meta.shape[0])
     if key not in _vec_groups:
         m = meta.cpu()
-        by_vec: Dict[int, list] = {}
+        by_key: Dict[Tuple[str, int, int], list] = {}
         for t in range(m.shape[0]):
-            v = _vec_for(int(m[t, META_D]), int(m[t, META_TABLE_OFFSET]))
-            by_vec.setdefault(v, []).append(t)
+            d = int(m[t, META_D])
+            v = _vec_for(d, int(m[t, META_TABLE_OFFSET]))
+            nch = d // v
+            if nch == 1:
+                by_key.setdefault(("narrow", v, nch), []).append(t)
+            else:
+                by_key.setdefault(("wide", v, 0), []).append(t)
         _vec_groups[key] = [
-            (v, meta[torch.tensor(ts, device=meta.device)].contiguous())
-            for v, ts in sorted(by_vec.items())
+            (
+                k[0],
+                k[1],
+                k[2],
+                tuple(int(m[t, META_FEATURE]) for t in ts),
+                meta[torch.tensor(ts, device=meta.device)].contiguous(),
+            )
+            for k, ts in sorted(by_key.items())
         ]
     return _vec_groups[key]
 
 
-def tbe_forward(
+def tbe_forward(  # noqa: C901
     weights,
     indices,
     offsets,
@@ -3175,9 +4296,12 @@ def tbe_forward(
     warps=4,
     vbe_B_offsets=None,
     vbe_row_output_offsets=None,
+    vbe_feature_batches=None,
+    vbe_brpf=None,
+    vbe_oofr=None,
 ):
     """Pooled forward into `out` ([B, total_D], or 1-D VBE output). VBE: pass the
-    per-feature B_offsets and row_output_offsets; B is then the max batch size."""
+    per-feature B_offsets and either (vbe_brpf, vbe_oofr) or row_output_offsets."""
     unroll = int(os.environ.get("CUTE_TBE_FWD_UNROLL", unroll))
     warps = int(os.environ.get("CUTE_TBE_FWD_WARPS", warps))
     if out is None:
@@ -3188,46 +4312,133 @@ def tbe_forward(
     if weighted:
         assert per_sample_weights.dtype == torch.float32
     vbe = vbe_B_offsets is not None
+    use_vbe_rank = vbe and vbe_brpf is not None and vbe_oofr is not None
+    vbe_T = int(vbe_brpf.shape[0]) if use_vbe_rank else 0
+    vbe_R = int(vbe_brpf.shape[1] - 1) if use_vbe_rank else 0
+    vbe_rank_mode = (1 if vbe_R == 1 else 2) if use_vbe_rank else 0
     if vbe:
-        assert vbe_row_output_offsets is not None and vbe_B_offsets.dtype == torch.int32
-        assert vbe_row_output_offsets.dtype == torch.int64
+        assert vbe_B_offsets.dtype == torch.int32
+        if not use_vbe_rank:
+            assert vbe_row_output_offsets is not None
+            assert vbe_row_output_offsets.dtype == torch.int64
     _check_output_alignment(meta, total_D, vbe)
+    groups = _forward_groups(meta)
+    total_B = offsets.numel() - 1 if vbe else B
+    launch_groups = []
+    for kind, vec, nch, features, gmeta in groups:
+        tile_B = TbeForwardNarrow.THREADS // nch if kind == "narrow" else warps * WARP
+        if vbe and vbe_feature_batches is not None:
+            grid_x = sum(
+                (vbe_feature_batches[t] + tile_B - 1) // tile_B for t in features
+            )
+        elif vbe:
+            grid_x = (total_B + tile_B - 1) // tile_B + gmeta.shape[0]
+        else:
+            grid_x = (B + tile_B - 1) // tile_B
+        if grid_x:
+            blk_offs = _vbe_blk_offs(gmeta, vbe_B_offsets, tile_B) if vbe else out
+            launch_groups.append((kind, vec, nch, gmeta, grid_x, blk_offs))
+
+    dev_idx = weights.device.index
 
     def launch(narrow, warn_t):
-        for vec, gmeta in _forward_groups(meta):
-            key = (
-                "fwd",
-                weights.dtype,
-                indices.dtype,
-                offsets.dtype,
-                bounds_check,
-                unroll,
-                warps,
-                weighted,
-                vec,
-                narrow,
-                vbe,
+        out_p = out.data_ptr()
+        ix_p = indices.data_ptr()
+        off_p = offsets.data_ptr()
+        w_p = weights.data_ptr()
+        psw_t = per_sample_weights if weighted else out
+        psw_p = psw_t.data_ptr()
+        warn_arg = warn_t if bounds_check else meta
+        warn_p = warn_arg.data_ptr()
+        rofs_arg = (
+            vbe_oofr if use_vbe_rank else (vbe_row_output_offsets if vbe else None)
+        )
+        bofs_arg = vbe_B_offsets if vbe else out
+        bofs_p = bofs_arg.data_ptr()
+        brpf_arg = vbe_brpf if use_vbe_rank else bofs_arg
+        brpf_p = brpf_arg.data_ptr()
+        for kind, vec, nch, gmeta, grid_x, blk_offs in launch_groups:
+            T_g = gmeta.shape[0]
+            rofs_t = rofs_arg if vbe else gmeta
+            raw = (
+                out_p,
+                ix_p,
+                off_p,
+                w_p,
+                gmeta.data_ptr(),
+                psw_p,
+                warn_p,
+                rofs_t.data_ptr(),
+                bofs_p,
+                brpf_p,
+                blk_offs.data_ptr(),
+                total_D,
+                B,
+                T_g,
+                vbe_T,
+                vbe_R,
+                grid_x,
             )
-            args = (
-                _ptr(out),
-                _ptr(indices, indices.element_size()),
-                _ptr(offsets, offsets.element_size()),
-                _ptr(weights),
-                _ptr(gmeta, 8),
-                _ptr(per_sample_weights if weighted else out, 4),
-                _ptr(warn_t if bounds_check else meta, 8),
-                _ptr(vbe_row_output_offsets if vbe else gmeta, 8),
-                _ptr(vbe_B_offsets if vbe else out, 4),
-                Int32(total_D),
-                Int32(B),
-                Int32(gmeta.shape[0]),
-            )
-            _compiled(
-                key,
-                partial(
-                    TbeForward,
-                    _TORCH_TO_CUTE[weights.dtype],
-                    _TORCH_TO_CUTE[indices.dtype],
+
+            def make_args(
+                gmeta=gmeta, rofs_t=rofs_t, blk_offs=blk_offs, T_g=T_g, grid_x=grid_x
+            ):
+                return (
+                    _ptr(out),
+                    _ptr(indices, indices.element_size()),
+                    _ptr(offsets, offsets.element_size()),
+                    _ptr(weights),
+                    _ptr(gmeta, 8),
+                    _ptr(psw_t, 4),
+                    _ptr(warn_arg, 8),
+                    _ptr(rofs_t, 8),
+                    _ptr(bofs_arg, 4),
+                    _ptr(brpf_arg, 4),
+                    _ptr(blk_offs, 4),
+                    Int32(total_D),
+                    Int32(B),
+                    Int32(T_g),
+                    Int32(vbe_T),
+                    Int32(vbe_R),
+                    Int32(grid_x),
+                )
+
+            if kind == "narrow":
+                key = (
+                    "fwd_narrow",
+                    weights.dtype,
+                    indices.dtype,
+                    offsets.dtype,
+                    bounds_check,
+                    weighted,
+                    vec,
+                    nch,
+                    vbe,
+                    vbe_rank_mode,
+                )
+                _launch_raw(
+                    key,
+                    partial(
+                        TbeForwardNarrow,
+                        _TORCH_TO_CUTE[weights.dtype],
+                        _TORCH_TO_CUTE[indices.dtype],
+                        bounds_check,
+                        weighted,
+                        vec,
+                        nch,
+                        vbe,
+                        vbe_rank_mode,
+                    ),
+                    dev_idx,
+                    raw,
+                    make_args,
+                )
+            else:
+                key = (
+                    "fwd",
+                    weights.dtype,
+                    indices.dtype,
+                    offsets.dtype,
                     bounds_check,
                     unroll,
                     warps,
@@ -3235,14 +4446,38 @@ def tbe_forward(
                     vec,
                     narrow,
                     vbe,
-                ),
-                args,
-            )
+                    vbe_rank_mode,
+                )
+                _launch_raw(
+                    key,
+                    partial(
+                        TbeForward,
+                        _TORCH_TO_CUTE[weights.dtype],
+                        _TORCH_TO_CUTE[indices.dtype],
+                        bounds_check,
+                        unroll,
+                        warps,
+                        weighted,
+                        vec,
+                        narrow,
+                        vbe,
+                        vbe_rank_mode,
+                    ),
+                    dev_idx,
+                    raw,
+                    make_args,
+                )
 
     # Strategy is chosen once per model (meta) and kept: VBE batch sizes change
     # every step, and re-timing on each new shape would cost more than it saves.
+    # Narrow-only modules never enter TbeForward's grouped/packed branch.
+    has_wide_vec8 = any(k == "wide" and v == VEC for k, v, *_ in launch_groups)
     tkey = (_tensor_key(meta), weighted, weights.dtype, vbe)
-    mode = os.environ.get("CUTE_TBE_FWD_NARROW") or _narrow_choice.get(tkey)
+    mode = (
+        os.environ.get("CUTE_TBE_FWD_NARROW")
+        or _narrow_choice.get(tkey)
+        or (None if has_wide_vec8 else "grouped")
+    )
     if mode is None:
         # First call for this shape: the real launch (bounds check counted once),
         # then time both narrow-row strategies on the now-repaired indices with a
@@ -3270,6 +4505,18 @@ def tbe_forward(
     return out
 
 
+def _launch_raw(key, make_op, dev_idx: int, raw_args, make_compile_args):
+    """Compile once on cache miss; on cache hit pass raw data_ptr/int/float
+    values straight to the TVM-FFI callable without Pointer/Int32 wrappers."""
+    fn = _cache.get(key)
+    if fn is None:
+        fn = cute.compile(
+            make_op(), *make_compile_args(), _stream(), options="--enable-tvm-ffi"
+        )
+        _cache[key] = fn
+    fn(*raw_args, torch._C._cuda_getCurrentRawStream(dev_idx))
+
+
 def _compiled(key, make_op, args):
     """Compile once (TVM-FFI calling convention), then launch on the current
     stream. Pointers go in as raw addresses: the TVM-FFI call path costs ~50 us
@@ -3295,8 +4542,7 @@ def _tile_runs(
     TbeBackwardTiled: a counting sort by tile (TileRunsPrep.count / .offsets /
     .scatter). Returns per-lookup dout element offsets, per-run [start, linear
     index, feature, partial slot (-1: apply in place)], and finalize's (run id,
-    first slot, tiles) records, in worst-case-sized buffers reused across calls
-    (no host sync; CPU launch cost matters as much as the kernels here).
+    first slot, tiles) records, in worst-case-sized buffers (no host sync).
     """
     dev = infos_sorted.device
     N = infos_sorted.numel()
@@ -3306,7 +4552,8 @@ def _tile_runs(
     nt = meta.shape[0] * tpf
     assert nt <= 256, "at most 256 tiles"
     assert B * total_D < 1 << 31, "dout offsets are int32"
-    ws = _workspace(dev, N)
+    partial_cap = _partial_cap()
+    ws = _workspace(dev, N, partial_cap)
     ws["zero"].zero_()  # counters: one memset
     i32 = lambda t: _ptr(t, t.element_size())  # noqa: E731
     shift = tile_b.bit_length() - 1
@@ -3324,7 +4571,7 @@ def _tile_runs(
         Int32(tpf),
         Int32(shift),
         Int32(int(os.environ.get("CUTE_TBE_BWD_MIN_PER_TILE", 2))),
-        Int32(_partial_cap()),
+        Int32(partial_cap),
         Int32(ws["grid"]),
     )
     ck = ("prep_count", infos_sorted.dtype, cum.dtype, run_ids.dtype)
@@ -3353,71 +4600,60 @@ def _tile_runs(
     return ws
 
 
-_ws: Dict[Tuple, dict] = {}
-
-
-def _workspace(dev, N):
-    """Prep/backward buffers for N lookups (short runs <= lookups), reused
-    across calls (same stream, so each call's kernels finish before the next
-    call's overwrite them), with their pointer arguments prebuilt."""
-    key = (dev, N)
-    if key not in _ws:
-        _ws.clear()
-        sp = TileRunsPrep.SUB * TileRunsPrep.PAD
-        # Zeroed every call: count/scatter tile counters, then int32 counters
-        # (slots, records, -, -, -, -, scatter queue, backward queue).
-        zero = torch.zeros(2 * 256 * sp + 4, dtype=torch.int64, device=dev)
-        cnt = zero[: 2 * 256 * sp].view(2, 256 * sp)
-        ctr = zero[2 * 256 * sp :].view(torch.int32)
-        w = dict(
-            zero=zero,
-            ctr=ctr,
-            rbase=torch.empty(N, dtype=torch.int32, device=dev),
-            mr=torch.empty((N // 4 + 1, 3), dtype=torch.int32, device=dev),
-            off=torch.empty((256 * TileRunsPrep.SUB, 2), dtype=torch.int32, device=dev),
-            nrun=torch.empty(1, dtype=torch.int32, device=dev),
-            tcum=torch.empty(N + 1, dtype=torch.int32, device=dev),
-            lin=torch.empty(N, dtype=torch.int64, device=dev),
-            rt=torch.empty(N, dtype=torch.int32, device=dev),
-            slot=torch.empty(N, dtype=torch.int32, device=dev),
-            doff=torch.empty(N, dtype=torch.int32, device=dev),
-            part=torch.empty(
-                (_partial_cap(), ROW_MAX), dtype=torch.float32, device=dev
-            ),
-            grid=torch.cuda.get_device_properties(dev).multi_processor_count * 8,
-        )
-        w["ptrs"] = dict(
-            count=(_ptr(w["rbase"], 4), _ptr(ctr, 4), _ptr(w["mr"], 4), _ptr(cnt, 8)),
-            offsets=(
-                _ptr(cnt, 8),
-                _ptr(w["off"], 4),
-                _ptr(w["nrun"], 4),
-                _ptr(w["tcum"], 4),
-            ),
-            scatter=(
-                _ptr(w["rbase"], 4),
-                _ptr(ctr[6:], 4),
-                _ptr(cnt[1], 8),
-                _ptr(w["off"], 4),
-            ),
-            scatter_out=tuple(
-                _ptr(w[k], w[k].element_size())
-                for k in ("tcum", "lin", "rt", "slot", "doff")
-            ),
-            main=(
-                _ptr(w["doff"], 4),
-                _ptr(w["tcum"], 4),
-                _ptr(w["lin"], 8),
-                _ptr(w["rt"], 4),
-                _ptr(w["slot"], 4),
-                _ptr(w["nrun"], 4),
-                _ptr(ctr[7:], 4),
-                _ptr(w["part"]),
-            ),
-            fin=(_ptr(w["mr"], 4), _ptr(ctr[1:], 4), _ptr(w["part"])),
-        )
-        _ws[key] = w
-    return _ws[key]
+def _workspace(dev, N, partial_cap):
+    """Per-launch tile scratch owned by the caller's stream or graph pool."""
+    sp = TileRunsPrep.SUB * TileRunsPrep.PAD
+    # Zeroed every call: count/scatter tile counters, then int32 counters
+    # (slots, records, -, -, -, -, scatter queue, backward queue).
+    zero = torch.empty(2 * 256 * sp + 4, dtype=torch.int64, device=dev)
+    cnt = zero[: 2 * 256 * sp].view(2, 256 * sp)
+    ctr = zero[2 * 256 * sp :].view(torch.int32)
+    w = dict(
+        zero=zero,
+        ctr=ctr,
+        rbase=torch.empty(N, dtype=torch.int32, device=dev),
+        mr=torch.empty((N // 4 + 1, 3), dtype=torch.int32, device=dev),
+        off=torch.empty((256 * TileRunsPrep.SUB, 2), dtype=torch.int32, device=dev),
+        nrun=torch.empty(1, dtype=torch.int32, device=dev),
+        tcum=torch.empty(N + 1, dtype=torch.int32, device=dev),
+        lin=torch.empty(N, dtype=torch.int64, device=dev),
+        rt=torch.empty(N, dtype=torch.int32, device=dev),
+        slot=torch.empty(N, dtype=torch.int32, device=dev),
+        doff=torch.empty(N, dtype=torch.int32, device=dev),
+        part=torch.empty((partial_cap, ROW_MAX), dtype=torch.float32, device=dev),
+        grid=torch.cuda.get_device_properties(dev).multi_processor_count * 8,
+    )
+    w["ptrs"] = dict(
+        count=(_ptr(w["rbase"], 4), _ptr(ctr, 4), _ptr(w["mr"], 4), _ptr(cnt, 8)),
+        offsets=(
+            _ptr(cnt, 8),
+            _ptr(w["off"], 4),
+            _ptr(w["nrun"], 4),
+            _ptr(w["tcum"], 4),
+        ),
+        scatter=(
+            _ptr(w["rbase"], 4),
+            _ptr(ctr[6:], 4),
+            _ptr(cnt[1], 8),
+            _ptr(w["off"], 4),
+        ),
+        scatter_out=tuple(
+            _ptr(w[k], w[k].element_size())
+            for k in ("tcum", "lin", "rt", "slot", "doff")
+        ),
+        main=(
+            _ptr(w["doff"], 4),
+            _ptr(w["tcum"], 4),
+            _ptr(w["lin"], 8),
+            _ptr(w["rt"], 4),
+            _ptr(w["slot"], 4),
+            _ptr(w["nrun"], 4),
+            _ptr(ctr[7:], 4),
+            _ptr(w["part"]),
+        ),
+        fin=(_ptr(w["mr"], 4), _ptr(ctr[1:], 4), _ptr(w["part"])),
+    )
+    return w
 
 
 def _partial_cap():
@@ -3456,7 +4692,11 @@ def tbe_backward_short_runs(
     per_sample_weights=None,
     vbe_B_offsets=None,
     vbe_row_output_offsets=None,
+    vbe_brpf=None,
+    vbe_oofr=None,
     stochastic_rounding_seed=None,
+    group_lanes=0,
+    vec=VEC,
 ):
     """Short-run backward. Default: TbeBackwardPacked (row order, several runs
     per warp instruction; needs the launch's block_size). With
@@ -3489,6 +4729,9 @@ def tbe_backward_short_runs(
         assert block_size
         assert not weighted or per_sample_weights.dtype == torch.float32
         tile_b = 0
+    # The older kernels use two vector halves and cannot handle D % 8 != 0.
+    if vec != VEC:
+        tile_b = 0
     if tile_b:
         return _backward_tiled(
             dout,
@@ -3515,57 +4758,75 @@ def tbe_backward_short_runs(
     if (
         weighted
         or vbe
-        or (block_size and not os.environ.get("CUTE_TBE_BWD_RUN_PER_WARP"))
-    ):
-        # Several runs per warp instruction (G = block_size / 8 lanes per run).
-        G = min(max(block_size // VEC, 1), WARP)
-        # Dout rows in flight per group: 4 for full-warp rows (D > 128; long runs
-        # want more in flight), 2 below (4 spills there: shard C 6.5 -> 9.3 ms).
-        punroll = int(os.environ.get("CUTE_TBE_BWD_UNROLL", 4 if G == WARP else 2))
-        sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        pgrid = sms * max(
-            int(os.environ.get("CUTE_TBE_BWD_TILED_WARPS_PER_SM", 32)) // warps, 1
+        or (
+            block_size
+            and (vec != VEC or not os.environ.get("CUTE_TBE_BWD_RUN_PER_WARP"))
         )
-        counter = torch.zeros(1, dtype=torch.int32, device=dev)
-        args = (
-            _ptr(dout),
-            _ptr(weights),
-            _ptr(momentum, 4),
-            i32(infos_sorted),
-            i32(sorted_linear_indices_run),
-            i32(cumulative_run_lengths),
-            i32(short_run_ids),
-            i32(num_short_runs),
-            _ptr(counter, 4),
-            _ptr(per_sample_weights if weighted else counter, 4),
-            _ptr(vbe_row_output_offsets if vbe else counter, 8 if vbe else 4),
-            _ptr(vbe_B_offsets if vbe else counter, 4),
-            _ptr(meta, 8),
-            Int32(T),
-            Int32(total_D),
-            Int32(info_B_num_bits),
-            Int32(info_B_mask),
-            Float32(lr),
-            Float32(eps),
-            Int32(sr_seed),
-            Int32(pgrid),
+    ):
+        # Several runs per warp instruction (G = next_pow2(max_D / vec) lanes per run).
+        G = group_lanes if group_lanes else min(max(block_size // vec, 1), WARP)
+        # Dout rows in flight per group: 4 for full-warp rows (D > 128), 2 below.
+        punroll = int(os.environ.get("CUTE_TBE_BWD_UNROLL", 4 if G == WARP else 2))
+        default_wps = 32
+        sms = _sms(dev)
+        pgrid = sms * max(
+            int(os.environ.get("CUTE_TBE_BWD_TILED_WARPS_PER_SM", default_wps))
+            // warps,
+            1,
+        )
+        counter = _zero_ctr(dev, 1)
+        ctr_p = counter.data_ptr()
+        psw_t = per_sample_weights if weighted else counter
+        use_vbe_rank = vbe and vbe_brpf is not None and vbe_oofr is not None
+        vbe_R = int(vbe_brpf.shape[1] - 1) if use_vbe_rank else 0
+        vbe_rank_mode = (1 if vbe_R == 1 else 2) if use_vbe_rank else 0
+        rofs_t = (
+            vbe_oofr if use_vbe_rank else (vbe_row_output_offsets if vbe else counter)
+        )
+        bofs_t = vbe_brpf if use_vbe_rank else (vbe_B_offsets if vbe else counter)
+        raw = (
+            dout.data_ptr(),
+            weights.data_ptr(),
+            momentum.data_ptr(),
+            infos_sorted.data_ptr(),
+            sorted_linear_indices_run.data_ptr(),
+            cumulative_run_lengths.data_ptr(),
+            short_run_ids.data_ptr(),
+            num_short_runs.data_ptr(),
+            ctr_p,
+            psw_t.data_ptr(),
+            rofs_t.data_ptr(),
+            bofs_t.data_ptr(),
+            meta.data_ptr(),
+            T,
+            vbe_R,
+            total_D,
+            info_B_num_bits,
+            info_B_mask,
+            lr,
+            eps,
+            sr_seed,
+            pgrid,
         )
         key = (
             "bwd_packed",
             punroll,
             weighted,
             vbe,
+            vbe_rank_mode,
             weights.dtype,
             infos_sorted.dtype,
             cumulative_run_lengths.dtype,
             sorted_linear_indices_run.dtype,
             short_run_ids.dtype,
             G,
+            vec,
             warps,
-            os.environ.get("CUTE_TBE_BWD_MIN_WARPS_PER_SM"),
+            os.environ.get("CUTE_TBE_BWD_MIN_WARPS_PER_SM", default_wps),
             opt.sr,
         )
-        _compiled(
+        packed_opt = RowwiseAdagrad(stochastic_rounding=opt.sr, inplace=(G == 1))
+        _launch_raw(
             key,
             partial(
                 TbeBackwardPacked,
@@ -3575,9 +4836,37 @@ def tbe_backward_short_runs(
                 punroll,
                 weighted,
                 vbe,
-                optimizer=opt,
+                optimizer=packed_opt,
+                vec=vec,
+                min_wps=default_wps,
+                vbe_rank_mode=vbe_rank_mode,
             ),
-            args,
+            dev.index,
+            raw,
+            lambda: (
+                _ptr(dout),
+                _ptr(weights),
+                _ptr(momentum, 4),
+                i32(infos_sorted),
+                i32(sorted_linear_indices_run),
+                i32(cumulative_run_lengths),
+                i32(short_run_ids),
+                i32(num_short_runs),
+                _ptr(counter, 4),
+                _ptr(psw_t, 4),
+                _ptr(rofs_t, 8 if vbe else 4),
+                _ptr(bofs_t, 4),
+                _ptr(meta, 8),
+                Int32(T),
+                Int32(vbe_R),
+                Int32(total_D),
+                Int32(info_B_num_bits),
+                Int32(info_B_mask),
+                Float32(lr),
+                Float32(eps),
+                Int32(sr_seed),
+                Int32(pgrid),
+            ),
         )
         return
     unroll = int(os.environ.get("CUTE_TBE_BWD_UNROLL", unroll))
@@ -3789,6 +5078,9 @@ def tbe_long_run(
     warps=8,
     vbe_B_offsets=None,
     vbe_row_output_offsets=None,
+    vbe_brpf=None,
+    vbe_oofr=None,
+    per_sample_weights=None,
 ):
     """Long-run accumulation (TbeLongRunAccum) over Triton's chunk arrays,
     reading them through a (feature, first sample) order. Returns (perm,
@@ -3798,69 +5090,107 @@ def tbe_long_run(
     after the first call per dims tensor (_narrow_layout)."""
     dev = dout.device
     cap = seg_starts.numel()
-    sms = torch.cuda.get_device_properties(dev).multi_processor_count
+    sms = _sms(dev)
     i32 = lambda t: _ptr(t, t.element_size())  # noqa: E731
     vbe = vbe_B_offsets is not None
+    use_vbe_rank = vbe and vbe_brpf is not None and vbe_oofr is not None
+    vbe_T = int(vbe_brpf.shape[0]) if use_vbe_rank else 0
+    vbe_R = int(vbe_brpf.shape[1] - 1) if use_vbe_rank else 0
+    vbe_rank_mode = (1 if vbe_R == 1 else 2) if use_vbe_rank else 0
+    weighted = per_sample_weights is not None
+    if weighted:
+        assert per_sample_weights.dtype == torch.float32
     noff, src, pf = _narrow_layout(dims, out_offsets, total_D)
     if vbe:  # flat output: no columns to compact
         src = None
     key = torch.empty(cap, dtype=torch.int32, device=dev)
     # n_rest, queue, per-feature narrow long-run lookups
-    ctr = torch.zeros(2 + dims.numel(), dtype=torch.int32, device=dev)
-    # dout element offsets are shuffled as int32.
-    assert dout.numel() < 1 << 31, "dout too large for int32 offsets"
+    ctr = _zero_ctr(dev, 2 + dims.numel())
+    # 4-element-aligned dout row offsets shifted >> 2 fit in uint32 up to 2^34
+    # elements (68.7 GB fp32).
+    assert dout.numel() < (1 << 34), "dout too large for shifted uint32 offsets"
     op = partial(
-        TbeLongRunAccum, warps, int(os.environ.get("CUTE_TBE_LONG_UNROLL", 4)), vbe
+        TbeLongRunAccum,
+        warps,
+        int(os.environ.get("CUTE_TBE_LONG_UNROLL", 2)),
+        vbe,
+        weighted,
+        vbe_rank_mode,
     )
-    kargs = (
-        i32(infos_sorted),
-        i32(seg_starts),
-        i32(seg_ends),
-        i32(dims),
-        i32(noff),
-        i32(num),
-        _ptr(key, 4),
-        _ptr(ctr, 4),
-        _ptr(ctr[2:], 4),
-        Int32(cap),
-        Int32(info_B_num_bits),
-        Int32(min(-(-cap // 256), sms * 16)),
-    )
+    dev_idx = dev.index
+    ctr_p = ctr.data_ptr()
+    kgrid = min(-(-cap // 256), sms * 16)
     kk = ("long_keys", infos_sorted.dtype, seg_starts.dtype, dims.dtype, num.dtype)
-    _compiled(kk, lambda: op().keys, kargs)
+    _launch_raw(
+        kk,
+        lambda: op().keys,
+        dev_idx,
+        (
+            infos_sorted.data_ptr(),
+            seg_starts.data_ptr(),
+            seg_ends.data_ptr(),
+            dims.data_ptr(),
+            noff.data_ptr(),
+            num.data_ptr(),
+            key.data_ptr(),
+            ctr_p,
+            ctr_p + 8,
+            cap,
+            info_B_num_bits,
+            kgrid,
+        ),
+        lambda: (
+            i32(infos_sorted),
+            i32(seg_starts),
+            i32(seg_ends),
+            i32(dims),
+            i32(noff),
+            i32(num),
+            _ptr(key, 4),
+            _ptr(ctr, 4),
+            _ptr(ctr[2:], 4),
+            Int32(cap),
+            Int32(info_B_num_bits),
+            Int32(kgrid),
+        ),
+    )
     nar, B = dout, dout.numel() // total_D
     if src is not None:
         nar = torch.empty(B, 4 * src.numel(), dtype=dout.dtype, device=dev)
-        cargs = (_ptr(dout), _ptr(nar), _ptr(src, 4), _ptr(pf, 4))
-        cargs += (_ptr(ctr[2:], 4), Int32(total_D), Int32(src.numel()), Int32(B))
-        _compiled(("long_compact",), lambda: op().compact, cargs + (Int32(sms * 8),))
+        npieces = src.numel()
+        _launch_raw(
+            ("long_compact",),
+            lambda: op().compact,
+            dev_idx,
+            (
+                dout.data_ptr(),
+                nar.data_ptr(),
+                src.data_ptr(),
+                pf.data_ptr(),
+                ctr_p + 8,
+                total_D,
+                npieces,
+                B,
+                sms * 8,
+            ),
+            lambda: (
+                _ptr(dout),
+                _ptr(nar),
+                _ptr(src, 4),
+                _ptr(pf, 4),
+                _ptr(ctr[2:], 4),
+                Int32(total_D),
+                Int32(npieces),
+                Int32(B),
+                Int32(sms * 8),
+            ),
+        )
     perm = torch.argsort(key, stable=True)
-    args = (
-        _ptr(dout),
-        i32(infos_sorted),
-        _ptr(perm, 8),
-        i32(seg_starts),
-        i32(seg_ends),
-        i32(buf_ids),
-        _ptr(temp_grad_buffer, 4),
-        i32(dims),
-        i32(out_offsets),
-        _ptr(vbe_row_output_offsets if vbe else ctr, 8 if vbe else 4),
-        _ptr(vbe_B_offsets if vbe else ctr, 4),
-        i32(num),
-        _ptr(ctr, 4),
-        _ptr(ctr[1:], 4),
-        _ptr(nar),
-        i32(noff),
-        _ptr(ctr[2:], 4),
-        Int32(total_D),
-        Int32(0 if src is None else 4 * src.numel()),
-        Int32(B),
-        Int32(temp_grad_buffer.stride(0)),
-        Int32(info_B_num_bits),
-        Int32(info_B_mask),
-        Int32(sms * max(int(os.environ.get("CUTE_TBE_LONG_WPS", 32)) // warps, 1)),
-    )
+    rofs_t = vbe_oofr if use_vbe_rank else (vbe_row_output_offsets if vbe else ctr)
+    bofs_t = vbe_brpf if use_vbe_rank else (vbe_B_offsets if vbe else ctr)
+    psw_t = per_sample_weights if weighted else ctr
+    ncols = 0 if src is None else 4 * src.numel()
+    lgrid = sms * max(int(os.environ.get("CUTE_TBE_LONG_WPS", 48)) // warps, 1)
     key2 = (
         "long_accum",
         warps,
@@ -3872,8 +5202,72 @@ def tbe_long_run(
         num.dtype,
         os.environ.get("CUTE_TBE_LONG_UNROLL"),
         vbe,
+        vbe_rank_mode,
+        weighted,
     )
-    _compiled(key2, op, args)
+    _launch_raw(
+        key2,
+        op,
+        dev_idx,
+        (
+            dout.data_ptr(),
+            infos_sorted.data_ptr(),
+            perm.data_ptr(),
+            seg_starts.data_ptr(),
+            seg_ends.data_ptr(),
+            buf_ids.data_ptr(),
+            temp_grad_buffer.data_ptr(),
+            dims.data_ptr(),
+            out_offsets.data_ptr(),
+            rofs_t.data_ptr(),
+            bofs_t.data_ptr(),
+            psw_t.data_ptr(),
+            num.data_ptr(),
+            ctr_p,
+            ctr_p + 4,
+            nar.data_ptr(),
+            noff.data_ptr(),
+            ctr_p + 8,
+            total_D,
+            ncols,
+            B,
+            temp_grad_buffer.stride(0),
+            info_B_num_bits,
+            info_B_mask,
+            vbe_T,
+            vbe_R,
+            lgrid,
+        ),
+        lambda: (
+            _ptr(dout),
+            i32(infos_sorted),
+            _ptr(perm, 8),
+            i32(seg_starts),
+            i32(seg_ends),
+            i32(buf_ids),
+            _ptr(temp_grad_buffer, 4),
+            i32(dims),
+            i32(out_offsets),
+            _ptr(rofs_t, 8 if vbe else 4),
+            _ptr(bofs_t, 4),
+            _ptr(psw_t, 4),
+            i32(num),
+            _ptr(ctr, 4),
+            _ptr(ctr[1:], 4),
+            _ptr(nar),
+            i32(noff),
+            _ptr(ctr[2:], 4),
+            Int32(total_D),
+            Int32(ncols),
+            Int32(B),
+            Int32(temp_grad_buffer.stride(0)),
+            Int32(info_B_num_bits),
+            Int32(info_B_mask),
+            Int32(vbe_T),
+            Int32(vbe_R),
+            Int32(lgrid),
+        ),
+    )
     return perm, ctr[:1]
 
 
@@ -3899,7 +5293,7 @@ def tbe_long_run_apply(
 ):
     """TbeLongRunApply: Adagrad on the num_long_runs (device) long-run rows."""
     opt, sr_seed = _optimizer(weights, stochastic_rounding_seed)
-    sms = torch.cuda.get_device_properties(weights.device).multi_processor_count
+    sms = _sms(weights.device)
     i32 = lambda t: _ptr(t, t.element_size())  # noqa: E731
     tensors = (
         lin_run,
@@ -3912,20 +5306,38 @@ def tbe_long_run_apply(
         feature_table_map,
         hash_size_cumsum,
     )
-    args = (
-        _ptr(weights),
-        _ptr(temp_grad_buffer, 16),
-        *[i32(t) for t in tensors],
-        _ptr(momentum, 4),
-        i32(rows_cumsum),
-        Int32(temp_grad_buffer.stride(0)),
-        Int32(info_B_num_bits),
-        Float32(lr),
-        Float32(eps),
-        Int32(sr_seed),
-        Int32(sms * max(32 // warps, 1)),
-    )
+    agrid = sms * max(32 // warps, 1)
     key = ("long_apply", opt.sr, weights.dtype, warps)
     key += tuple(t.dtype for t in tensors) + (rows_cumsum.dtype,)
     op = partial(TbeLongRunApply, _TORCH_TO_CUTE[weights.dtype], warps, optimizer=opt)
-    _compiled(key, op, args)
+    _launch_raw(
+        key,
+        op,
+        weights.device.index,
+        (
+            weights.data_ptr(),
+            temp_grad_buffer.data_ptr(),
+            *[t.data_ptr() for t in tensors],
+            momentum.data_ptr(),
+            rows_cumsum.data_ptr(),
+            temp_grad_buffer.stride(0),
+            info_B_num_bits,
+            lr,
+            eps,
+            sr_seed,
+            agrid,
+        ),
+        lambda: (
+            _ptr(weights),
+            _ptr(temp_grad_buffer, 16),
+            *[i32(t) for t in tensors],
+            _ptr(momentum, 4),
+            i32(rows_cumsum),
+            Int32(temp_grad_buffer.stride(0)),
+            Int32(info_B_num_bits),
+            Float32(lr),
+            Float32(eps),
+            Int32(sr_seed),
+            Int32(agrid),
+        ),
+    )

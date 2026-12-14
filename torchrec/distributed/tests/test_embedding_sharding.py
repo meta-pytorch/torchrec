@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import hypothesis.strategies as st
 import torch
+import torch.distributed as dist
 
 try:
     from fbgemm_gpu.tbe.ssd import BackendType, EnrichmentPolicy, EnrichmentType
@@ -42,6 +43,7 @@ from torchrec.distributed.embedding import (
 from torchrec.distributed.embedding_lookup import (
     EmbeddingComputeKernel,
     GroupedEmbeddingsLookup,
+    GroupedPooledEmbeddingsLookup,
 )
 from torchrec.distributed.embedding_sharding import (
     _get_compute_kernel_type,
@@ -59,6 +61,7 @@ from torchrec.distributed.sharding.sequence_sharding import SequenceShardingCont
 from torchrec.distributed.types import ShardedTensorMetadata, ShardMetadata
 from torchrec.modules.embedding_configs import DataType, NoEvictionPolicy, PoolingType
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
+from torchrec.test_utils import init_process_group_single_rank
 
 WORLD_SIZE = 2
 
@@ -1062,3 +1065,77 @@ class EmbeddingCollectionAwaitableUseGatherSelectTest(unittest.TestCase):
             call.kwargs["use_gather_select"] for call in mock_construct.call_args_list
         ]
         self.assertEqual(selected, [True])
+
+
+def _single_table_config(index: int, device: torch.device) -> GroupedEmbeddingConfig:
+    rows, dim = 8, 4
+    metadata = ShardMetadata(
+        shard_offsets=[0, 0], shard_sizes=[rows, dim], placement=f"rank:0/{device}"
+    )
+    table = ShardedEmbeddingTable(
+        name=f"t{index}",
+        feature_names=[f"f{index}"],
+        embedding_names=[f"f{index}"],
+        data_type=DataType.FP32,
+        pooling=PoolingType.SUM,
+        compute_kernel=EmbeddingComputeKernel.FUSED,
+        embedding_dim=dim,
+        num_embeddings=rows,
+        local_rows=rows,
+        local_cols=dim,
+        local_metadata=metadata,
+        global_metadata=ShardedTensorMetadata(
+            shards_metadata=[metadata], size=torch.Size([rows, dim])
+        ),
+        fused_params={},
+    )
+    return GroupedEmbeddingConfig(
+        data_type=DataType.FP32,
+        pooling=PoolingType.SUM,
+        is_weighted=False,
+        has_feature_processor=False,
+        compute_kernel=EmbeddingComputeKernel.FUSED,
+        embedding_tables=[table],
+        fused_params={},
+    )
+
+
+class TestMultiTBEVariableBatchLookup(unittest.TestCase):
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "VBE across several TBEs needs CUDA for its pre-allocated output",
+    )
+    def test_merged_output_without_host_sync(self) -> None:
+        if not dist.is_initialized():
+            init_process_group_single_rank()
+            self.addCleanup(dist.destroy_process_group)
+        pg = dist.group.WORLD
+        assert pg is not None
+        device = torch.device("cuda:0")
+        lookup = GroupedPooledEmbeddingsLookup(
+            grouped_configs=[_single_table_config(i, device) for i in range(2)],
+            device=device,
+            pg=pg,
+        )
+        # Citrine C3: create test inputs directly on the lookup device.
+        kjt = KeyedJaggedTensor.from_lengths_sync(
+            keys=["f0", "f1"],
+            values=torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 1, 3], device=device),
+            lengths=torch.tensor([2, 1, 3, 2, 2], device=device),
+            stride_per_key_per_rank=[[2], [3]],
+        )
+        features_by_group = kjt.split(lookup._feature_splits)
+        expected = lookup._merge_variable_batch_embeddings(
+            lookup._forward(features_by_group), lookup._vbe_splits(features_by_group)
+        )
+
+        # Warm lazy metadata before checking the steady-state lookup.
+        lookup(kjt)
+        sync_debug_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            # Offset uploads must not wait for previously queued GPU work.
+            torch.cuda.set_sync_debug_mode("error")
+            actual = lookup(kjt)
+        finally:
+            torch.cuda.set_sync_debug_mode(sync_debug_mode)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

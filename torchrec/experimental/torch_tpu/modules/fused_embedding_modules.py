@@ -35,12 +35,13 @@ from torchrec.experimental.torch_tpu.modules.embedding_configs import (
     StackedSparseCoreEmbeddingConfig,
 )
 from torchrec.modules import embedding_configs
-from torchrec.optim import fused, keyed, rowwise_adagrad
+from torchrec.optim import fused, keyed, optimizers, rowwise_adagrad
 from torchrec.sparse import jagged_tensor
 
 KeyedOptimizer = keyed.KeyedOptimizer
 FusedOptimizer = fused.FusedOptimizer
 FusedOptimizerModule = fused.FusedOptimizerModule
+PartialRowWiseAdam = optimizers.PartialRowWiseAdam
 RowWiseAdagrad = rowwise_adagrad.RowWiseAdagrad
 
 KeyedSparseCorePreprocessedInput = input_preprocessing.KeyedSparseCorePreprocessedInput
@@ -50,6 +51,7 @@ JaggedTensor = jagged_tensor.JaggedTensor
 EmbeddingBagConfig = embedding_configs.EmbeddingBagConfig
 
 _ADAGRAD_OPTIMIZERS = (torch.optim.Adagrad, RowWiseAdagrad)
+_ADAM_OPTIMIZERS = (torch.optim.Adam, PartialRowWiseAdam)
 
 _DISPATCH_TABLE = {
     None: custom_ops.sparse_dense_matmul_sgd_fwd,
@@ -57,6 +59,7 @@ _DISPATCH_TABLE = {
     torch.optim.Adagrad: custom_ops.sparse_dense_matmul_adagrad_fwd,
     RowWiseAdagrad: custom_ops.sparse_dense_matmul_adagrad_fwd,
     torch.optim.Adam: custom_ops.sparse_dense_matmul_adam_fwd,
+    PartialRowWiseAdam: custom_ops.sparse_dense_matmul_adam_fwd,
 }
 
 _DISPATCH_TABLE_BWD = {
@@ -64,6 +67,7 @@ _DISPATCH_TABLE_BWD = {
     torch.optim.Adagrad: custom_ops.sparse_dense_matmul_adagrad_bwd,
     RowWiseAdagrad: custom_ops.sparse_dense_matmul_adagrad_bwd,
     torch.optim.Adam: custom_ops.sparse_dense_matmul_adam_bwd,
+    PartialRowWiseAdam: custom_ops.sparse_dense_matmul_adam_bwd,
 }
 
 
@@ -157,11 +161,12 @@ def run_sparse_dense_matmul(
       batch_size: Device batch size.
       max_ids_per_partition: Static partition size for IDs.
       max_unique_ids_per_partition: Static partition size for unique IDs.
-      optimizer_type: Optimizer class (SGD, Adagrad, RowWiseAdagrad, Adam).
+      optimizer_type: Optimizer class (SGD, Adagrad, RowWiseAdagrad, Adam,
+        PartialRowWiseAdam).
       table_name: Name of the table / stack for debugging and custom op naming.
       accumulator: Optional Adagrad / RowWiseAdagrad accumulator tensor.
-      momentum: Optional Adam momentum tensor.
-      velocity: Optional Adam velocity tensor.
+      momentum: Optional Adam / PartialRowWiseAdam momentum tensor.
+      velocity: Optional Adam / PartialRowWiseAdam velocity tensor.
       epsilon: Numerical stability constant for Adagrad / Adam.
       beta1: Adam exponential decay rate for first moment estimates.
       beta2: Adam exponential decay rate for second moment estimates.
@@ -177,7 +182,8 @@ def run_sparse_dense_matmul(
     if optimizer_type not in _DISPATCH_TABLE:
         raise ValueError(
             f"Unsupported optimizer: {optimizer_type}. Only 'sgd', 'adagrad',"
-            " 'rowwise_adagrad', and 'adam' are supported."
+            " 'rowwise_adagrad', 'adam', and 'partial_rowwise_adam' are"
+            " supported."
         )
     op = _DISPATCH_TABLE[optimizer_type]
     if optimizer_type is None or optimizer_type == torch.optim.SGD:
@@ -216,7 +222,7 @@ def run_sparse_dense_matmul(
             table_name,
             enable_minibatching,
         )
-    elif optimizer_type == torch.optim.Adam:
+    elif optimizer_type in _ADAM_OPTIMIZERS:
         if momentum is None:
             raise ValueError("momentum must be provided for Adam")
         if velocity is None:
@@ -266,7 +272,8 @@ def run_sparse_dense_matmul_bwd(
     if optimizer_type not in _DISPATCH_TABLE_BWD:
         raise ValueError(
             f"Unsupported optimizer: {optimizer_type}. Only 'sgd', 'adagrad',"
-            " 'rowwise_adagrad', and 'adam' are supported."
+            " 'rowwise_adagrad', 'adam', and 'partial_rowwise_adam' are"
+            " supported."
         )
     op = _DISPATCH_TABLE_BWD[optimizer_type]
     if optimizer_type == torch.optim.SGD:
@@ -303,7 +310,7 @@ def run_sparse_dense_matmul_bwd(
             table_name,
             enable_minibatching,
         )
-    elif optimizer_type == torch.optim.Adam:
+    elif optimizer_type in _ADAM_OPTIMIZERS:
         if momentum is None:
             raise ValueError("momentum must be provided for Adam")
         if velocity is None:
@@ -569,10 +576,26 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                     self.accumulators[stack_config.stack_name] = nn.Parameter(
                         accumulator
                     )
-            elif self._optimizer_type == torch.optim.Adam:
+            elif self._optimizer_type in _ADAM_OPTIMIZERS:
+                if self._optimizer_type == PartialRowWiseAdam:
+                    for config in stack_config.tables:
+                        if config.embedding_dim != stack_config.stack_embedding_dim:
+                            raise ValueError(
+                                "PartialRowWiseAdam requires table embedding_dim"
+                                f" ({config.embedding_dim}) for table '{config.name}'"
+                                " to equal stack_embedding_dim"
+                                f" ({stack_config.stack_embedding_dim}) for stack"
+                                f" '{stack_config.stack_name}'; width padding dilutes"
+                                " the row-wise mean squared gradient."
+                            )
                 momentum = torch.zeros(stack_shape, dtype=torch.float32)
                 momentum = utils.to_device_in_sparsecore_layout(momentum, self._device)
-                velocity = torch.zeros(stack_shape, dtype=torch.float32)
+                vel_shape = (
+                    (stack_shape[0],)
+                    if self._optimizer_type == PartialRowWiseAdam
+                    else stack_shape
+                )
+                velocity = torch.zeros(vel_shape, dtype=torch.float32)
                 velocity = utils.to_device_in_sparsecore_layout(velocity, self._device)
                 if self._device_mesh is not None:
                     sharded_momentum = dt.DTensor.from_local(
@@ -597,7 +620,8 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
             else:
                 raise ValueError(
                     f"Unsupported optimizer: {self._optimizer_type}. Only 'sgd',"
-                    " 'adagrad', 'rowwise_adagrad', and 'adam' are supported."
+                    " 'adagrad', 'rowwise_adagrad', 'adam', and"
+                    " 'partial_rowwise_adam' are supported."
                 )
 
         # Synchronize TPU devices to ensure all tables are initialized
@@ -1085,7 +1109,7 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                 self._update_param_state(
                     self.accumulators, stack_name, accumulator, new_accumulator
                 )
-            elif self._optimizer_type == torch.optim.Adam:
+            elif self._optimizer_type in _ADAM_OPTIMIZERS:
                 if local_momentum is None or local_velocity is None:
                     raise RuntimeError(
                         f"local_momentum or local_velocity for stack {stack_name} is"
@@ -1094,6 +1118,9 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                 eps = self._optimizer_kwargs.get("eps", 1e-10)
                 b1 = self._optimizer_kwargs.get("beta1", 0.9)
                 b2 = self._optimizer_kwargs.get("beta2", 0.999)
+                opt_prefix = (
+                    "partial_rowwise_adam" if local_velocity.ndim == 1 else "adam"
+                )
                 new_table, new_momentum, new_velocity = (
                     torch.tpu.ops.sparse_dense_matmul_grad_with_adam(
                         table_inputs.row_pointers,
@@ -1111,7 +1138,7 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                         device_batch_size=total_batch_size,
                         max_ids_per_partition=max_ids,
                         max_unique_ids_per_partition=max_unique_ids,
-                        computation_name=f"adam_{stack_name}",
+                        computation_name=f"{opt_prefix}_{stack_name}",
                         enable_minibatching=table_inputs.enable_minibatching,
                     )
                 )

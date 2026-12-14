@@ -12,12 +12,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import torch
-import torch.distributed as dist
 from torchrec.distributed.maglev.input_dist import (
     _flatten_kjt_metadata,
     flatten_to_tensors,
-    input_data_dist,
-    input_size_dist,
     InputDistDriver,
     prepare_input_buffers,
     split_dense_inputs,
@@ -303,171 +300,140 @@ class InputDistDriverTakeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be positive"):
             driver.take(lambda: next(sends), 0)
 
-
-_DENSE_DIM = 4
-_NUM_FEATURES = 2
-
-
-@dataclass
-class _Batch:
-    dense: torch.Tensor
-    features: KeyedJaggedTensor
-    label: torch.Tensor
-    extras: List[torch.Tensor]
-    meta: Dict[str, torch.Tensor]
-    ids: torch.Tensor  # int32: a third dtype bucket, with a trailing dim
-    tag: str  # non-tensor leaf: must come from the example
-
-
-def _make_kjt(src: int, dst: int, batch_size: int) -> KeyedJaggedTensor:
-    g = torch.Generator().manual_seed(1009 * src + dst + 1)
-    lengths = torch.randint(
-        0, 3, (_NUM_FEATURES * batch_size,), generator=g, dtype=torch.int64
-    )
-    values = torch.randint(
-        0, 100, (int(lengths.sum()),), generator=g, dtype=torch.int64
-    )
-    return KeyedJaggedTensor(keys=["f1", "f2"], values=values, lengths=lengths)
-
-
-def _make_carrier(src: int, dst: int) -> _Batch:
-    """Deterministic carrier rank ``src`` sends to rank ``dst``.
-
-    Content and batch size are pure functions of ``(src, dst)`` so any rank can
-    reconstruct the expected value. Batch size varies with both to exercise the
-    per-item / per-slot variable dim-0 sizing; ``extras`` mixes two different
-    dim-0 sizes on purpose. Dtypes span three buckets -- float32 (``dense`` /
-    ``label`` / ``extras`` / ``meta``), int64 (the KJT), and int32 (``ids``) -- so
-    ``input_data_dist``'s dtype bucketing runs three fused all-to-alls.
-    """
-    batch_size = 1 + src + dst
-    dense = torch.full((batch_size, _DENSE_DIM), float(10 * src + dst))
-    label = torch.arange(batch_size, dtype=torch.float32) + src
-    extras = [
-        torch.full((batch_size,), float(src)),
-        torch.full((batch_size + 1,), float(dst)),
-    ]
-    meta = {"m": torch.full((batch_size, 2), float(src - dst))}
-    ids = (torch.arange(batch_size * 3, dtype=torch.int32) + (10 * src + dst)).reshape(
-        batch_size, 3
-    )
-    return _Batch(
-        dense=dense,
-        features=_make_kjt(src, dst, batch_size),
-        label=label,
-        extras=extras,
-        meta=meta,
-        ids=ids,
-        tag="batch",
-    )
-
-
-class InputDistInProcessTest(unittest.TestCase):
-    """Single-rank coverage for size exchange and CUDA data distribution."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        dist.init_process_group(
-            backend="gloo", rank=0, world_size=1, store=dist.HashStore()
+    def _ahead_driver(self) -> Tuple[InputDistDriver[str], MagicMock]:
+        """A driver whose round steps are recorded: a round's sizes are a mock
+        named after its first carrier, and its data yields its send set."""
+        driver: InputDistDriver[str] = InputDistDriver(
+            MagicMock(), MagicMock(), self_index=0
         )
+        driver._device = torch.device("cuda")
+        driver._memcpy_stream = MagicMock()
+        driver._pp_data_dist_stream = MagicMock()
+        driver._round_size = 2
+        steps = MagicMock()
 
-    def tearDown(self) -> None:
-        dist.destroy_process_group()
-        super().tearDown()
+        def sizes(send: List[str], *_args: Any) -> Tuple[MagicMock, List[Any]]:
+            steps.sizes(send[0])
+            return MagicMock(wait=MagicMock(return_value=([], []))), []
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
-    def test_input_size_dist_copies_into_fused_gpu_buffers(self) -> None:
-        pg = dist.group.WORLD
-        assert pg is not None
-        device = torch.device("cuda")
-        memcpy_stream = torch.cuda.Stream(device=device)
-        send = [_make_carrier(src=0, dst=0)]
-        example = _make_carrier(src=0, dst=0)
-        source_tensors = flatten_to_tensors(send[0])
+        def copy(flat: List[str], *_args: Any) -> Tuple[Any, ...]:
+            steps.copy(flat[0])
+            return flat, [], [], None
 
-        (
-            in_bufs,
-            in_splits_by_bucket,
-            size_awaitable,
-            example_flat,
-            bucket_dtypes,
-            copy_done_event,
-        ) = input_size_dist(send, example, pg, device, memcpy_stream)
-        recv_sizes, recv_kjt_metadata = size_awaitable.wait()
-        copy_done_event.synchronize()
+        def data(in_bufs: List[str], *_args: Any) -> MagicMock:
+            steps.data(in_bufs[0])
+            return MagicMock(wait=MagicMock(return_value=list(in_bufs)))
 
-        self.assertEqual(recv_sizes[0], [tensor.shape[0] for tensor in source_tensors])
+        module = "torchrec.distributed.maglev.input_dist"
+        for target, side_effect in [
+            ("_flatten_send", lambda send, _pg: send),
+            ("start_input_size_exchange", sizes),
+            ("copy_inputs_to_device", copy),
+            ("input_data_dist", data),
+        ]:
+            patcher = patch(f"{module}.{target}", side_effect=side_effect)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return driver, steps
+
+    @staticmethod
+    def _steps(steps: MagicMock) -> List[Tuple[str, str]]:
+        names = [(name, args[0]) for name, args, _kwargs in steps.mock_calls]
+        steps.reset_mock()
+        return names
+
+    def test_prepare_stages_the_next_take_and_opens_the_one_after(self) -> None:
+        driver, steps = self._ahead_driver()
+        sends = iter([["a0", "a1"], ["b0", "b1"], ["c0", "c1"]])
+
+        driver.prepare(lambda: next(sends), 2)
         self.assertEqual(
-            recv_kjt_metadata[0],
+            self._steps(steps), [("sizes", "a0"), ("copy", "a0"), ("sizes", "b0")]
+        )
+        driver.launch()
+        self.assertEqual(self._steps(steps), [("data", "a0")])
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["a0", "a1"])
+        self.assertEqual(self._steps(steps), [])
+        driver.prepare(lambda: next(sends), 2)
+        self.assertEqual(self._steps(steps), [("copy", "b0"), ("sizes", "c0")])
+        driver.launch()
+        self.assertEqual(self._steps(steps), [("data", "b0")])
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["b0", "b1"])
+
+    def test_take_drains_open_rounds_in_order_before_a_new_round(self) -> None:
+        driver, steps = self._ahead_driver()
+        sends = iter([["a0", "a1"], ["b0", "b1"]])
+        driver.prepare(lambda: next(sends), 2)
+        steps.reset_mock()
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["a0", "a1"])
+        self.assertEqual(self._steps(steps), [("data", "a0")])
+        self.assertEqual(driver.take(lambda: next(sends), 2), ["b0", "b1"])
+        self.assertEqual(self._steps(steps), [("copy", "b0"), ("data", "b0")])
+        with patch.object(
+            driver,
+            "exchange",
+            return_value=MagicMock(wait=MagicMock(return_value=["c0", "c1"])),
+        ) as exchange:
+            self.assertEqual(driver.take(lambda: ["c0", "c1"], 2), ["c0", "c1"])
+        exchange.assert_called_once_with(["c0", "c1"])
+
+    def test_prepare_counts_carriers_not_calls(self) -> None:
+        driver, steps = self._ahead_driver()
+        sends = iter([["a0", "a1"], ["b0", "b1"]])
+        rounds: List[List[str]] = []
+        for _ in range(3):
+            driver.prepare(lambda: next(sends), 1)
+            driver.launch()
+            rounds.append(driver.take(lambda: next(sends), 1))
+        self.assertEqual(rounds, [["a0"], ["a1"], ["b0"]])
+        self.assertEqual(
+            self._steps(steps),
             [
-                *send[0].features.stride_per_key(),
-                *send[0].features.length_per_key(),
+                ("sizes", "a0"),
+                ("copy", "a0"),
+                ("data", "a0"),
+                ("sizes", "b0"),
+                ("copy", "b0"),
+                ("data", "b0"),
             ],
         )
-        self.assertEqual(len(example_flat), len(source_tensors))
-        expected_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = {}
-        for tensor in source_tensors:
-            expected_by_dtype.setdefault(tensor.dtype, []).append(tensor.reshape(-1))
-        self.assertEqual(len(in_bufs), len(expected_by_dtype))
-        self.assertCountEqual(bucket_dtypes, expected_by_dtype)
-        for in_buf, in_splits, parts in zip(
-            in_bufs,
-            in_splits_by_bucket,
-            [expected_by_dtype[dtype] for dtype in bucket_dtypes],
-        ):
-            self.assertEqual(in_buf.device.type, "cuda")
-            self.assertEqual(in_splits, [sum(part.numel() for part in parts)])
-            torch.testing.assert_close(in_buf.cpu(), torch.cat(parts))
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            driver.prepare(lambda: next(sends), 0)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
-    @patch("torchrec.distributed.maglev.input_dist.dist.all_to_all_single")
-    def test_input_data_dist_uses_pp_stream(self, all_to_all_single: Any) -> None:
-        pg = dist.group.WORLD
-        assert pg is not None
-        device = torch.device("cuda")
-        pp_data_dist_stream = torch.cuda.Stream(device=device)
-        source = _make_carrier(src=0, dst=0)
-        source_tensors = flatten_to_tensors(source)
-        tensors_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = {}
-        for tensor in source_tensors:
-            tensors_by_dtype.setdefault(tensor.dtype, []).append(tensor.reshape(-1))
-        in_bufs = [torch.cat(parts).to(device) for parts in tensors_by_dtype.values()]
-        in_splits_by_bucket = [[in_buf.numel()] for in_buf in in_bufs]
-        recv_sizes = [[tensor.shape[0] for tensor in source_tensors]]
+    def test_opens_needed_counts_the_sends_prepare_reads(self) -> None:
+        for n in (1, 2, 3, 4):
+            driver, _steps = self._ahead_driver()
+            reads = 0
 
-        copy_done_event = torch.cuda.Event()
-        copy_done_event.record(torch.cuda.current_stream(device))
+            def next_send() -> List[str]:
+                nonlocal reads
+                reads += 1
+                return [f"r{reads}a", f"r{reads}b"]
 
-        def _all_to_all(
-            out_buf: torch.Tensor,
-            in_buf: torch.Tensor,
-            out_splits: List[int],
-            in_splits: List[int],
-            group: dist.ProcessGroup,
-            async_op: bool,
-        ) -> None:
-            self.assertFalse(async_op)
-            self.assertEqual(torch.cuda.current_stream(device), pp_data_dist_stream)
-            self.assertEqual(out_splits, in_splits)
-            out_buf.copy_(in_buf)
+            for _ in range(4):
+                expected = driver.opens_needed(n)
+                before = reads
+                driver.prepare(next_send, n)
+                self.assertEqual(reads - before, expected)
+                driver.launch()
+                driver.take(next_send, n)
 
-        all_to_all_single.side_effect = _all_to_all
-
-        (received,) = input_data_dist(
-            in_bufs,
-            in_splits_by_bucket,
-            recv_sizes,
-            source,
-            source_tensors,
-            list(tensors_by_dtype),
-            pg,
-            pp_data_dist_stream=pp_data_dist_stream,
-            copy_done_event=copy_done_event,
-        ).wait()
-
-        for expected, actual in zip(source_tensors, flatten_to_tensors(received)):
-            torch.testing.assert_close(actual.cpu(), expected)
-        self.assertEqual(
-            received.features.length_per_key_or_none(),
-            source.features.length_per_key(),
+    def test_prepare_opens_nothing_before_a_round_sizes_new_ones(self) -> None:
+        driver: InputDistDriver[str] = InputDistDriver(
+            MagicMock(), MagicMock(), self_index=0
         )
+        next_send = MagicMock()
+
+        driver.prepare(next_send, 1)
+        driver.launch()
+
+        self.assertEqual(driver.opens_needed(1), 0)
+        next_send.assert_not_called()
+
+    def test_a_round_is_launched_only_once_staged(self) -> None:
+        driver, _steps = self._ahead_driver()
+        round_ = driver.open_round(["a0", "a1"])
+        with self.assertRaisesRegex(ValueError, "before it is staged"):
+            driver.launch_round(round_)
+        driver.stage_round(round_)
+        self.assertIs(driver.launch_round(round_), driver.launch_round(round_))

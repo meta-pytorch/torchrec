@@ -103,15 +103,18 @@ with PackageExporter(io.BytesIO()) as exporter:
         self.assertGreater(actual.max().item(), torch.iinfo(torch.int32).max)
 
 
+def tpu_is_available() -> bool:
+    try:
+        import torch_tpu  # pyrefly: ignore[missing-import]  # noqa: F401
+    except ImportError:
+        return False
+    return torch.accelerator.is_available()
+
+
+@unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
 class VbeMetadataTpuTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        try:
-            import torch_tpu  # pyrefly: ignore[missing-import]  # noqa: F401
-        except ImportError:
-            raise unittest.SkipTest("requires an attached TPU")
-        if not torch.accelerator.is_available():
-            raise unittest.SkipTest("requires an attached TPU")
         from torchrec.experimental.torch_tpu.pallas import impl
 
         cls.impl = impl

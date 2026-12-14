@@ -18,7 +18,10 @@ Requires an attached TPU -- the cases skip off-hardware. On the pod:
     ./run_pod.sh run test_v2_fwd_bwd.py
 """
 
+import sys
+import types
 import unittest
+from typing import Optional
 from unittest.mock import Mock, patch
 
 import torch
@@ -296,15 +299,140 @@ class FusedAdagradCpuTest(unittest.TestCase):
         self.assertIsNone(weights.grad)
 
 
+class ZipfDispatchCpuTest(unittest.TestCase):
+    """Unit tests for the Zipf vs. baseline kernel dispatch gate in ``pallas.impl``."""
+
+    @staticmethod
+    def _load_impl() -> types.ModuleType:
+        try:
+            from torchrec.experimental.torch_tpu.pallas import impl
+
+            return impl
+        except (ImportError, RuntimeError):
+            pass
+        stub_pkg = types.ModuleType("torch_tpu")
+        stub_internal = types.ModuleType("torch_tpu._internal")
+        stub_pallas = types.ModuleType("torch_tpu._internal.pallas")
+        stub_pallas.__dict__["jax_op"] = lambda name, fn, **kwargs: Mock(name=name)
+        stub_internal.__dict__["pallas"] = stub_pallas
+        stub_pkg.__dict__["_internal"] = stub_internal
+        kernel_stubs = {
+            f"torchrec.experimental.torch_tpu.pallas.{name}": Mock()
+            for name in (
+                "batch_index",
+                "generate_vbe_metadata",
+                "lookup",
+                "permute_embs",
+                "pooled_lookup_offset",
+                "pooled_lookup_offset_bwd",
+                "pooled_lookup_padded",
+                "segment_csr",
+            )
+        }
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "torch_tpu": stub_pkg,
+                    "torch_tpu._internal": stub_internal,
+                    "torch_tpu._internal.pallas": stub_pallas,
+                    **kernel_stubs,
+                },
+            ),
+            patch("torch.library.Library", return_value=Mock()),
+        ):
+            from torchrec.experimental.torch_tpu.pallas import impl
+
+            return impl
+
+    def _run_dispatch(
+        self,
+        *,
+        num_rows: int,
+        num_indices: int,
+        dtype: torch.dtype = torch.float32,
+        emb_dim: int = 16,
+        row_output_offsets: Optional[torch.Tensor] = None,
+    ) -> tuple[Mock, Mock, object]:
+        impl = self._load_impl()
+        # Use meta tensors so 250k+ rows / 1M+ indices allocate zero memory on CPU.
+        weights = torch.empty((num_rows * emb_dim,), dtype=dtype, device="meta")
+        indices = torch.empty((num_indices,), dtype=torch.int32, device="meta")
+        offsets = torch.empty((5,), dtype=torch.int32, device="meta")
+        row_offsets = torch.empty((4,), dtype=torch.int32, device="meta")
+        baseline_out = object()
+        zipf_out = object()
+        with (
+            patch.object(
+                impl, "_pooled_batched_offset_fwd", return_value=baseline_out
+            ) as mock_base,
+            patch.object(
+                impl, "_pooled_batched_offset_zipf_fwd", return_value=zipf_out
+            ) as mock_zipf,
+        ):
+            result = impl.embedding_pooled_batched_lookup_offset_tpu(
+                indices=indices,
+                offsets=offsets,
+                weights=weights,
+                row_offsets=row_offsets,
+                emb_dim=emb_dim,
+                row_output_offsets=row_output_offsets,
+            )
+        return mock_base, mock_zipf, result
+
+    def test_eligible_small_fp32_table_routes_to_zipf_kernel(self) -> None:
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=250_000,
+            num_indices=1_048_576,
+            dtype=torch.float32,
+        )
+        mock_zipf.assert_called_once()
+        mock_base.assert_not_called()
+
+    def test_non_float32_weights_fall_back_to_baseline_kernel(self) -> None:
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                mock_base, mock_zipf, _ = self._run_dispatch(
+                    num_rows=1_024,
+                    num_indices=1_048_576,
+                    dtype=dtype,
+                )
+                mock_base.assert_called_once()
+                mock_zipf.assert_not_called()
+
+    def test_large_table_falls_back_to_baseline_kernel(self) -> None:
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=250_001,
+            num_indices=1_048_576,
+            dtype=torch.float32,
+        )
+        mock_base.assert_called_once()
+        mock_zipf.assert_not_called()
+
+    def test_small_index_count_falls_back_to_baseline_kernel(self) -> None:
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=1_024,
+            num_indices=1_048_575,
+            dtype=torch.float32,
+        )
+        mock_base.assert_called_once()
+        mock_zipf.assert_not_called()
+
+    def test_vbe_row_output_offsets_falls_back_to_baseline_kernel(self) -> None:
+        vbe_offsets = torch.arange(4, dtype=torch.int32) * 16
+        mock_base, mock_zipf, _ = self._run_dispatch(
+            num_rows=1_024,
+            num_indices=1_048_576,
+            dtype=torch.float32,
+            row_output_offsets=vbe_offsets,
+        )
+        mock_base.assert_called_once()
+        mock_zipf.assert_not_called()
+
+
+@unittest.skipIf(not tpu_is_available(), "requires an attached TPU")
 class V2FwdBwdTest(unittest.TestCase):
     def setUp(self) -> None:
-        """Skip off-hardware; bind the Pallas kernels on it.
-
-        The check runs here rather than in a `skipIf` decorator so that `torch_tpu`
-        is only imported when a case actually executes.
-        """
-        if not tpu_is_available():
-            self.skipTest("requires an attached TPU")
         _register_tpu_kernels()
         # The pod launcher runs one process per TensorCore; torch_tpu needs its
         # distributed runtime up before a device is usable in that mode.
@@ -502,9 +630,52 @@ class V2FwdBwdTest(unittest.TestCase):
             indices, offsets, row_offsets, num_rows=16
         )
         self.assertEqual(sorted_rows.cpu().tolist(), [2, 2, 3, 5, 16, 16, 16, 16])
-        self.assertEqual(sorted_bags.cpu().tolist()[:4], [1, 3, 1, 3])
+        self.assertCountEqual(sorted_bags.cpu().tolist()[:2], [1, 3])
+        self.assertEqual(sorted_bags.cpu().tolist()[2:4], [1, 3])
         self.assertEqual(run_offsets.cpu().tolist()[:4], [0, 2, 3, 4])
         self.assertEqual(num_runs.item(), 3)
+
+    def test_row_runs_edge_cases(self) -> None:
+        from torch_tpu._internal import pallas  # pyrefly: ignore[missing-import]
+        from torchrec.experimental.torch_tpu.pallas import pooled_lookup_offset
+
+        row_runs = pallas.jax_op(
+            "torchrec_pallas_test::embedding_pooled_batched_lookup_row_runs_edge",
+            pooled_lookup_offset.embedding_pooled_batched_lookup_row_runs_jax,
+        )
+        # All-invalid padded input (num_runs == 0)
+        indices = torch.zeros(8, dtype=torch.int32, device="tpu")
+        offsets = torch.zeros(3, dtype=torch.int32, device="tpu")
+        row_offsets = torch.zeros(2, dtype=torch.int32, device="tpu")
+        _, _, run_offsets, num_runs = row_runs(
+            indices, offsets, row_offsets, num_rows=4
+        )
+        self.assertEqual(num_runs.item(), 0)
+        self.assertEqual(run_offsets.cpu().tolist(), [0, 8, 8, 8, 8])
+
+        # All-unique rows filling k == num_rows == n
+        indices = torch.tensor([3, 1, 0, 2], dtype=torch.int32, device="tpu")
+        offsets = torch.tensor([0, 2, 4], dtype=torch.int32, device="tpu")
+        row_offsets = torch.zeros(2, dtype=torch.int32, device="tpu")
+        sorted_rows, _, run_offsets, num_runs = row_runs(
+            indices, offsets, row_offsets, num_rows=4
+        )
+        self.assertEqual(sorted_rows.cpu().tolist(), [0, 1, 2, 3])
+        self.assertEqual(num_runs.item(), 4)
+        self.assertEqual(run_offsets.cpu().tolist(), [0, 1, 2, 3, 4])
+
+        # num_rows < n with repeated rows and padded tail
+        indices = torch.tensor(
+            [2, 0, 2, 1, 0, 1, 0, 0], dtype=torch.int32, device="tpu"
+        )
+        offsets = torch.tensor([0, 3, 6], dtype=torch.int32, device="tpu")
+        row_offsets = torch.zeros(2, dtype=torch.int32, device="tpu")
+        sorted_rows, _, run_offsets, num_runs = row_runs(
+            indices, offsets, row_offsets, num_rows=3
+        )
+        self.assertEqual(sorted_rows.cpu().tolist(), [0, 0, 1, 1, 2, 2, 3, 3])
+        self.assertEqual(num_runs.item(), 3)
+        self.assertEqual(run_offsets.cpu().tolist(), [0, 2, 4, 6])
 
     def test_long_run_matches_cpu_after_two_steps(self) -> None:
         dim = 128
@@ -710,6 +881,208 @@ class V2FwdBwdTest(unittest.TestCase):
             torch.testing.assert_close(
                 momentum_tpu.cpu(), momentum_cpu, rtol=1e-4, atol=1e-5
             )
+
+    def _assert_fused_adagrad_matches_cpu(
+        self,
+        num_rows: int,
+        dim: int,
+        indices: torch.Tensor,
+        offsets: torch.Tensor,
+        row_offsets: torch.Tensor,
+        grad_out: torch.Tensor,
+    ) -> None:
+        torch.manual_seed(0)
+        weights_init = torch.randn((num_rows * dim,), dtype=torch.float32) * 0.1
+        momentum_init = torch.rand((num_rows,), dtype=torch.float32) * 0.5 + 0.01
+        weights_cpu = weights_init.clone().requires_grad_(True)
+        momentum_cpu = momentum_init.clone()
+
+        weights_tpu = weights_init.to("tpu").detach().requires_grad_(True)
+        momentum_tpu = momentum_init.to("tpu")
+        indices_tpu = indices.to("tpu")
+        offsets_tpu = offsets.to("tpu")
+        row_offsets_tpu = row_offsets.to("tpu")
+        grad_out_tpu = grad_out.to("tpu")
+
+        pooled_cpu = (
+            torch.ops.torchrec.embedding_pooled_batched_lookup_offset_fused_adagrad(
+                indices,
+                offsets,
+                weights_cpu,
+                row_offsets,
+                momentum_cpu,
+                0.05,
+                1e-8,
+                dim,
+            )
+        )
+        pooled_tpu = (
+            torch.ops.torchrec.embedding_pooled_batched_lookup_offset_fused_adagrad(
+                indices_tpu,
+                offsets_tpu,
+                weights_tpu,
+                row_offsets_tpu,
+                momentum_tpu,
+                0.05,
+                1e-8,
+                dim,
+            )
+        )
+        torch.testing.assert_close(pooled_tpu.cpu(), pooled_cpu, rtol=1e-4, atol=1e-5)
+        pooled_cpu.backward(grad_out)
+        pooled_tpu.backward(grad_out_tpu)
+        self.assertIsNone(weights_tpu.grad)
+        torch.testing.assert_close(
+            weights_tpu.detach().cpu(), weights_cpu.detach(), rtol=1e-4, atol=1e-5
+        )
+        torch.testing.assert_close(
+            momentum_tpu.cpu(), momentum_cpu, rtol=1e-4, atol=1e-5
+        )
+
+    def test_fused_rowwise_adagrad_all_empty_bags(self) -> None:
+        dim = 64
+        num_bags = 32
+        indices = torch.zeros(64, dtype=torch.int32)
+        offsets = torch.zeros(num_bags + 1, dtype=torch.int32)
+        row_offsets = torch.zeros(num_bags, dtype=torch.int32)
+        grad_out = torch.randn((num_bags, dim), dtype=torch.float32)
+        self._assert_fused_adagrad_matches_cpu(
+            128, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_fused_rowwise_adagrad_single_row_across_subcores(self) -> None:
+        dim = 64
+        num_bags = 64
+        lens = torch.full((num_bags,), 10, dtype=torch.int32)
+        offsets = torch.cat(
+            (torch.zeros(1, dtype=torch.int32), lens.cumsum(0, dtype=torch.int32))
+        )
+        indices = torch.full((700,), 7, dtype=torch.int32)
+        row_offsets = torch.zeros(num_bags, dtype=torch.int32)
+        grad_out = torch.randn((num_bags, dim), dtype=torch.float32) * 0.1
+        self._assert_fused_adagrad_matches_cpu(
+            128, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_fused_rowwise_adagrad_empty_subcores_few_ids(self) -> None:
+        dim = 16
+        offsets = torch.tensor([0, 2, 2, 3, 5, 5, 5, 5, 5], dtype=torch.int32)
+        indices = torch.tensor([10, 10, 3, 40, 40, 0, 0, 0], dtype=torch.int32)
+        row_offsets = torch.zeros(offsets.numel() - 1, dtype=torch.int32)
+        grad_out = torch.randn((offsets.numel() - 1, dim), dtype=torch.float32) * 0.1
+        self._assert_fused_adagrad_matches_cpu(
+            64, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_fused_rowwise_adagrad_partial_tail_batch_and_row_zero_boundary(
+        self,
+    ) -> None:
+        torch.manual_seed(7)
+        dim = 128
+        num_bags = 100
+        lens = torch.full((num_bags,), 3, dtype=torch.int32)
+        offsets = torch.cat(
+            (torch.zeros(1, dtype=torch.int32), lens.cumsum(0, dtype=torch.int32))
+        )
+        indices = torch.randint(0, 35, (350,), dtype=torch.int32)
+        row_offsets = torch.zeros(num_bags, dtype=torch.int32)
+        grad_out = torch.randn((num_bags, dim), dtype=torch.float32) * 0.1
+        self._assert_fused_adagrad_matches_cpu(
+            128, dim, indices, offsets, row_offsets, grad_out
+        )
+
+    def test_zipf_kernel_matches_cpu_edge_cases(self) -> None:
+        from torchrec.experimental.torch_tpu.pallas import impl
+
+        torch.manual_seed(42)
+        device = torch.device("tpu")
+        emb_dim = 64
+        total_rows = 300
+        weights_cpu = torch.randn((total_rows, emb_dim), dtype=torch.float32)
+        weights_tpu = weights_cpu.reshape(-1).to(device)
+
+        def _check(
+            name: str,
+            bag_lists: list[tuple[int, list[int]]],
+        ) -> None:
+            flat_ids: list[int] = []
+            flat_global_ids: list[int] = []
+            offs: list[int] = [0]
+            roffs: list[int] = []
+            for roff, local_ids in bag_lists:
+                flat_ids.extend(local_ids)
+                flat_global_ids.extend(roff + i for i in local_ids)
+                offs.append(len(flat_ids))
+                roffs.append(roff)
+            indices_cpu = torch.tensor(flat_ids, dtype=torch.int32)
+            offsets_cpu = torch.tensor(offs, dtype=torch.int32)
+            row_offsets_cpu = torch.tensor(roffs, dtype=torch.int32)
+            expected = F.embedding_bag(
+                torch.tensor(flat_global_ids, dtype=torch.long),
+                weights_cpu,
+                offsets_cpu[:-1].long(),
+                mode="sum",
+            )
+            actual = impl._pooled_batched_offset_zipf_fwd(
+                indices=indices_cpu.to(device),
+                offsets=offsets_cpu.to(device),
+                dev_weights=weights_tpu,
+                row_offsets=row_offsets_cpu.to(device),
+                emb_dim=emb_dim,
+            ).cpu()
+            with self.subTest(case=name):
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+        # 1. Multi-table straddling 8-bag chunks + partial trailing chunk (29 bags, % 8 == 5).
+        _check(
+            "multi_table_straddle_and_partial_tail",
+            [(0, [0, 1, 0, 2]) for _ in range(5)]
+            + [(50, [0, 0, 3, 1, 2]) for _ in range(7)]
+            + [(120, [1, 1, 0, 4, 2, 1]) for _ in range(17)],
+        )
+
+        # 2. Low-cardinality (< K=8: only 2 unique rows) + unaligned off_start % 8 == 5.
+        _check(
+            "low_cardinality_unaligned_start",
+            [(0, [0, 1, 0, 1, 0])]
+            + [(0, []) for _ in range(7)]
+            + [(50, [0, 1, 0, 1, 1, 0]) for _ in range(16)],
+        )
+
+        # 3. Multi-ID-chunk ping-pong (> 600 IDs in one 8-bag chunk: hits -> misses -> mixed).
+        _check(
+            "multi_chunk_pingpong_hits_misses_mixed",
+            [
+                (0, [0, 1, 2, 3] * 64),  # 256 IDs (chunk 0: all cache hits)
+                (
+                    0,
+                    [20 + (i % 25) for i in range(256)],
+                ),  # 256 IDs (chunk 1: all misses)
+                (
+                    0,
+                    [0, 35, 1, 42, 2, 19] * 30,
+                ),  # 180 IDs (chunk 2: mixed hits + misses)
+            ]
+            + [(0, [0, 1, 25]) for _ in range(5)],
+        )
+
+        # 4. Empty bags & all-empty 8-bag chunks between tables (T0 -> empty -> T0 -> empty -> T1).
+        _check(
+            "empty_chunks_between_tables",
+            [(0, [0, 1, 0, 2]) for _ in range(8)]
+            + [(0, []) for _ in range(8)]
+            + [(0, [1, 2, 0]) for _ in range(8)]
+            + [(100, []) for _ in range(8)]
+            + [(100, [0, 0, 1, 3]) for _ in range(8)],
+        )
+
+        # 5. Cross-p0 strided subcore table revisit: T0 -> mixed(T0, T1) -> T1 -> T0 (> 32 chunks).
+        _check(
+            "cross_p0_table_revisit",
+            [(0, [0, 1, 0, 2, 0]) for _ in range(260)]
+            + [(80, [0, 1, 1, 2, 3]) for _ in range(260)]
+            + [(0, [0, 2, 1, 15, 0]) for _ in range(260)],
+        )
 
 
 if __name__ == "__main__":

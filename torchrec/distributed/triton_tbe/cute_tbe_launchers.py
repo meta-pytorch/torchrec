@@ -86,21 +86,93 @@ def _fwd_ok(weight, output, meta, total_D: int, vbe: bool) -> bool:
     return _cached(("fwd", _key(meta), total_D, vbe), check)
 
 
-def _short_ok(embedding_dims, num_short, block_size: int) -> bool:
-    """Whether every feature this short-run launch covers suits the CuTe
-    backward (D % 8 == 0, D <= 256). With dimension buckets Triton passes
-    num_short as a slice of a per-bucket counter, and the launch covers the
-    features whose max(32, next_pow2(D)) is its BLOCK_SIZE; otherwise it covers
-    every feature."""
+_spec_cache: Dict[Tuple, Tuple[bool, int, int]] = {}
+
+
+def _short_spec(
+    embedding_dims, table_offsets, feature_table_map, num_short, block_size: int
+) -> Tuple[bool, int, int]:
+    """Pick a lane group whose vector loads are aligned for the whole bucket."""
     bucketed = num_short.untyped_storage().nbytes() > num_short.element_size()
-
-    def check():
+    key = (
+        "short_spec",
+        _key(embedding_dims),
+        _key(table_offsets),
+        _key(feature_table_map),
+        block_size,
+        bucketed,
+    )
+    if key not in _spec_cache:
         dims = embedding_dims.tolist()
-        if bucketed:
-            dims = [d for d in dims if max(32, 1 << (d - 1).bit_length()) == block_size]
-        return block_size <= 256 and all(d % 8 == 0 for d in dims)
+        ftm = feature_table_map.tolist()
+        offsets = table_offsets.tolist()
+        features = [
+            (d, offsets[t])
+            for d, t in zip(dims, ftm)
+            if not bucketed or max(32, 1 << (d - 1).bit_length()) == block_size
+        ]
+        spec = (False, 0, 8)
+        if (
+            features
+            and block_size <= 256
+            and all(d % 4 == 0 and o % 4 == 0 for d, o in features)
+        ):
+            max_d = max(d for d, _ in features)
+            # Contiguous 8-element loads require 8-element table alignment.
+            if all(d % 8 == 0 and o % 8 == 0 for d, o in features):
+                lanes = max(max_d // 8, 1)
+                spec = (True, min(1 << (lanes - 1).bit_length(), 32), 8)
+            elif block_size <= 128:
+                lanes = max(max_d // 4, 1)
+                spec = (True, min(1 << (lanes - 1).bit_length(), 32), 4)
+        _spec_cache[key] = spec
+    return _spec_cache[key]
 
-    return _cached(("short", _key(embedding_dims), block_size, bucketed), check)
+
+def _dout_aligned(dims, embo, total_D: int, vbe: bool) -> bool:
+    return _cached(
+        ("dout_aligned", _key(dims), _key(embo), total_D, vbe),
+        lambda: (
+            all(d % 4 == 0 for d in dims.tolist())
+            if vbe
+            else (total_D % 4 == 0 and all(o % 4 == 0 for o in embo.tolist()))
+        ),
+    )
+
+
+def _long_width_ok(dims) -> bool:
+    return _cached(
+        ("long_width", _key(dims)), lambda: all(0 < d <= 256 for d in dims.tolist())
+    )
+
+
+def _long_apply_aligned(
+    weight: torch.Tensor,
+    dims: torch.Tensor,
+    table_offsets: torch.Tensor,
+    feature_table_map: torch.Tensor,
+) -> bool:
+    if weight.data_ptr() % (4 * weight.element_size()):
+        return False
+
+    def check() -> bool:
+        offsets = table_offsets.tolist()
+        return all(
+            d % 4 == 0
+            and (d <= 128 or (d <= 256 and d % 8 == 0))
+            and offsets[t] % 4 == 0
+            for d, t in zip(dims.tolist(), feature_table_map.tolist())
+        )
+
+    return _cached(
+        (
+            "long_apply_aligned",
+            _key(dims),
+            _key(table_offsets),
+            _key(feature_table_map),
+        ),
+        check,
+    )
 
 
 def _has_rest(dims) -> bool:
@@ -148,6 +220,9 @@ class _Forward(_Launcher):
         (output, indices, offsets, weight, table_offsets, embedding_dims) = args[:6]
         (embedding_offsets, feature_table_map, rows_cumsum, warn) = args[6:10]
         (row_output_offsets, B_offsets, total_D, B, T) = args[10:15]
+        feature_batches = kw.pop("cute_vbe_feature_batches", None)
+        vbe_brpf = kw.pop("cute_vbe_brpf", None)
+        vbe_oofr = kw.pop("cute_vbe_oofr", None)
         vbe = bool(kw.get("vbe"))
         meta = _meta(  # hash_size_cumsum is not needed in forward
             table_offsets,
@@ -174,6 +249,9 @@ class _Forward(_Launcher):
             warn=warn if kw.get("FUSED_BOUNDS_CHECK") else None,
             vbe_B_offsets=B_offsets if vbe else None,
             vbe_row_output_offsets=row_output_offsets if vbe else None,
+            vbe_feature_batches=feature_batches,
+            vbe_brpf=vbe_brpf if vbe else None,
+            vbe_oofr=vbe_oofr if vbe else None,
         )
 
 
@@ -185,6 +263,10 @@ class _WeightedForward(_Launcher):
         (table_offsets, embedding_dims, embedding_offsets, ftm) = args[6:10]
         (per_sample_weights, rows_cumsum, warn, row_output_offsets) = args[10:14]
         (b_t_map, total_D, B) = args[14:17]
+        feature_batches = kw.pop("cute_vbe_feature_batches", None)
+        B_offsets = kw.pop("cute_vbe_B_offsets", None)
+        vbe_brpf = kw.pop("cute_vbe_brpf", None)
+        vbe_oofr = kw.pop("cute_vbe_oofr", None)
         vbe = bool(kw.get("vbe"))
         T = embedding_dims.numel()
         meta = _meta(
@@ -194,14 +276,12 @@ class _WeightedForward(_Launcher):
             weight, output, meta, total_D, vbe
         ):
             return self._fallback(grid, *args, **kw)
-        B_offsets = None
-        if vbe:
-            # Triton's weighted kernel gets b_t_map, not B_offsets: b_t is
-            # feature-major, so B_offsets[t] = first b_t of feature t.
-            # (b_t_map is int32 holding a uint32: t's top bit can be the sign bit)
-            feat = (b_t_map.to(torch.int64) & 0xFFFFFFFF) >> kw["info_B_num_bits"]
+        if vbe and B_offsets is None:
+            # Compatibility with launchers that only supply Triton's b_t_map.
+            bits = kw["info_B_num_bits"]
+            feat = (b_t_map >> bits) & ((1 << (32 - bits)) - 1)
             B_offsets = torch.searchsorted(
-                feat, torch.arange(T + 1, device=feat.device)
+                feat, torch.arange(T + 1, dtype=torch.int32, device=feat.device)
             ).to(torch.int32)
         cute_tbe.tbe_forward(
             weight,
@@ -216,6 +296,9 @@ class _WeightedForward(_Launcher):
             per_sample_weights=per_sample_weights,
             vbe_B_offsets=B_offsets,
             vbe_row_output_offsets=row_output_offsets if vbe else None,
+            vbe_feature_batches=feature_batches,
+            vbe_brpf=vbe_brpf if vbe else None,
+            vbe_oofr=vbe_oofr if vbe else None,
         )
 
 
@@ -228,20 +311,26 @@ class _ShortRun(_Launcher):
         self.weighted = weighted
 
     def _launch(self, grid, dout, *args, **kw):
+        vbe_brpf = kw.pop("cute_vbe_brpf", None)
+        vbe_oofr = kw.pop("cute_vbe_oofr", None)
         rest = list(args)
         psw = rest.pop(14) if self.weighted else None
         (weight, _cs, _ss, infos, lin_run, cum, run_ids, tbl_off, dims) = rest[:9]
         (embo, ftm, hsc, momentum, rows_cumsum, num_short) = rest[9:15]
         (vbe_rows, vbe_B, total_D, B, lr, eps, optimizer) = rest[15:22]
         block = kw.get("BLOCK_SIZE", 0)
+        ok, G, vec = _short_spec(dims, tbl_off, ftm, num_short, block)
+        vbe = bool(kw.get("vbe"))
         if (
             optimizer != _ROWWISE_ADAGRAD
             or not _sr_ok(weight, kw)
             or dout.dtype != torch.float32
-            or not _short_ok(dims, num_short, block)
+            or dout.data_ptr() % 16 != 0
+            or weight.data_ptr() % (vec * weight.element_size()) != 0
+            or not ok
+            or not _dout_aligned(dims, embo, total_D, vbe)
         ):
             return self._fallback(grid, dout, *args, **kw)
-        vbe = bool(kw.get("vbe"))
         cute_tbe.tbe_backward_short_runs(
             dout,
             weight,
@@ -262,37 +351,66 @@ class _ShortRun(_Launcher):
             per_sample_weights=psw,
             vbe_B_offsets=vbe_B if vbe else None,
             vbe_row_output_offsets=vbe_rows if vbe else None,
+            vbe_brpf=vbe_brpf if vbe else None,
+            vbe_oofr=vbe_oofr if vbe else None,
             stochastic_rounding_seed=_sr_seed(kw),
+            group_lanes=G,
+            vec=vec,
         )
 
 
 class _LongRun(_Launcher):
-    """triton_tbe_backward_long_run_grad_accum_unweighted (fused=False) and the
-    CLC triton_tbe_backward_long_run_fused_unweighted (fused=True, accumulate +
-    apply): cute_tbe.tbe_long_run reorders and accumulates the chunks, Triton's
-    accumulate takes the chunks it leaves (if any table has such a D), then the
-    fused entry point applies with cute_tbe.tbe_long_run_apply."""
+    """triton_tbe_backward_long_run_grad_accum_{unweighted,weighted} (fused=False)
+    and the CLC triton_tbe_backward_long_run_fused_{unweighted,weighted}
+    (fused=True, accumulate + apply): cute_tbe.tbe_long_run reorders and
+    accumulates the chunks, Triton's accumulate takes the chunks it leaves (if
+    any table has such a D), then the fused entry point applies with
+    cute_tbe.tbe_long_run_apply."""
 
-    def __init__(self, triton_kernel: Any, fused: bool, accum: Any) -> None:
+    def __init__(
+        self, triton_kernel: Any, fused: bool, accum: Any, weighted: bool = False
+    ) -> None:
         super().__init__(triton_kernel, specialized=fused)
         self.fused = fused
         self.accum = accum  # Triton's unfused accumulate, for the left chunks
+        self.weighted = weighted
 
     def _launch(self, grid, *args, **kw):
+        num_long_runs_arg = kw.pop("cute_num_long_runs", None)
+        vbe_brpf = kw.pop("cute_vbe_brpf", None)
+        vbe_oofr = kw.pop("cute_vbe_oofr", None)
         vbe = bool(kw.get("vbe"))
         bits, mask = kw["info_B_num_bits"], kw["info_B_mask"]
+        rest = list(args)
+        psw = None
         if self.fused:
-            (dout, infos, ss, se, gid, temp, counter, dims, embo, w, _cs, _ws) = args[
+            if self.weighted:
+                psw = rest.pop(9)
+            (dout, infos, ss, se, gid, temp, counter, dims, embo, w, _cs, _ws) = rest[
                 :12
             ]
-            lin_run, cum, orig_ids, tbl_off, ftm, hsc, mom, rcs = args[12:20]
-            max_long_runs, num, vr, vb, total_D, lr, eps, optim = args[20:28]
-            if optim != _ROWWISE_ADAGRAD or not _sr_ok(w, kw):
+            lin_run, cum, orig_ids, tbl_off, ftm, hsc, mom, rcs = rest[12:20]
+            max_long_runs, num, vr, vb, total_D, lr, eps, optim = rest[20:28]
+            if (
+                optim != _ROWWISE_ADAGRAD
+                or not _sr_ok(w, kw)
+                or not _long_apply_aligned(w, dims, tbl_off, ftm)
+            ):
                 return self._fallback(grid, *args, **kw)
         else:
-            (dout, infos, ss, se, gid, temp, dims, embo, num, vr, vb, total_D) = args
-        # tbe_long_run shuffles dout element offsets as int32.
-        if dout.dtype != torch.float32 or dout.numel() >= 1 << 31:
+            if self.weighted:
+                psw = rest.pop(8)
+            (dout, infos, ss, se, gid, temp, dims, embo, num, vr, vb, total_D) = rest
+        # tbe_long_run shuffles 4-element-aligned dout row offsets >> 2 as uint32
+        # (up to 2^34 elements = 68.7 GB fp32).
+        if (
+            dout.dtype != torch.float32
+            or dout.data_ptr() % 16 != 0
+            or dout.numel() >= (1 << 34)
+            or (psw is not None and psw.dtype != torch.float32)
+            or not _long_width_ok(dims)
+            or not _dout_aligned(dims, embo, total_D, vbe)
+        ):
             return self._fallback(grid, *args, **kw)
         perm, n_rest = cute_tbe.tbe_long_run(
             dout,
@@ -309,6 +427,9 @@ class _LongRun(_Launcher):
             mask,
             vbe_B_offsets=vb if vbe else None,
             vbe_row_output_offsets=vr if vbe else None,
+            vbe_brpf=vbe_brpf if vbe else None,
+            vbe_oofr=vbe_oofr if vbe else None,
+            per_sample_weights=psw,
         )
         if _has_rest(dims):
             # Chunks CuTe leaves sort last: perm[num - n_rest : num].
@@ -316,30 +437,56 @@ class _LongRun(_Launcher):
                 (torch.arange(perm.numel(), device=perm.device) + num - n_rest)
                 % perm.numel()
             ]
-            self.accum[(grid[0],)](
-                dout,
-                infos,
-                ss[tail],
-                se[tail],
-                gid[tail],
-                temp,
-                dims,
-                embo,
-                n_rest,
-                vr,
-                vb,
-                total_D,
-                BLOCK_SIZE=kw["BLOCK_SIZE"],
-                info_B_num_bits=bits,
-                info_B_mask=mask,
-                num_warps=kw.get("num_warps", 1),
-                vbe=vbe,
-                ENABLE_TRITON_TBE_OPTIMIZATIONS=kw.get(
-                    "ENABLE_TRITON_TBE_OPTIMIZATIONS", True
-                ),
-            )
+            if self.weighted:
+                self.accum[(grid[0],)](
+                    dout,
+                    infos,
+                    ss[tail],
+                    se[tail],
+                    gid[tail],
+                    temp,
+                    dims,
+                    embo,
+                    psw,
+                    n_rest,
+                    vr,
+                    vb,
+                    total_D,
+                    BLOCK_SIZE=kw["BLOCK_SIZE"],
+                    info_B_num_bits=bits,
+                    info_B_mask=mask,
+                    num_warps=kw.get("num_warps", 1),
+                    vbe=vbe,
+                )
+            else:
+                self.accum[(grid[0],)](
+                    dout,
+                    infos,
+                    ss[tail],
+                    se[tail],
+                    gid[tail],
+                    temp,
+                    dims,
+                    embo,
+                    n_rest,
+                    vr,
+                    vb,
+                    total_D,
+                    BLOCK_SIZE=kw["BLOCK_SIZE"],
+                    info_B_num_bits=bits,
+                    info_B_mask=mask,
+                    num_warps=kw.get("num_warps", 1),
+                    vbe=vbe,
+                    ENABLE_TRITON_TBE_OPTIMIZATIONS=kw.get(
+                        "ENABLE_TRITON_TBE_OPTIMIZATIONS", True
+                    ),
+                )
         if self.fused:
-            num_long_runs = (counter[:max_long_runs] > 0).sum(dtype=torch.int32).view(1)
+            num_long_runs = (
+                num_long_runs_arg
+                if num_long_runs_arg is not None
+                else (counter[:max_long_runs] > 0).sum(dtype=torch.int32).view(1)
+            )
             cute_tbe.tbe_long_run_apply(
                 w,
                 temp,
@@ -367,7 +514,11 @@ class _LongRunApply(_Launcher):
     def _launch(self, grid, *args, **kw):
         # Triton's (w, chunk_starts, split_starts, temp, lin_run, cum, infos,
         # orig_ids, num, tbl_off, dims, ftm, hsc, mom, rcs, lr, eps, optim).
-        if args[17] != _ROWWISE_ADAGRAD or not _sr_ok(args[0], kw):
+        if (
+            args[17] != _ROWWISE_ADAGRAD
+            or not _sr_ok(args[0], kw)
+            or not _long_apply_aligned(args[0], args[10], args[9], args[11])
+        ):
             return self._fallback(grid, *args, **kw)
         bits = kw["info_B_num_bits"]
         cute_tbe.tbe_long_run_apply(
@@ -387,13 +538,20 @@ def launcher(triton_kernel: Any) -> Any:
     there is none)."""
     if not _launchers:
         accum = ttbe.triton_tbe_backward_long_run_grad_accum_unweighted
+        accum_w = ttbe.triton_tbe_backward_long_run_grad_accum_weighted
         for launch in (
             _Forward(ttbe.table_batched_embedding_bag_forward_unweighted_kernel, False),
             _WeightedForward(ttbe.table_batched_embedding_bag_forward_weighted_kernel),
             _ShortRun(ttbe.triton_tbe_backward_short_run_unweighted, weighted=False),
             _ShortRun(ttbe.triton_tbe_backward_short_run_weighted, weighted=True),
-            _LongRun(accum, fused=False, accum=accum),
-            _LongRun(ttbe.triton_tbe_backward_long_run_fused_unweighted, True, accum),
+            _LongRun(accum, fused=False, accum=accum, weighted=False),
+            _LongRun(
+                ttbe.triton_tbe_backward_long_run_fused_unweighted, True, accum, False
+            ),
+            _LongRun(accum_w, fused=False, accum=accum_w, weighted=True),
+            _LongRun(
+                ttbe.triton_tbe_backward_long_run_fused_weighted, True, accum_w, True
+            ),
             _LongRunApply(ttbe.triton_tbe_backward_long_run_apply_unweighted),
         ):
             _launchers[launch.triton] = launch

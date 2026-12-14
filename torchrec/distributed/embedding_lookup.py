@@ -1087,7 +1087,18 @@ class GroupedPooledEmbeddingsLookup(
             vbe_splits, device
         )
 
-        vbe_offsets = [torch.tensor(offsets, device=device) for offsets in vbe_offsets]
+        # Upload from pinned host memory without synchronizing the CUDA stream.
+        # TBE consumers use the same stream, so the CPU can keep submitting work
+        # while the offsets are copied.
+        vbe_offsets = [
+            torch.tensor(
+                offsets,
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=device.type == "cuda",
+            ).to(device, non_blocking=True)
+            for offsets in vbe_offsets
+        ]
 
         for config, emb_op, features, offsets in zip(
             self.grouped_configs,

@@ -228,6 +228,7 @@ def _classify_runs_kernel(
     threshold: tl.constexpr,
     CLASSIFY_BLOCK: tl.constexpr,
     NUM_BUCKETS: tl.constexpr = 1,
+    SKIP_EMPTY: tl.constexpr = False,
 ) -> None:
     """
     Classify runs as short or long and compact into output arrays.
@@ -240,6 +241,9 @@ def _classify_runs_kernel(
     """
     pid = tl.program_id(0)
     num_runs = tl.load(num_runs_ptr)
+    if SKIP_EMPTY:
+        if pid * CLASSIFY_BLOCK >= num_runs:
+            return
 
     offsets = pid * CLASSIFY_BLOCK + tl.arange(0, CLASSIFY_BLOCK)
     mask = offsets < num_runs
@@ -252,17 +256,19 @@ def _classify_runs_kernel(
     is_short = (~is_long) & mask
 
     num_long_block = tl.sum(is_long.to(tl.int32))
-    long_base = tl.atomic_add(num_long_ptr, num_long_block)
-    long_local = tl.cumsum(is_long.to(tl.int32), axis=0) - 1
-    long_pos = (long_base + long_local).to(tl.int64)
-    tl.store(long_run_ids_ptr + long_pos, offsets.to(tl.int32), mask=is_long)
+    if not SKIP_EMPTY or num_long_block > 0:
+        long_base = tl.atomic_add(num_long_ptr, num_long_block)
+        long_local = tl.cumsum(is_long.to(tl.int32), axis=0) - 1
+        long_pos = (long_base + long_local).to(tl.int64)
+        tl.store(long_run_ids_ptr + long_pos, offsets.to(tl.int32), mask=is_long)
 
     if NUM_BUCKETS == 1:
         num_short_block = tl.sum(is_short.to(tl.int32))
-        short_base = tl.atomic_add(num_short_ptr, num_short_block)
-        short_local = tl.cumsum(is_short.to(tl.int32), axis=0) - 1
-        short_pos = (short_base + short_local).to(tl.int64)
-        tl.store(short_run_ids_ptr + short_pos, offsets.to(tl.int32), mask=is_short)
+        if not SKIP_EMPTY or num_short_block > 0:
+            short_base = tl.atomic_add(num_short_ptr, num_short_block)
+            short_local = tl.cumsum(is_short.to(tl.int32), axis=0) - 1
+            short_pos = (short_base + short_local).to(tl.int64)
+            tl.store(short_run_ids_ptr + short_pos, offsets.to(tl.int32), mask=is_short)
     else:
         # A run maps to exactly one feature, so one info load per run resolves
         # its dimension bucket.
@@ -273,15 +279,17 @@ def _classify_runs_kernel(
         for b in tl.static_range(NUM_BUCKETS):
             sel = is_short & (bucket_id == b)
             cnt = tl.sum(sel.to(tl.int32))
-            base = tl.atomic_add(num_short_ptr + b, cnt)
-            local = tl.cumsum(sel.to(tl.int32), axis=0) - 1
-            pos = (bucket_base + base + local).to(tl.int64)
-            tl.store(short_run_ids_ptr + pos, offsets.to(tl.int32), mask=sel)
+            if not SKIP_EMPTY or cnt > 0:
+                base = tl.atomic_add(num_short_ptr + b, cnt)
+                local = tl.cumsum(sel.to(tl.int32), axis=0) - 1
+                pos = (bucket_base + base + local).to(tl.int64)
+                tl.store(short_run_ids_ptr + pos, offsets.to(tl.int32), mask=sel)
             bucket_base += tl.minimum(tl.load(bucket_rows_ptr + b), max_num_runs)
 
 
 @triton.jit
-def _expand_long_runs_kernel(
+def _expand_long_run(
+    pid,
     long_run_ids_ptr,
     cum_lengths_ptr,
     seg_starts_out_ptr,
@@ -289,18 +297,8 @@ def _expand_long_runs_kernel(
     grad_buffer_ids_out_ptr,
     programs_per_long_run_out_ptr,
     num_programs_out_ptr,
-    num_long_ptr,
     threshold: tl.constexpr,
 ) -> None:
-    """
-    Expand each long run into sub-programs with segment boundaries.
-    One program per long run; uses atomic counter for output positions.
-    """
-    pid = tl.program_id(0)
-    num_long = tl.load(num_long_ptr)
-    if pid >= num_long:
-        return
-
     run_id = tl.load(long_run_ids_ptr + pid)
     seg_start_orig = tl.load(cum_lengths_ptr + run_id)
     seg_end_orig = tl.load(cum_lengths_ptr + run_id + 1)
@@ -322,6 +320,48 @@ def _expand_long_runs_kernel(
         tl.store(grad_buffer_ids_out_ptr + prog_idx, pid.to(tl.int32))
 
 
+@triton.jit
+def _expand_long_runs_kernel(
+    long_run_ids_ptr,
+    cum_lengths_ptr,
+    seg_starts_out_ptr,
+    seg_ends_out_ptr,
+    grad_buffer_ids_out_ptr,
+    programs_per_long_run_out_ptr,
+    num_programs_out_ptr,
+    num_long_ptr,
+    threshold: tl.constexpr,
+    GRID_STRIDE: tl.constexpr = False,
+) -> None:
+    pid = tl.program_id(0)
+    num_long = tl.load(num_long_ptr)
+    if GRID_STRIDE:
+        for run in range(pid, num_long, tl.num_programs(0)):
+            _expand_long_run(
+                run,
+                long_run_ids_ptr,
+                cum_lengths_ptr,
+                seg_starts_out_ptr,
+                seg_ends_out_ptr,
+                grad_buffer_ids_out_ptr,
+                programs_per_long_run_out_ptr,
+                num_programs_out_ptr,
+                threshold,
+            )
+    elif pid < num_long:
+        _expand_long_run(
+            pid,
+            long_run_ids_ptr,
+            cum_lengths_ptr,
+            seg_starts_out_ptr,
+            seg_ends_out_ptr,
+            grad_buffer_ids_out_ptr,
+            programs_per_long_run_out_ptr,
+            num_programs_out_ptr,
+            threshold,
+        )
+
+
 def _expand_long_runs(
     sorted_linear_indices_cumulative_run_lengths: torch.Tensor,
     sorted_linear_indices_num_runs: torch.Tensor,
@@ -333,6 +373,7 @@ def _expand_long_runs(
     short_run_capacity: Optional[int] = None,
     num_buckets: int = 1,
     info_B_num_bits: int = 0,
+    skip_empty: bool = False,
 ) -> Tuple[
     torch.Tensor,  # short_run_ids
     torch.Tensor,  # num_short_runs (num_buckets-element GPU int64 tensor)
@@ -367,8 +408,9 @@ def _expand_long_runs(
     num_long_runs_t = torch.zeros(1, dtype=torch.int32, device=device)
 
     # Kernel 1: classify and compact runs
-    CLASSIFY_BLOCK = 1024
-    classify_grid = (max_num_runs + CLASSIFY_BLOCK - 1) // CLASSIFY_BLOCK
+    # Skip empty CTAs and zero-count reservations in the CuTe path.
+    classify_block = 2048 if skip_empty else 1024
+    classify_grid = (max_num_runs + classify_block - 1) // classify_block
     _classify_runs_kernel[(classify_grid,)](
         sorted_linear_indices_cumulative_run_lengths,
         sorted_linear_indices_num_runs,
@@ -382,8 +424,9 @@ def _expand_long_runs(
         max_num_runs,
         info_B_num_bits,
         threshold=max_sl_per_program,
-        CLASSIFY_BLOCK=CLASSIFY_BLOCK,
+        CLASSIFY_BLOCK=classify_block,
         NUM_BUCKETS=num_buckets,
+        SKIP_EMPTY=skip_empty,
     )
 
     # Allocate expansion output tensors
@@ -399,8 +442,12 @@ def _expand_long_runs(
     programs_per_long_run = torch.zeros(max_long_runs, dtype=torch.int32, device=device)
     num_long_run_programs_t = torch.zeros(1, dtype=torch.int32, device=device)
 
-    # Kernel 2: expand long runs into sub-programs
-    _expand_long_runs_kernel[(max_long_runs,)](
+    # Bound the launch by the SM count rather than the worst-case run count.
+    expand_grid = max_long_runs
+    if skip_empty:
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        expand_grid = min(expand_grid, 16 * num_sms)
+    _expand_long_runs_kernel[(expand_grid,)](
         long_run_original_ids,
         sorted_linear_indices_cumulative_run_lengths,
         long_run_program_seg_starts,
@@ -410,6 +457,7 @@ def _expand_long_runs(
         num_long_run_programs_t,
         num_long_runs_t,
         threshold=max_sl_per_program,
+        GRID_STRIDE=skip_empty,
     )
 
     return (

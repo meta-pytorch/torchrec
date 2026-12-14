@@ -22,30 +22,76 @@ backward again -- every compiled dense net pays for its backward twice.
 
 :class:`SplitBackwardBackend` restores the split the way GraphPP does for LLM
 pipelines (torchtitan ``graph_trainer/graph_pp/split_di_dw.py``): export the
-joint graph, partition it with the min-cut partitioner Inductor uses, cut the
+joint graph, run Inductor's joint-graph passes and partitioner on it, cut the
 backward graph into an input-gradient graph and a weight-gradient graph, and
 compile each separately. The graphs run behind one autograd node that asks the
 engine which of its inputs the current graph task needs, so the pipelining
 helpers drive it unchanged.
 """
 
+import contextlib
+import copy
 from dataclasses import dataclass
-from typing import Any, Callable, cast, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, cast, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 import torch._inductor
 import torch.fx as fx
+import torch.fx.traceback as fx_traceback
 import torch.nn as nn
 from torch._functorch.aot_autograd import aot_export_joint_simple
-from torch._functorch.partitioners import (
-    _extract_graph_with_inputs_outputs,
-    min_cut_rematerialization_partition,
-)
+from torch._functorch.partitioners import _extract_graph_with_inputs_outputs
+from torch._inductor.compile_fx import partition_fn as inductor_partition_fn
 from torch.autograd.function import once_differentiable
 from torch.fx._lazy_graph_module import _make_graph_module
 
 # Compiles one extracted aten graph against example inputs.
 Compiler = Callable[[fx.GraphModule, Sequence[torch.Tensor]], Callable[..., Any]]
+
+# The name :func:`register_maglev_split_backend` registers by default.
+MAGLEV_SPLIT_BACKEND_NAME = "maglev_split_backward"
+
+
+def _partition(
+    joint: fx.GraphModule,
+    num_fwd_outputs: int,
+    static_lifetime_input_indices: List[int],
+) -> Tuple[fx.GraphModule, fx.GraphModule]:
+    """Partition the joint graph as Inductor does: joint-graph passes, then its partitioner."""
+    # The export returns no joint inputs; the passes and partitioners read the
+    # placeholders.
+    return inductor_partition_fn(
+        joint,
+        (),
+        num_fwd_outputs=num_fwd_outputs,
+        static_lifetime_input_indices=static_lifetime_input_indices,
+    )
+
+
+def _run_dynamo_graph(
+    gm: fx.GraphModule, args: Sequence[Any], copy_outputs: bool = False
+) -> Tuple[torch.Tensor, ...]:
+    """Run a dynamo graph node by node, as AOTAutograd does.
+
+    Each aten node this traces keeps the meta of the dynamo node it comes from,
+    which is where the partitioner reads per-region memory budgets. With
+    ``copy_outputs``, each output is copied under the meta of the node that
+    produced it, so the copy stays in that node's region.
+    """
+    with fx_traceback.preserve_node_meta():
+        outputs = fx.Interpreter(gm).run(*args)
+        if not copy_outputs:
+            return tuple(outputs)
+        (output,) = gm.graph.find_nodes(op="output")
+        copies = []
+        for source, value in zip(output.args[0], outputs):
+            with (
+                fx_traceback.set_current_meta(source)
+                if isinstance(source, fx.Node)
+                else contextlib.nullcontext()
+            ):
+                copies.append(value.clone())
+        return tuple(copies)
 
 
 def inductor_compiler(
@@ -184,6 +230,59 @@ def _engine_visible(primal: torch.Tensor) -> torch.Tensor:
     return primal
 
 
+def _export_joint(
+    forward: Callable[..., Tuple[torch.Tensor, ...]],
+    primals: Tuple[torch.Tensor, ...],
+) -> fx.GraphModule:
+    """The joint graph of ``forward``, with its outputs copied if one aliases an input.
+
+    ``aot_export_joint_simple`` refuses an output that is a view of an input: a
+    region that hands an input on reshaped, or through a ``.to`` that is a no-op.
+    A copy carries the same value and the same gradient. ``forward`` makes the
+    copies when called with ``copy_outputs=True``.
+    """
+    try:
+        return cast(
+            fx.GraphModule,
+            aot_export_joint_simple(forward, primals, trace_joint=True),
+        )
+    except RuntimeError as error:
+        if "outputs that alias inputs" not in str(error):
+            raise
+
+    def copied(*args: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        return forward(*args, copy_outputs=True)
+
+    return cast(
+        fx.GraphModule, aot_export_joint_simple(copied, primals, trace_joint=True)
+    )
+
+
+def _differentiable_outputs(gm: fx.GraphModule) -> List[bool]:
+    """Per output of a dynamo graph, whether it requires grad; True when unknown."""
+    (output,) = gm.graph.find_nodes(op="output")
+    flags = []
+    for node in output.args[0]:
+        if not isinstance(node, fx.Node):
+            flags.append(False)
+            continue
+        value = node.meta.get("example_value", node.meta.get("val"))
+        flags.append(
+            value.requires_grad if isinstance(value, torch.Tensor) else value is None
+        )
+    return flags
+
+
+def _with_outputs(gm: fx.GraphModule, keep: Sequence[int]) -> fx.GraphModule:
+    """``gm`` returning only its outputs at ``keep``; its attributes are shared."""
+    graph = copy.deepcopy(gm.graph)
+    (output,) = graph.find_nodes(op="output")
+    outputs = output.args[0]
+    output.args = (tuple(outputs[i] for i in keep),)
+    graph.eliminate_dead_code()
+    return fx.GraphModule(gm, graph)
+
+
 class _SplitProgram:
     """One dynamo graph as forward, input-gradient and weight-gradient graphs."""
 
@@ -204,19 +303,16 @@ class _SplitProgram:
         (gm_output,) = gm.graph.find_nodes(op="output")
         self.num_outputs: int = len(gm_output.args[0])
 
-        def forward(*primals: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        def forward(
+            *primals: torch.Tensor, copy_outputs: bool = False
+        ) -> Tuple[torch.Tensor, ...]:
             args: List[Any] = [None] * len(primals)
             for slot, primal in zip(self.order, primals):
                 args[slot] = primal
-            return tuple(gm(*args))
+            return _run_dynamo_graph(gm, args, copy_outputs)
 
-        joint = cast(
-            fx.GraphModule,
-            aot_export_joint_simple(
-                forward,
-                tuple(example_inputs[slot] for slot in self.order),
-                trace_joint=True,
-            ),
+        joint = _export_joint(
+            forward, tuple(example_inputs[slot] for slot in self.order)
         )
         tangents = [
             node.name
@@ -228,9 +324,8 @@ class _SplitProgram:
                 "SplitBackwardBackend needs every output to be differentiable; "
                 f"{self.num_outputs - len(tangents)} of {self.num_outputs} are not"
             )
-        fw, bw = min_cut_rematerialization_partition(
+        fw, bw = _partition(
             joint,
-            None,
             num_fwd_outputs=self.num_outputs,
             static_lifetime_input_indices=list(range(len(weights))),
         )
@@ -268,6 +363,43 @@ class _SplitProgram:
     def __call__(self, *args: torch.Tensor) -> Tuple[torch.Tensor, ...]:
         primals = [_engine_visible(args[slot]) for slot in self.order]
         return _SplitBackwardFunction.apply(self, *primals)
+
+
+class _MixedProgram:
+    """A dynamo graph with both differentiable and non-differentiable outputs.
+
+    The differentiable outputs go through a :class:`_SplitProgram`. The others
+    take no gradient, so they come from a second, inference-only graph over the
+    same inputs; it recomputes whatever they share with the first, which for the
+    outputs seen so far (index maps, ``empty_like`` buffers) is little.
+    """
+
+    def __init__(
+        self,
+        gm: fx.GraphModule,
+        example_inputs: Sequence[torch.Tensor],
+        differentiable: Sequence[bool],
+        compiler: Compiler,
+    ) -> None:
+        self.differentiable: Tuple[bool, ...] = tuple(differentiable)
+        keep = [i for i, flag in enumerate(differentiable) if flag]
+        rest = [i for i, flag in enumerate(differentiable) if not flag]
+        self.split_program = _SplitProgram(
+            _with_outputs(gm, keep), example_inputs, compiler
+        )
+        with torch.no_grad():
+            self.plain: Callable[..., Any] = compiler(
+                _with_outputs(gm, rest), example_inputs
+            )
+
+    def __call__(self, *args: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        split_outputs = iter(self.split_program(*args))
+        with torch.no_grad():
+            plain_outputs = iter(self.plain(*args))
+        return tuple(
+            next(split_outputs) if flag else next(plain_outputs)
+            for flag in self.differentiable
+        )
 
 
 def _scatter(
@@ -347,9 +479,18 @@ class SplitBackwardBackend:
     is what dynamo lifts a module's parameters to; every other differentiable
     input belongs to the input-gradient graph.
 
-    Limitations: static shapes only, and the region must neither mutate its
-    inputs nor return a view of one -- the constraints of
-    ``aot_export_joint_simple``, which traces it.
+    An output that is a view of an input is returned as a copy, and outputs that
+    take no gradient come from a separate inference graph; a region with no
+    differentiable output is compiled as is.
+
+    The joint graph goes through Inductor's joint-graph passes and partitioner,
+    as in an Inductor compile, so process-wide passes and partitioners (such as
+    activation checkpointing's) and per-region memory budgets apply to it.
+
+    Limitations: static shapes only, and the region must not mutate its inputs
+    -- constraints of ``aot_export_joint_simple``, which traces it. The
+    extracted graphs are compiled with ``torch._inductor.standalone_compile``,
+    which does not use CUDA graphs.
 
     Args:
         compiler (Callable): compiles each extracted aten graph against example
@@ -376,4 +517,62 @@ class SplitBackwardBackend:
             and any(value.requires_grad for value in example_inputs)
         ):
             return self._compiler(gm, example_inputs)
+        differentiable = _differentiable_outputs(gm)
+        if not any(differentiable):
+            return self._compiler(gm, example_inputs)
+        if not all(differentiable):
+            return _MixedProgram(gm, example_inputs, differentiable, self._compiler)
         return _SplitProgram(gm, example_inputs, self._compiler)
+
+
+def register_maglev_split_backend(
+    name: str = MAGLEV_SPLIT_BACKEND_NAME, compiler: Compiler = inductor_compiler
+) -> None:
+    """Register :class:`SplitBackwardBackend` as a named ``torch.compile`` backend.
+
+    A config that names its compile backend can then select the split backward.
+    ``torch.compile`` passes a named backend its ``mode`` and ``options``; the
+    registered backend compiles each extracted graph under the Inductor config
+    they stand for (the mode's settings first, then ``options``). A mode's CUDA
+    graphs setting has no effect: see :class:`SplitBackwardBackend`. A name that
+    is already registered is left as is.
+
+    Args:
+        name (str): the backend name. Default: ``"maglev_split_backward"``
+        compiler (Callable): compiles each extracted aten graph against example
+            inputs. Default: :func:`inductor_compiler`
+
+    Example::
+
+        >>> register_maglev_split_backend()
+        >>> layer.dense = torch.compile(layer.dense, backend="maglev_split_backward")
+    """
+    if name in torch._dynamo.list_backends():
+        return
+
+    def split_backend(
+        gm: fx.GraphModule,
+        example_inputs: Sequence[Any],
+        mode: Optional[str] = None,
+        options: Optional[Dict[str, Any]] = None,
+        name: Optional[str] = None,
+    ) -> Callable[..., Any]:
+        inductor_options = {
+            **(torch._inductor.list_mode_options(mode) if mode else {}),
+            **(options or {}),
+        }
+        return SplitBackwardBackend(_with_inductor_options(compiler, inductor_options))(
+            gm, example_inputs
+        )
+
+    torch._dynamo.register_backend(split_backend, name=name)
+
+
+def _with_inductor_options(compiler: Compiler, options: Dict[str, Any]) -> Compiler:
+    def compile_with_options(
+        gm: fx.GraphModule, example_inputs: Sequence[torch.Tensor]
+    ) -> Callable[..., Any]:
+        with torch._inductor.config.patch(options):
+            return compiler(gm, example_inputs)
+
+    return compile_with_options

@@ -100,7 +100,12 @@ def _validate_lengths(lengths: torch.Tensor, values: torch.Tensor) -> bool:
     Raises:
         ValueError: If validation fails.
     """
-    if lengths.sum().item() != values.numel():
+    lengths_sum = lengths.sum().item()
+    if (
+        lengths_sum > values.numel()
+        if values.device.type == "tpu"
+        else lengths_sum != values.numel()
+    ):
         raise ValueError(
             f"Sum of lengths must equal the number of values, but got {lengths.sum().item()} and {values.numel()}"
         )

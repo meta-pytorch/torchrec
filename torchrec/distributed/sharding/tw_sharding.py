@@ -189,6 +189,7 @@ class BaseTwEmbeddingSharding(EmbeddingSharding[C, F, T, W]):
                     stash_weights=info.embedding_config.stash_weights,
                     enable_embedding_update=info.embedding_config.enable_embedding_update,
                     grouped_int4_group_size=info.embedding_config.grouped_int4_group_size,
+                    kv_zch_gpu_bucket_wise=info.embedding_config.kv_zch_gpu_bucket_wise,
                 )
             )
         return tables_per_rank
@@ -256,6 +257,10 @@ class BaseTwEmbeddingSharding(EmbeddingSharding[C, F, T, W]):
             for grouped_config in grouped_embedding_configs:
                 embedding_tables.extend(grouped_config.embedding_tables)
         return embedding_tables
+
+    def grouped_embedding_configs_per_rank(self) -> List[List[GroupedEmbeddingConfig]]:
+        """Every rank's TBE groups, as this sharding's lookups are built from them."""
+        return self._grouped_embedding_configs_per_rank
 
     def feature_names_per_rank(self) -> List[List[str]]:
         feature_names = []

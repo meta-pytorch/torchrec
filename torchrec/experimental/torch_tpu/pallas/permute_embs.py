@@ -162,6 +162,11 @@ def permute_pooled_embs_tc(
     return jnp.take(pooled_embs, col_perm, axis=1)
 
 
+def take_axis1_tc(x: jax.Array, col_idx: jax.Array) -> jax.Array:
+    """Gather columns of [B, D] along axis=1 using a precomputed int32 column index."""
+    return jnp.take(x, col_idx, axis=1)
+
+
 def permute_pooled_embs_tc_bwd(
     grad_out: jax.Array,
     offset_dim_list: jax.Array,

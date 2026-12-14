@@ -246,14 +246,6 @@ class _PassFSDPCells:
         self._run("zero3", "rail_zero_bubble")
 
 
-@unittest.skipIf(torch.cuda.device_count() < 4, "Requires four allocated CUDA devices")
-class PassFSDPTest(_PassFSDPCells, unittest.TestCase):
-    def _run(self, dp_mode: str, schedule: str = "1f1b") -> None:
-        run_local_multi_process_func(
-            _run_reduction_case, world_size=4, dp_mode=dp_mode, schedule=schedule
-        )
-
-
 @unittest.skipIf(partial_devices(4), "each rank binds the CUDA device of its index")
 class PassFSDPGlooTest(_PassFSDPCells, unittest.TestCase):
     """The 4-GPU cases on CPU: 2 stages x 2 replicas over Gloo."""

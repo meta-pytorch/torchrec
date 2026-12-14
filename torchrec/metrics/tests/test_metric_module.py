@@ -569,56 +569,59 @@ class MetricModuleTest(unittest.TestCase):
             rank=rank,
         )
 
-        mock_optimizer = MockOptimizer()
-        config = dataclasses.replace(
-            DefaultMetricsConfig, state_metrics=[StateMetricEnum.OPTIMIZERS]
-        )
-        metric_module = generate_metric_module(
-            TestMetricModule,
-            metrics_config=config,
-            batch_size=128,
-            world_size=world_size,
-            my_rank=rank,
-            state_metrics_mapping={StateMetricEnum.OPTIMIZERS: mock_optimizer},
-            device=torch.device("cpu"),
-        )
-        value = 12345
-        state_dict = metric_module.state_dict()
-        keys = list(state_dict.keys())
-        for k in state_dict.keys():
-            state_dict[k] = torch.tensor(value, dtype=torch.long).detach()
-        logging.info(f"Metrics state keys = {keys}")
-        metric_module.load_state_dict(state_dict)
-        tc = unittest.TestCase()
-        tc.assertTrue("throughput_metric.warmup_examples" in keys)
-        tc.assertTrue("throughput_metric.total_examples" in keys)
-        tc.assertTrue(
-            "rec_metrics.rec_metrics.0._metrics_computations.0.cross_entropy_sum"
-            in keys
-        )
+        try:
+            mock_optimizer = MockOptimizer()
+            config = dataclasses.replace(
+                DefaultMetricsConfig, state_metrics=[StateMetricEnum.OPTIMIZERS]
+            )
+            metric_module = generate_metric_module(
+                TestMetricModule,
+                metrics_config=config,
+                batch_size=128,
+                world_size=world_size,
+                my_rank=rank,
+                state_metrics_mapping={StateMetricEnum.OPTIMIZERS: mock_optimizer},
+                device=torch.device("cpu"),
+            )
+            value = 12345
+            state_dict = metric_module.state_dict()
+            keys = list(state_dict.keys())
+            for k in state_dict.keys():
+                state_dict[k] = torch.tensor(value, dtype=torch.long).detach()
+            logging.info(f"Metrics state keys = {keys}")
+            metric_module.load_state_dict(state_dict)
+            tc = unittest.TestCase()
+            tc.assertTrue("throughput_metric.warmup_examples" in keys)
+            tc.assertTrue("throughput_metric.total_examples" in keys)
+            tc.assertTrue(
+                "rec_metrics.rec_metrics.0._metrics_computations.0.cross_entropy_sum"
+                in keys
+            )
 
-        # 1. Test sync()
-        metric_module.sync()
-        state_dict = metric_module.state_dict()
-        for k, v in state_dict.items():
-            if k.startswith("rec_metrics."):
-                if k.endswith("has_valid_update"):
-                    tc.assertEqual(v.item(), 1)
-                else:
-                    tc.assertEqual(v.item(), value * world_size)
+            # 1. Test sync()
+            metric_module.sync()
+            state_dict = metric_module.state_dict()
+            for k, v in state_dict.items():
+                if k.startswith("rec_metrics."):
+                    if k.endswith("has_valid_update"):
+                        tc.assertEqual(v.item(), 1)
+                    else:
+                        tc.assertEqual(v.item(), value * world_size)
 
-        # 2. Test unsync()
-        metric_module.unsync()
-        state_dict = metric_module.state_dict()
-        for v in state_dict.values():
-            tc.assertEqual(v.item(), value)
+            # 2. Test unsync()
+            metric_module.unsync()
+            state_dict = metric_module.state_dict()
+            for v in state_dict.values():
+                tc.assertEqual(v.item(), value)
 
-        # 3. Test reset()
-        metric_module.reset()
-        state_dict = metric_module.state_dict()
-        for k, v in state_dict.items():
-            if k.startswith("rec_metrics."):
-                tc.assertEqual(v.item(), 0)
+            # 3. Test reset()
+            metric_module.reset()
+            state_dict = metric_module.state_dict()
+            for k, v in state_dict.items():
+                if k.startswith("rec_metrics."):
+                    tc.assertEqual(v.item(), 0)
+        finally:
+            dist.destroy_process_group()
 
     def test_rank0_checkpointing(self) -> None:
         # Call the tested methods to make code coverage visible to the testing system
@@ -655,82 +658,87 @@ class MetricModuleTest(unittest.TestCase):
             rank=rank,
         )
 
-        mock_optimizer = MockOptimizer()
-        config = dataclasses.replace(
-            DefaultMetricsConfig,
-            rec_metrics={
-                RecMetricEnum.AUC: RecMetricDef(
-                    rec_tasks=[DefaultTaskInfo], window_size=_DEFAULT_WINDOW_SIZE
-                )
-            },
-            state_metrics=[StateMetricEnum.OPTIMIZERS],
-        )
+        try:
+            mock_optimizer = MockOptimizer()
+            config = dataclasses.replace(
+                DefaultMetricsConfig,
+                rec_metrics={
+                    RecMetricEnum.AUC: RecMetricDef(
+                        rec_tasks=[DefaultTaskInfo], window_size=_DEFAULT_WINDOW_SIZE
+                    )
+                },
+                state_metrics=[StateMetricEnum.OPTIMIZERS],
+            )
 
-        metric_module = generate_metric_module(
-            TestMetricModule,
-            metrics_config=config,
-            batch_size=128,
-            world_size=1,
-            my_rank=0,
-            state_metrics_mapping={StateMetricEnum.OPTIMIZERS: mock_optimizer},
-            device=torch.device("cpu"),
-        )
-        tc = unittest.TestCase()
-        tc.assertTrue(isinstance(metric_module.rec_metrics.rec_metrics[0], AUCMetric))
-        tc.assertEqual(
-            len(
+            metric_module = generate_metric_module(
+                TestMetricModule,
+                metrics_config=config,
+                batch_size=128,
+                world_size=1,
+                my_rank=0,
+                state_metrics_mapping={StateMetricEnum.OPTIMIZERS: mock_optimizer},
+                device=torch.device("cpu"),
+            )
+            tc = unittest.TestCase()
+            tc.assertTrue(
+                isinstance(metric_module.rec_metrics.rec_metrics[0], AUCMetric)
+            )
+            tc.assertEqual(
+                len(
+                    # pyrefly: ignore[bad-index, missing-attribute]
+                    metric_module.rec_metrics.rec_metrics[0]
+                    ._metrics_computations[0]
+                    .predictions
+                ),
+                1,  # The predictions state is a list containing 1 tensor value
+            )
+
+            # 1. After the metric module is created
+            tc.assertEqual(
                 # pyrefly: ignore[bad-index, missing-attribute]
                 metric_module.rec_metrics.rec_metrics[0]
                 ._metrics_computations[0]
-                .predictions
-            ),
-            1,  # The predictions state is a list containing 1 tensor value
-        )
+                .labels[0]
+                .size(),
+                (1, 1),
+                # The 1st 1 is the number of tasks; the 2nd 1 is the default value length
+            )
 
-        # 1. After the metric module is created
-        tc.assertEqual(
-            # pyrefly: ignore[bad-index, missing-attribute]
-            metric_module.rec_metrics.rec_metrics[0]
-            ._metrics_computations[0]
-            .labels[0]
-            .size(),
-            (1, 1),
-            # The 1st 1 is the number of tasks; the 2nd 1 is the default value length
-        )
+            metric_module.sync()
+            tc.assertEqual(
+                # pyrefly: ignore[bad-index, missing-attribute]
+                metric_module.rec_metrics.rec_metrics[0]
+                ._metrics_computations[0]
+                .labels[0]
+                .size(),
+                (1, 2),
+            )
 
-        metric_module.sync()
-        tc.assertEqual(
-            # pyrefly: ignore[bad-index, missing-attribute]
-            metric_module.rec_metrics.rec_metrics[0]
-            ._metrics_computations[0]
-            .labels[0]
-            .size(),
-            (1, 2),
-        )
+            metric_module.unsync()
+            tc.assertEqual(
+                # pyrefly: ignore[bad-index, missing-attribute]
+                metric_module.rec_metrics.rec_metrics[0]
+                ._metrics_computations[0]
+                .labels[0]
+                .size(),
+                (1, 1),
+            )
 
-        metric_module.unsync()
-        tc.assertEqual(
-            # pyrefly: ignore[bad-index, missing-attribute]
-            metric_module.rec_metrics.rec_metrics[0]
-            ._metrics_computations[0]
-            .labels[0]
-            .size(),
-            (1, 1),
-        )
-
-        # 2. After the metric module gets reset
-        metric_module.update(gen_test_batch(128))
-        metric_module.reset()
-        metric_module.sync()
-        metric_module.unsync()
-        tc.assertEqual(
-            # pyrefly: ignore[bad-index, missing-attribute]
-            metric_module.rec_metrics.rec_metrics[0]
-            ._metrics_computations[0]
-            .labels[0]
-            .size(),
-            (1, 1),
-        )
+            # 2. After the metric module gets reset
+            metric_module.update(gen_test_batch(128))
+            metric_module.reset()
+            metric_module.sync()
+            metric_module.unsync()
+            tc.assertEqual(
+                # pyrefly: ignore[bad-index, missing-attribute]
+                metric_module.rec_metrics.rec_metrics[0]
+                ._metrics_computations[0]
+                .labels[0]
+                .size(),
+                (1, 1),
+            )
+        finally:
+            dist.destroy_process_group()
 
     def test_initial_states_rank0_checkpointing(self) -> None:
         self._run_multi_process_test(

@@ -20,6 +20,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Set,
     Tuple,
     Type,
     TypeVar,
@@ -48,9 +49,11 @@ from torchrec.distributed.types import (
     compute_storage_usage,
     LazyAwaitable,
     ModuleSharder,
+    ParameterSharding,
     QuantizedCommCodecs,
     ShardedModule,
     ShardedTensorMetadata,
+    ShardingEnv,
     ShardingType,
     ShardMetadata,
     StorageUsageType,
@@ -109,6 +112,63 @@ class EmbeddingComputeKernel(Enum):
     FUSED_TRITON = "fused_triton"
     TRITON_UVM = "triton_uvm"
     UNFUSED_TPU = "unfused_tpu"
+
+
+def output_dtensor_for_table(
+    output_dtensor: bool,
+    is_2d_parallel: bool,
+    compute_kernel: Union[EmbeddingComputeKernel, str],
+    sharding_type: Union[ShardingType, str],
+    table_name: str,
+) -> bool:
+    """
+    Single source of truth for whether a table's weight and optimizer state are
+    exposed as DTensor or ShardedTensor. Shardings (for ``dtensor_metadata``) and
+    ``ShardedEmbeddingCollection`` must both use it so they cannot disagree.
+
+    KEY_VALUE tables have no DTensor support. Under 2D parallelism
+    (``ShardingEnv2D``, i.e. ``DMPCollection``) ROW_WISE sharded KEY_VALUE tables
+    fall back to ShardedTensor over the sharding process group. Every other
+    KEY_VALUE combination with ``output_dtensor`` raises.
+
+    Args:
+        output_dtensor (bool): ``ShardingEnv.output_dtensor`` of the sharding env.
+        is_2d_parallel (bool): whether the sharding env is a ``ShardingEnv2D``.
+        compute_kernel (Union[EmbeddingComputeKernel, str]): the table's compute
+            kernel, as enum or its string value.
+        sharding_type (Union[ShardingType, str]): the table's sharding type, as
+            enum or its string value.
+        table_name (str): table name, used in the error message.
+
+    Returns:
+        bool: True if the table uses DTensor, False if it uses ShardedTensor.
+
+    Raises:
+        ValueError: if ``output_dtensor`` is set for a KEY_VALUE table that is
+            not ROW_WISE sharded under 2D parallelism.
+    """
+    if not output_dtensor:
+        return False
+    kernel = (
+        compute_kernel.value
+        if isinstance(compute_kernel, EmbeddingComputeKernel)
+        else compute_kernel
+    )
+    if kernel != EmbeddingComputeKernel.KEY_VALUE.value:
+        return True
+    sharding = (
+        sharding_type.value
+        if isinstance(sharding_type, ShardingType)
+        else sharding_type
+    )
+    if is_2d_parallel and sharding == ShardingType.ROW_WISE.value:
+        return False
+    raise ValueError(
+        f"KEY_VALUE table {table_name} with {sharding} sharding is not supported "
+        f"with output_dtensor (is_2d_parallel={is_2d_parallel}); only row_wise "
+        "sharding under ShardingEnv2D (DMPCollection) is supported, using "
+        "ShardedTensor"
+    )
 
 
 def compute_kernel_to_embedding_location(
@@ -633,6 +693,32 @@ class BaseEmbeddingSharder(ModuleSharder[M]):
         """
         return compute_storage_usage(
             tensor, compute_device_type, compute_kernel, StorageUsageType.BASE
+        )
+
+    def key_value_l1_grouping_sharding_types(self, module: M) -> Set[str]:
+        """
+        Sharding types for which `key_value_grouped_configs_per_rank` can build
+        `module`'s key-value TBE groups before sharding. The planner books the L1
+        of key-value tables sharded these ways from those groups under
+        `KeyValueL1Booking.POST_PARTITION`. Default: none.
+        """
+        return set()
+
+    def key_value_grouped_configs_per_rank(
+        self,
+        module: M,
+        params: Dict[str, ParameterSharding],
+        env: ShardingEnv,
+    ) -> List[List[GroupedEmbeddingConfig]]:
+        """
+        For each rank of `env`, the key-value (`EmbeddingComputeKernel.KEY_VALUE`)
+        `GroupedEmbeddingConfig`s the module sharded by `params` would build, for
+        the tables of the sharding types `key_value_l1_grouping_sharding_types`
+        declares. Implementations must use the functions sharding itself uses, so
+        that the groups cannot drift from the runtime's.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} declares no key-value L1 grouping"
         )
 
 

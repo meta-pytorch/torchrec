@@ -298,7 +298,11 @@ class KeyedOptimizer(optim.Optimizer):
         """
         for key, param in self.params.items():
             if param.requires_grad:
-                t = torch.zeros_like(param)
+                # An FP32 gradient on FP16 DATA_PARALLEL embedding weights (see
+                # dp_fp32_grad.py) needs a dummy gradient of that dtype. PyTorch builds
+                # without grad_dtype fall back to the param dtype.
+                grad_dtype = getattr(param, "grad_dtype", None) or param.dtype
+                t = torch.zeros_like(param, dtype=grad_dtype)
                 if (
                     sparse_grad_parameter_names is not None
                     and key in sparse_grad_parameter_names

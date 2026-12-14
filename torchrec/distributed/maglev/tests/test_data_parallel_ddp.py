@@ -260,44 +260,6 @@ def _run_unreduced_case(
     )
 
 
-@unittest.skipIf(torch.cuda.device_count() < 4, "Requires four allocated CUDA devices")
-class PassDDPTest(unittest.TestCase):
-    def _run(self, gradient_as_bucket_view: bool, schedule: str = "1f1b") -> None:
-        run_local_multi_process_func(
-            _run_ddp_case,
-            world_size=4,
-            gradient_as_bucket_view=gradient_as_bucket_view,
-            schedule=schedule,
-        )
-
-    def test_1f1b_reduces_once_per_pass_with_bucket_views(self) -> None:
-        self._run(gradient_as_bucket_view=True)
-
-    def test_1f1b_reduces_once_per_pass_without_bucket_views(self) -> None:
-        self._run(gradient_as_bucket_view=False)
-
-    def test_rail_1f1b_ddp_reduces_both_nets_with_bucket_views(self) -> None:
-        self._run(gradient_as_bucket_view=True, schedule="rail_1f1b")
-
-    def test_rail_1f1b_ddp_reduces_both_nets_without_bucket_views(self) -> None:
-        self._run(gradient_as_bucket_view=False, schedule="rail_1f1b")
-
-    def test_rail_zero_bubble_ddp_reduces_both_nets_with_bucket_views(
-        self,
-    ) -> None:
-        self._run(gradient_as_bucket_view=True, schedule="rail_zero_bubble")
-
-    def test_rail_zero_bubble_ddp_reduces_both_nets_without_bucket_views(
-        self,
-    ) -> None:
-        self._run(gradient_as_bucket_view=False, schedule="rail_zero_bubble")
-
-    def test_rail_zero_bubble_ddp_without_weight_accumulation_is_unreduced(
-        self,
-    ) -> None:
-        run_local_multi_process_func(_run_unreduced_case, world_size=4)
-
-
 @unittest.skipIf(partial_devices(4), "each rank binds the CUDA device of its index")
 class PassDDPGlooTest(unittest.TestCase):
     """The 4-GPU parity cases on CPU: 2 stages x 2 replicas over Gloo."""

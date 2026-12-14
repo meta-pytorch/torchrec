@@ -450,6 +450,7 @@ def sparse_dense_matmul_adam_bwd(
     enable_minibatching: bool = False,
 ) -> None:
     """Executes the backward pass and inplace Adam weight, momentum, and velocity update."""
+    opt_prefix = "partial_rowwise_adam" if velocity.ndim == 1 else "adam"
     updated_table, updated_momentum, updated_velocity = (
         torch.tpu.ops.sparse_dense_matmul_grad_with_adam(
             row_pointers,
@@ -467,7 +468,7 @@ def sparse_dense_matmul_adam_bwd(
             device_batch_size=batch_size,
             max_ids_per_partition=max_ids_per_partition,
             max_unique_ids_per_partition=max_unique_ids_per_partition,
-            computation_name=f"adam_{table_name}",
+            computation_name=f"{opt_prefix}_{table_name}",
             enable_minibatching=enable_minibatching,
         )
     )

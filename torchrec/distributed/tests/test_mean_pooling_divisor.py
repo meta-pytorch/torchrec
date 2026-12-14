@@ -21,6 +21,7 @@ from torchrec.distributed.sharding_plan import (
     column_wise,
     construct_module_sharding_plan,
     data_parallel,
+    grid_shard,
     row_wise,
     table_row_wise,
     table_wise,
@@ -55,7 +56,7 @@ class Case(NamedTuple):
     variable_batch: bool = False
 
 
-# The mean-pooling divisor only runs when the EBC has an RW or TWRW MEAN table.
+# The mean-pooling divisor only runs when the EBC has an RW, TWRW or GRID MEAN table.
 CASES: dict[str, Case] = {
     "all_sharding_types": Case(
         [
@@ -103,6 +104,44 @@ CASES: dict[str, Case] = {
         [
             Table("tw_sum", ["f_a", "f_shared"], "tw", SUM),
             Table("rw_mean", ["f_shared", "f_b"], "rw", MEAN),
+        ],
+        variable_batch=True,
+    ),
+    # GRID lookups pool MEAN as SUM, like RW / TWRW.
+    "grid_mean_only": Case(
+        [
+            Table("tw_sum", ["f_a"], "tw", SUM),
+            Table("grid_sum", ["f_b"], "grid", SUM),
+            Table("grid_mean", ["f_c"], "grid", MEAN),
+        ]
+    ),
+    "grid_mean_all_sharding_types": Case(
+        [
+            Table("grid_mean", ["f_grid_mean"], "grid", MEAN),
+            Table("tw_sum", ["f_tw_sum"], "tw", SUM),
+            Table("tw_mean", ["f_tw_mean"], "tw", MEAN),
+            Table("cw_sum", ["f_cw_sum"], "cw", SUM),
+            Table("rw_mean", ["f_rw_mean"], "rw", MEAN),
+            Table("twrw_mean", ["f_twrw_mean"], "twrw", MEAN),
+        ]
+    ),
+    "shared_grid_mean_tw_sum": Case(
+        [
+            Table("grid_mean", ["f_shared"], "grid", MEAN),
+            Table("tw_sum", ["f_shared", "f_a"], "tw", SUM),
+        ]
+    ),
+    "weighted_grid_mean": Case(
+        [
+            Table("tw_sum", ["f_a"], "tw", SUM),
+            Table("grid_mean", ["f_b"], "grid", MEAN),
+        ],
+        weighted=True,
+    ),
+    "variable_batch_grid_mean": Case(
+        [
+            Table("tw_sum", ["f_a", "f_shared"], "tw", SUM),
+            Table("grid_mean", ["f_shared", "f_b"], "grid", MEAN),
         ],
         variable_batch=True,
     ),
@@ -210,6 +249,7 @@ def _compare_sharded_to_unsharded(
         "twrw": lambda: table_row_wise(host_index=0),
         "cw": lambda: column_wise(ranks=list(range(world_size))),
         "dp": lambda: data_parallel(),
+        "grid": lambda: grid_shard(host_indexes=[0]),
     }
     failures: list[str] = []
     for case_name, case in CASES.items():
@@ -326,8 +366,8 @@ class MeanPoolingDivisorUnitTest(unittest.TestCase):
 
 @skip_if_asan_class
 class MeanPoolingDivisorTest(unittest.TestCase):
-    """Sharded EBC must match the unsharded EBC for every embedding when RW or
-    TWRW MEAN tables share the EBC with other sharding types or features."""
+    """Sharded EBC must match the unsharded EBC for every embedding when RW,
+    TWRW or GRID MEAN tables share the EBC with other sharding types or features."""
 
     maxDiff = None
 

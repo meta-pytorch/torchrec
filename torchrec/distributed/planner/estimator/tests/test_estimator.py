@@ -84,6 +84,7 @@ def create_test_context(
     intra_group_size: Optional[int] = None,
     table_num_twrw_groups: int = 1,
     device_bw: float = HBM_MEM_BW,
+    lookup_bw: Optional[float] = None,
     is_pooled: bool = True,
     is_weighted: bool = False,
     comms_bw: float = 1000.0,
@@ -104,6 +105,7 @@ def create_test_context(
         intra_group_size=intra_group_size,
         table_num_twrw_groups=table_num_twrw_groups,
         device_bw=device_bw,
+        lookup_bw=lookup_bw,
         hbm_to_ddr_mem_bw=device_bw,
         is_pooled=is_pooled,
         is_weighted=is_weighted,
@@ -215,6 +217,28 @@ class TableWiseEvaluatorTest(unittest.TestCase):
         ctx = create_test_context(sharding_type=ShardingType.TABLE_WISE.value)
         fwd_compute = self.evaluator.compute_fwd_comp(ctx, self.config)
         self.assertGreater(fwd_compute, 0.0)
+
+    def test_fwd_compute_uses_lookup_bandwidth_for_lookup_bytes(self) -> None:
+        """Test that lookup bytes and other GPU work use separate bandwidths."""
+        ctx = create_test_context(
+            hash_size=0,
+            emb_dim=128,
+            batch_sizes=[1],
+            num_poolings=[1.0],
+            input_lengths=[1.0],
+            world_size=1,
+            local_world_size=1,
+            device_bw=1000.0,
+            lookup_bw=100.0,
+        )
+
+        fwd_compute = self.evaluator.compute_fwd_comp(ctx, self.config)
+
+        input_read_size = 8.0
+        lookup_size = 128 * 4.0
+        output_write_size = 128 * 4.0
+        expected = (input_read_size + output_write_size) / 1000.0 + lookup_size / 100.0
+        self.assertAlmostEqual(fwd_compute, expected)
 
     def test_bwd_compute_is_positive(self) -> None:
         """Test that backward compute time is positive."""
@@ -496,6 +520,26 @@ class EmbeddingPerfEstimatorFactoryTest(unittest.TestCase):
         )
         self.assertIsInstance(estimator, EmbeddingPerfEstimatorV2)
         self.assertEqual(estimator.config.name, "custom_config")
+
+    def test_create_sets_split_triton_uvm_lookup_bw_on_instance(self) -> None:
+        """Test the factory flag turns the split on without changing the class."""
+
+        @EmbeddingPerfEstimatorFactory.register("test_split_lookup_bw_hardware")
+        class TestHardwareConfig(HardwarePerfConfig):
+            pass
+
+        estimator = EmbeddingPerfEstimatorFactory.create(
+            hardware_name="test_split_lookup_bw_hardware",
+            topology=MagicMock(),
+            split_triton_uvm_lookup_bw=True,
+        )
+        self.assertTrue(estimator.config.split_triton_uvm_lookup_bw)
+        self.assertFalse(TestHardwareConfig.split_triton_uvm_lookup_bw)
+        default_estimator = EmbeddingPerfEstimatorFactory.create(
+            hardware_name="test_split_lookup_bw_hardware",
+            topology=MagicMock(),
+        )
+        self.assertFalse(default_estimator.config.split_triton_uvm_lookup_bw)
 
 
 class EmbeddingPerfEstimatorV2Test(unittest.TestCase):

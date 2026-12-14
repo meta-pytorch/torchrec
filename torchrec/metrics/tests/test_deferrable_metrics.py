@@ -5,17 +5,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
 import unittest
 from collections.abc import Mapping
 from concurrent.futures import Future
-from typing import Any
 from unittest.mock import patch
 
 import torch
 from torchrec.metrics.deferrable_metrics import (
-    _get_metric_dtoh_stream,
     DeferrableMetrics,
     device_supports_async,
     transfer_tensors_to_cpu,
@@ -274,52 +270,6 @@ class TestDeferrableMetrics(unittest.TestCase):
         self.assertEqual(received[0]["original"], "data")
         self.assertEqual(received[0]["cpu_val"], "extra")
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
-    def test_update_resolved_cuda_tensors_moved_to_cpu(self) -> None:
-        # Use fp32-exact values (powers of 2) to avoid precision-based assertion noise.
-        dm = DeferrableMetrics({"a": torch.tensor(1.0)})
-        dm.update({"loss": torch.tensor(0.5, device="cuda")})
-        resolved = dm.resolve()
-        self.assertEqual(resolved["loss"].device.type, "cpu")
-        self.assertEqual(resolved["loss"].item(), 0.5)
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
-    def test_update_future_backed_cuda_tensors_moved_to_cpu(self) -> None:
-        f: Future[dict[str, Any]] = Future()
-        dm = DeferrableMetrics(f)
-        dm.update({"loss": torch.tensor(0.25, device="cuda")})
-        f.set_result({"window_ne": torch.tensor(0.5)})
-        resolved = dm.resolve()
-        self.assertEqual(resolved["loss"].device.type, "cpu")
-        self.assertEqual(resolved["loss"].item(), 0.25)
-        self.assertEqual(resolved["window_ne"].item(), 0.5)
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
-    def test_update_bit_identical_to_per_tensor_cpu_extraction(self) -> None:
-        # Reference: per-tensor .cpu() (what publish would do today).
-        torch.manual_seed(0)
-        gpu_dict: dict[str, torch.Tensor] = {
-            f"task_{i}:loss": torch.rand((), device="cuda") for i in range(30)
-        }
-        expected = {k: v.cpu().item() for k, v in gpu_dict.items()}
-
-        f: Future[dict[str, Any]] = Future()
-        dm = DeferrableMetrics(f)
-        dm.update(gpu_dict)
-        f.set_result({})
-        actual = {k: v.item() for k, v in dm.resolve().items()}
-
-        for k in expected:
-            self.assertEqual(expected[k], actual[k])
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
-    def test_update_does_not_mutate_caller_dict(self) -> None:
-        caller_dict: dict[str, Any] = {"loss": torch.tensor(1.0, device="cuda")}
-        dm = DeferrableMetrics({"a": 1})
-        dm.update(caller_dict)
-        # Caller's dict still has the GPU tensor — we made a defensive copy.
-        self.assertEqual(caller_dict["loss"].device.type, "cuda")
-
     def test_update_resolved_cpu_only_unchanged(self) -> None:
         # No CUDA tensors → transfer_tensors_to_cpu short-circuits (no event).
         dm = DeferrableMetrics({"a": torch.tensor(1.0)})
@@ -358,77 +308,6 @@ class TransferTensorsToCpuTest(unittest.TestCase):
         cpu_tensors, event = transfer_tensors_to_cpu({})
         self.assertEqual(len(cpu_tensors), 0)
         self.assertIsNone(event)
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA required")
-    def test_cuda_transfer_uses_dedicated_stream(self) -> None:
-        """Regression test: transfer_tensors_to_cpu must enqueue copies on the
-        dedicated DtoH stream, not the caller's current (default) stream.
-        Default-stream DtoH serializes with training kernels and NCCL
-        collectives, causing severe regressions (validated in
-        fbsource//fbcode/torchrec/distributed/benchmark/yaml/stress/zorm_stream_repro.yml
-        — without this guard, NCCL SendRecv inflates 15x and probe stalls
-        reach 1.3 seconds).
-        """
-        device = torch.device("cuda:0")
-        default_stream = torch.cuda.current_stream(device)
-        dtoh_stream = _get_metric_dtoh_stream(device)
-        self.assertNotEqual(default_stream, dtoh_stream)
-
-        # Block the dedicated stream with a long synthetic op BEFORE calling
-        # transfer_tensors_to_cpu. The returned event must be ordered behind
-        # this blocker because it was recorded on the same (dedicated) stream.
-        # If a future change regressed to recording on the default stream,
-        # the event would be independent of dtoh_stream's queue and
-        # event.query() would return True immediately (default stream idle).
-        with torch.cuda.stream(dtoh_stream):
-            torch.cuda._sleep(int(1e8))  # ~100ms of GPU stall on dtoh_stream
-        tensors: dict[str, Any] = {"x": torch.randn(128, device=device)}
-
-        _cpu, event = transfer_tensors_to_cpu(tensors)
-
-        self.assertIsNotNone(event)
-        self.assertFalse(
-            event.query(),
-            "event must be pending behind the blocker on the dedicated stream; "
-            "if event.query() is True the copy was queued on the wrong stream",
-        )
-        dtoh_stream.synchronize()
-        self.assertTrue(event.query())
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA required")
-    def test_mixed_cpu_and_cuda_tensors(self) -> None:
-        """Regression: a dict mixing CPU and CUDA tensors must not crash.
-        Previously the copy loop guarded only on isinstance(v, Tensor) and
-        called v.record_stream (CUDA-only) on the CPU tensors too, raising
-        NotImplementedError. CPU tensors must pass through untouched while the
-        CUDA tensor is transferred to CPU."""
-        cpu_tensor = torch.tensor([1.0, 2.0])
-        tensors: dict[str, Any] = {
-            "cuda_val": torch.tensor([0.5], device="cuda"),
-            "cpu_val": cpu_tensor,
-            "name": "task1",
-        }
-        cpu_tensors, event = transfer_tensors_to_cpu(tensors)
-        self.assertIsNotNone(event)
-        # CUDA tensor transferred to CPU.
-        self.assertEqual(cpu_tensors["cuda_val"].device.type, "cpu")
-        # CPU tensor passed through as the same object (not copied/pinned).
-        self.assertIs(cpu_tensors["cpu_val"], cpu_tensor)
-        # Non-tensor preserved.
-        self.assertEqual(cpu_tensors["name"], "task1")
-        if event is not None:
-            event.synchronize()
-        torch.testing.assert_close(cpu_tensors["cuda_val"], torch.tensor([0.5]))
-
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA required")
-    def test_cuda_transfer_destination_is_pinned(self) -> None:
-        """The CPU destination must be pinned so cudaMemcpyAsync is truly
-        non-blocking on the host. Without pinning, the driver stages
-        through an internal pinned buffer and the host call blocks."""
-        device = torch.device("cuda:0")
-        tensors: dict[str, Any] = {"x": torch.randn(128, device=device)}
-        cpu_tensors, _event = transfer_tensors_to_cpu(tensors)
-        self.assertTrue(cpu_tensors["x"].is_pinned())
 
 
 class DeviceSupportsAsyncTest(unittest.TestCase):

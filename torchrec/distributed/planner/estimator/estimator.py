@@ -41,6 +41,7 @@ from torchrec.distributed.planner.estimator.annotations import (
 )
 from torchrec.distributed.planner.estimator.types import (
     HardwarePerfConfig,
+    PerfCoefficient,
     ShardPerfContext,
 )
 from torchrec.distributed.planner.types import (
@@ -421,17 +422,16 @@ class EmbeddingShardingPerfEvaluator(ABC):
                 ctx, self._get_comm_data_type_size(ctx, is_fwd=True)
             )
 
-        # Apply coefficients
-        compute_size = (
-            fwd_coeff.input_read_size_multiplier * input_read_size
-            + fwd_coeff.lookup_size_multiplier * embedding_lookup_size
-            + fwd_coeff.embedding_output_multiplier * fwd_output_write_size
-            + fwd_coeff.hash_size_multiplier * ctx.hash_size
+        return _compute_time(
+            fwd_coeff,
+            input_read_size,
+            embedding_lookup_size,
+            fwd_output_write_size,
+            ctx.hash_size,
+            device_bw,
+            block_penalty,
+            lookup_bw=ctx.lookup_bw,
         )
-
-        fwd_compute = compute_size * block_penalty / device_bw
-
-        return fwd_compute
 
     def use_min_dim_for_lookup(self, config: HardwarePerfConfig) -> bool:
         """
@@ -520,13 +520,15 @@ class EmbeddingShardingPerfEvaluator(ABC):
         if bwd_coeff is not None:
             # Use bwd_coeff based approach if backward coefficients are defined
             device_bw = self._get_device_bw(ctx=ctx, config=config)
-            compute_size = (
-                bwd_coeff.input_read_size_multiplier * input_read_size
-                + bwd_coeff.lookup_size_multiplier * embedding_lookup_size
-                + bwd_coeff.embedding_output_multiplier * output_write_size
-                + bwd_coeff.hash_size_multiplier * ctx.hash_size
+            bwd_compute = _compute_time(
+                bwd_coeff,
+                input_read_size,
+                embedding_lookup_size,
+                output_write_size,
+                ctx.hash_size,
+                device_bw,
+                lookup_bw=ctx.lookup_bw,
             )
-            bwd_compute = compute_size / device_bw
         else:
             # Use default approach if backward coefficients are not defined
             # Priority: config override -> ctx (from topology)
@@ -1720,6 +1722,8 @@ class EmbeddingPerfEstimator(ShardEstimator):
         )
         if self._use_linear_regression_prefetch_estimate:
             logger.info("use_linear_regression_prefetch_estimate is enabled.")
+        if self._config.split_triton_uvm_lookup_bw:
+            logger.info("split_triton_uvm_lookup_bw is enabled.")
 
     @property
     def config(self) -> HardwarePerfConfig:
@@ -1874,6 +1878,7 @@ class EmbeddingPerfEstimatorFactory:
         constraints: Optional[Dict[str, ParameterConstraints]] = None,
         use_batch_inputs_for_expected_cache_fetches: bool = False,
         use_linear_regression_prefetch_estimate: bool = False,
+        split_triton_uvm_lookup_bw: bool = False,
     ) -> EmbeddingPerfEstimator:
         """
         Create an EmbeddingPerfEstimatorV2 for the specified hardware.
@@ -1888,6 +1893,7 @@ class EmbeddingPerfEstimatorFactory:
                 If False (default), uses expected_miss_rate * expected_unique_lookups.
             use_linear_regression_prefetch_estimate: If True, enables linear regression
                 based prefetch time estimation using hardware-specific coefficients.
+            split_triton_uvm_lookup_bw: Turns on the Triton UVM lookup bandwidth split.
 
         Returns:
             EmbeddingPerfEstimator instance configured for the hardware
@@ -1906,6 +1912,8 @@ class EmbeddingPerfEstimatorFactory:
 
         config_cls = cls._registry[name_lower]
         config = config_cls()
+        if split_triton_uvm_lookup_bw:
+            config.split_triton_uvm_lookup_bw = True
         logger.info(
             f" EmbeddingPerfEstimatorFactory is creating the Perf Estimator for {hardware_name} "
         )
@@ -2030,6 +2038,36 @@ class TableColumnWiseInferenceEvaluator(
 
 class GridShardInferenceEvaluator(InferenceShardingPerfEvaluator, GridShardEvaluator):
     pass
+
+
+def _compute_time(
+    coeff: PerfCoefficient,
+    input_read_size: float,
+    lookup_size: float,
+    output_write_size: float,
+    hash_size: float,
+    device_bw: float,
+    block_penalty: float = 1.0,
+    lookup_bw: Optional[float] = None,
+) -> float:
+    """Weight each byte count by its coefficient and charge the total at device_bw."""
+    if lookup_bw is not None:
+        other_size = (
+            coeff.input_read_size_multiplier * input_read_size
+            + coeff.embedding_output_multiplier * output_write_size
+            + coeff.hash_size_multiplier * hash_size
+        )
+        return (
+            other_size / device_bw
+            + coeff.lookup_size_multiplier * lookup_size / lookup_bw
+        ) * block_penalty
+    compute_size = (
+        coeff.input_read_size_multiplier * input_read_size
+        + coeff.lookup_size_multiplier * lookup_size
+        + coeff.embedding_output_multiplier * output_write_size
+        + coeff.hash_size_multiplier * hash_size
+    )
+    return compute_size * block_penalty / device_bw
 
 
 def compute_block_usage_penalty(embedding_dim: int) -> float:

@@ -41,6 +41,7 @@ from torchrec.distributed.ddp_comm_hooks import (
     StreamCompressState,
 )
 from torchrec.distributed.embedding import ShardedEmbeddingCollection
+from torchrec.distributed.embedding_types import EmbeddingComputeKernel
 from torchrec.distributed.logging_handlers import log_two_dim_sharding_config
 from torchrec.distributed.mc_embedding_modules import (
     BaseShardedManagedCollisionEmbeddingCollection,
@@ -1387,12 +1388,14 @@ class DMPCollection(DistributedModelParallel):
                         sharding_strategy=submodule_config.sharding_strategy,
                         device_mesh_backend_override=submodule_config.device_mesh_backend_override,
                         reuse_process_groups=submodule_config.reuse_process_groups,
+                        excluded_from_sync=submodule_config.excluded_from_sync,
                     )
                 )
 
         self._ctxs: List[DMPCollectionContext] = [
             self._default_ctx
         ] + self._submodule_ctxs
+        self._validate_key_value_tables_excluded_from_sync(self._ctxs, world_size)
 
         pg_cache: List[
             Tuple[
@@ -1472,6 +1475,49 @@ class DMPCollection(DistributedModelParallel):
             and rs_awaitable_hook_module is not None
         ):
             self._register_sparse_arch_forward_hook(rs_awaitable_hook_module)
+
+    @staticmethod
+    def _validate_key_value_tables_excluded_from_sync(
+        contexts: List[DMPCollectionContext], world_size: int
+    ) -> None:
+        """
+        KEY_VALUE tables are not synced across replicas by ``sync()`` (only
+        ``SplitTableBatchedEmbeddingBagsCodegen`` and MC-ZCH modules are), so a
+        context holding them must either have a single replica or be
+        ``excluded_from_sync`` and reconcile its replicas by other means.
+        Otherwise replicas silently drift apart and checkpoint dedup keeps only
+        one replica's copy.
+
+        Args:
+            contexts (List[DMPCollectionContext]): contexts before plan
+                consolidation, so each plan only holds its own modules.
+            world_size (int): global world size.
+
+        Raises:
+            ValueError: if a context with more than one replica that is not
+                excluded from sync has a KEY_VALUE table.
+        """
+        for ctx in contexts:
+            if ctx.excluded_from_sync or world_size // ctx.sharding_group_size <= 1:
+                continue
+            kv_tables = [
+                f"{module_path}.{table_name}"
+                for module_path, module_plan in ctx.plan.plan.items()
+                if isinstance(module_plan, dict)
+                for table_name, param_sharding in module_plan.items()
+                if getattr(param_sharding, "compute_kernel", None)
+                == EmbeddingComputeKernel.KEY_VALUE.value
+            ]
+            if kv_tables:
+                raise ValueError(
+                    f"KEY_VALUE tables {kv_tables} are in a DMPCollection context "
+                    f"(module={ctx.module}) with "
+                    f"{world_size // ctx.sharding_group_size} replicas that is "
+                    "synced by DMPCollection.sync(), which does not sync "
+                    "KEY_VALUE tables. Set excluded_from_sync=True on its "
+                    "DMPCollectionConfig and keep replicas consistent by other "
+                    "means, or use a single replica."
+                )
 
     def _shard_modules_impl(
         self,
@@ -1554,6 +1600,11 @@ class DMPCollection(DistributedModelParallel):
         """
         # We sync per context to use the right all reduce process group.
         for ctx in self._ctxs:
+            # Contexts flagged excluded_from_sync reconcile their replica weights by other
+            # means (e.g. every batch) and must not be periodically all-reduced here.
+            if ctx.excluded_from_sync:
+                continue
+
             if len(ctx.hash_zch_modules) > 0:
                 # Do syncing of managed collision modules.
                 self._sync_mcc_modules(ctx, include_optimizer_state)
@@ -2103,9 +2154,22 @@ class DMPCollection(DistributedModelParallel):
 
         This is called once after _group_sharded_modules() to avoid rebuilding
         these mappings on every sync() call. The cached mappings are stored
-        in each context for use during sync operations.
+        in each context for use during sync operations. Contexts flagged
+        excluded_from_sync never sync, so they are skipped; they must not hold
+        managed-collision tables, whose hash identities need periodic sync.
         """
         for context in contexts:
+            if context.excluded_from_sync:
+                for emb_kernel, _ in context.modules_to_sync:
+                    if isinstance(
+                        emb_kernel, BaseShardedManagedCollisionEmbeddingCollection
+                    ):
+                        raise ValueError(
+                            "excluded_from_sync=True is not supported for modules with "
+                            "managed-collision tables: their hash identities need "
+                            "periodic replica sync"
+                        )
+                continue
             weights_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = defaultdict(list)
             optimizer_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = defaultdict(
                 list

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 from torch_tpu._internal import pallas  # pyrefly: ignore[missing-import]
 from torchrec.experimental.torch_tpu.pallas import (
@@ -20,6 +22,7 @@ from torchrec.experimental.torch_tpu.pallas import (
     pooled_lookup_padded,
     segment_csr,
 )
+from torchrec.experimental.torch_tpu.tpu_utils import tpu_defer_never
 
 _fwd = pallas.jax_op("torchrec_pallas::embedding_lookup", lookup.embedding_lookup_jax)
 _bwd_tc = pallas.jax_op(
@@ -45,6 +48,10 @@ _pooled_batched_offset_fwd = pallas.jax_op(
     "torchrec_pallas::embedding_pooled_batched_lookup_offset",
     pooled_lookup_offset.embedding_pooled_batched_lookup_jax,
 )
+_pooled_batched_offset_zipf_fwd = pallas.jax_op(
+    "torchrec_pallas::embedding_pooled_batched_lookup_offset_zipf",
+    pooled_lookup_offset.embedding_pooled_batched_lookup_zipf_jax,
+)
 _pooled_batched_offset_bwd = pallas.jax_op(
     "torchrec_pallas::embedding_pooled_batched_lookup_offset_bwd",
     pooled_lookup_offset.embedding_pooled_batched_lookup_bwd_jax,
@@ -66,6 +73,71 @@ _permute_pooled_embs_tc_bwd = pallas.jax_op(
     "torchrec_pallas::permute_pooled_embs_backward",
     permute_embs.permute_pooled_embs_tc_bwd,
 )
+_take_axis1_tc = pallas.jax_op(
+    "torchrec_pallas::take_axis1_tc",
+    permute_embs.take_axis1_tc,
+)
+
+_MAX_PERMUTE_COL_CACHE = 64
+_PERMUTE_COL_CACHE: dict[
+    tuple[int, int, int, int, int, str],
+    tuple[
+        weakref.ReferenceType[torch.Tensor],
+        weakref.ReferenceType[torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+    ],
+] = {}
+
+
+def _get_cached_col_perms(
+    offset_dim_list: torch.Tensor,
+    permute_list: torch.Tensor,
+    width: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (
+        offset_dim_list.data_ptr(),
+        permute_list.data_ptr(),
+        offset_dim_list._version,
+        permute_list._version,
+        width,
+        str(device),
+    )
+    hit = _PERMUTE_COL_CACHE.get(key)
+    if hit is not None:
+        ref_off, ref_perm, col_t, inv_t = hit
+        if ref_off() is offset_dim_list and ref_perm() is permute_list:
+            return col_t, inv_t
+        _PERMUTE_COL_CACHE.pop(key, None)
+
+    in_off = offset_dim_list.detach().to("cpu", dtype=torch.int64).tolist()
+    perm = permute_list.detach().to("cpu", dtype=torch.int64).tolist()
+    if len(perm) != len(in_off) - 1:
+        raise NotImplementedError("Subset permutations are not supported")
+    col_perm: list[int] = []
+    for p_idx in perm:
+        col_perm.extend(range(in_off[p_idx], in_off[p_idx + 1]))
+    if len(col_perm) != width:
+        raise ValueError(
+            f"Permuted column count {len(col_perm)} does not match width {width}"
+        )
+    inv_perm = [0] * width
+    for out_c, in_c in enumerate(col_perm):
+        inv_perm[in_c] = out_c
+    col_t = torch.tensor(col_perm, dtype=torch.int32, device=device)
+    inv_t = torch.tensor(inv_perm, dtype=torch.int32, device=device)
+    if len(_PERMUTE_COL_CACHE) >= _MAX_PERMUTE_COL_CACHE:
+        _PERMUTE_COL_CACHE.clear()
+    _PERMUTE_COL_CACHE[key] = (
+        weakref.ref(offset_dim_list),
+        weakref.ref(permute_list),
+        col_t,
+        inv_t,
+    )
+    return col_t, inv_t
+
+
 _batch_index_select_sc = pallas.jax_op(
     "torchrec_pallas::batch_index_select_dim0",
     batch_index.batch_index_select_sc,
@@ -78,8 +150,20 @@ _generate_vbe_metadata = pallas.jax_op(
     "torchrec_pallas::generate_vbe_row_output_offsets",
     generate_vbe_metadata.generate_vbe_metadata_sc,
 )
+_build_vbe_row_offsets_op = pallas.jax_op(
+    "torchrec_pallas::build_vbe_row_offsets",
+    generate_vbe_metadata.build_vbe_row_offsets_jax,
+)
 
 
+@tpu_defer_never
+def build_vbe_row_offsets_tpu(
+    cap_bags: int, b_offsets: torch.Tensor, deltas: torch.Tensor
+) -> torch.Tensor:
+    return _build_vbe_row_offsets_op(cap_bags, b_offsets, deltas)
+
+
+@tpu_defer_never
 def generate_vbe_row_output_offsets_tpu(
     B_offsets,
     B_offsets_rank_per_feature,
@@ -210,6 +294,20 @@ def embedding_pooled_batched_lookup_offset_tpu(
     row_output_offsets=None,
 ):
     vbe_options = _vbe_options(row_output_offsets, emb_dim)
+    # These parameters would need to be optimized for different scenario
+    if (
+        weights.dtype == torch.float32
+        and row_output_offsets is None
+        and (weights.numel() // emb_dim) <= 250_000
+        and indices.numel() >= 1_048_576
+    ):
+        return _pooled_batched_offset_zipf_fwd(
+            indices=indices,
+            offsets=offsets,
+            dev_weights=weights,
+            row_offsets=row_offsets,
+            emb_dim=emb_dim,
+        )
     return _pooled_batched_offset_fwd(
         indices=indices,
         offsets=offsets,
@@ -241,6 +339,7 @@ def embedding_pooled_batched_lookup_offset_fused_adagrad_tpu(
     )
 
 
+@tpu_defer_never
 def embedding_pooled_batched_lookup_offset_adagrad_update_tpu(
     grad_out,
     indices,
@@ -298,20 +397,26 @@ def embedding_pooled_batched_lookup_offset_backward_tpu(
     )
 
 
-def permute_pooled_embs_tpu(pooled_embs, offset_dim_list, permute_list):
-    return _permute_pooled_embs_tc_fwd(
-        pooled_embs=pooled_embs,
-        offset_dim_list=offset_dim_list,
-        permute_list=permute_list,
+def permute_pooled_embs_tpu(
+    pooled_embs: torch.Tensor,
+    offset_dim_list: torch.Tensor,
+    permute_list: torch.Tensor,
+) -> torch.Tensor:
+    col_t, _ = _get_cached_col_perms(
+        offset_dim_list, permute_list, pooled_embs.shape[1], pooled_embs.device
     )
+    return _take_axis1_tc(x=pooled_embs, col_idx=col_t)
 
 
-def permute_pooled_embs_backward_tpu(grad_out, offset_dim_list, permute_list):
-    return _permute_pooled_embs_tc_bwd(
-        grad_out=grad_out,
-        offset_dim_list=offset_dim_list,
-        permute_list=permute_list,
+def permute_pooled_embs_backward_tpu(
+    grad_out: torch.Tensor,
+    offset_dim_list: torch.Tensor,
+    permute_list: torch.Tensor,
+) -> torch.Tensor:
+    _, inv_t = _get_cached_col_perms(
+        offset_dim_list, permute_list, grad_out.shape[1], grad_out.device
     )
+    return _take_axis1_tc(x=grad_out, col_idx=inv_t)
 
 
 def permute_pooled_embs_sparse_core_tpu(
@@ -366,6 +471,7 @@ def batch_index_select_dim0_backward_tpu_impl(
 
 lib: torch.library.Library = torch.library.Library("torchrec", "IMPL")
 lib.impl("generate_vbe_row_output_offsets", generate_vbe_row_output_offsets_tpu, "TPU")
+lib.impl("build_vbe_row_offsets", build_vbe_row_offsets_tpu, "TPU")
 lib.impl("embedding_lookup", embedding_lookup_tpu, "TPU")
 lib.impl("embedding_lookup_backward", embedding_lookup_backward_tpu, "TPU")
 lib.impl("embedding_pooled_lookup", embedding_pooled_lookup_tpu, "TPU")

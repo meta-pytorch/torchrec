@@ -97,6 +97,7 @@ from torchrec.distributed.comm import get_local_rank
 from torchrec.distributed.composable.table_batched_embedding_slice import (
     TableBatchedEmbeddingSlice,
 )
+from torchrec.distributed.dp_fp32_grad import DpFp32GradDenseLookup
 from torchrec.distributed.embedding_kernel import (
     _weight_init_on_cpu_from_config,
     _weights_may_be_off_plan_device,
@@ -117,6 +118,7 @@ from torchrec.distributed.fused_params import (
     fused_param_enable_fs_2d_async_allgather,
     get_embedding_table_index_type,
     get_embedding_table_offset_type,
+    should_use_dp_fp32_grad,
 )
 from torchrec.distributed.shards_wrapper import LocalShardsWrapper
 from torchrec.distributed.types import (
@@ -731,6 +733,88 @@ def _res_grid_ship_hbm_rows(  # noqa: C901
         )
 
 
+def _ssd_tbe_weights_precision(config: GroupedEmbeddingConfig) -> SparseType:
+    fused_params = config.fused_params or {}
+    if "weights_precision" in fused_params:
+        return fused_params["weights_precision"]
+    return data_type_to_sparse_type(config.data_type)
+
+
+def _ssd_tbe_cache_sets(
+    config: GroupedEmbeddingConfig, device: torch.device | None
+) -> Tuple[int, int, float | None]:
+    """
+    The L1 cache sets an SSD TBE built for ``config`` gets: before and after the
+    ``max_l1_cache_size`` cap that ``_populate_ssd_tbe_params`` applies, and the
+    unrounded set count that cap allows (None without a cap).
+    """
+    fused_params = config.fused_params or {}
+    if "cache_sets" in fused_params:
+        cache_sets: int = fused_params["cache_sets"]
+    else:
+        cache_load_factor = fused_params.get("cache_load_factor") or 0.2
+        local_rows_sum: int = sum(table.local_rows for table in config.embedding_tables)
+        cache_sets = max(
+            int(cache_load_factor * local_rows_sum / get_cache_assoc(device)), 1
+        )
+    if "max_l1_cache_size" not in fused_params:
+        return cache_sets, cache_sets, None
+    l1_cache_size = fused_params["max_l1_cache_size"] * 1024 * 1024
+    max_dim: int = max(table.local_cols for table in config.embedding_tables)
+    weight_precision_bytes = _ssd_tbe_weights_precision(config).bit_rate() / 8
+    max_cache_sets: float = (
+        l1_cache_size / get_cache_assoc(device) / weight_precision_bytes / max_dim
+    )
+    return cache_sets, min(cache_sets, int(max_cache_sets)), max_cache_sets
+
+
+def key_value_l1_device_bytes(
+    config: GroupedEmbeddingConfig, device: torch.device | None = None
+) -> int:
+    """
+    Device bytes of the L1 cache an SSD TBE (``EmbeddingComputeKernel.KEY_VALUE``)
+    built for ``config`` allocates: ``cache_sets * associativity`` slots, each one
+    row of ``max(local_cols)`` weights plus its slot state (``lxu_cache_state`` and
+    ``lru_state``, int64 each, and the int32 ``lxu_cache_locking_counter`` under a
+    prefetch pipeline). ``max_l1_cache_size`` caps the weights only, so this can
+    exceed it.
+
+    Not counted: the TBE's two eviction buffers. They are unified (managed)
+    memory of the L1's shape, so how much of them is resident on the device is up
+    to the driver's migration, not the allocation. Virtual tables, whose cache rows
+    also hold optimizer state, are not supported.
+
+    ``max_physical_l1_cache_size_mb``, when set, is passed through to the SSD TBE,
+    which caps ``cache_sets`` at ``MB * 2**20 // (assoc * element size *
+    cache_row_dim)`` and raises when that is below one set; it is applied here the
+    same way.
+
+    ``device`` is the one the TBE will use; ``None`` reads the associativity of the
+    current CUDA device, or fbgemm's default when there is none.
+    """
+    if config.is_using_virtual_table():
+        raise ValueError(
+            f"key_value_l1_device_bytes does not support virtual tables: {config.table_names()}"
+        )
+    fused_params = config.fused_params or {}
+    assoc = get_cache_assoc(device)
+    element_size = _ssd_tbe_weights_precision(config).bit_rate() // 8
+    row_dim = max(table.local_cols for table in config.embedding_tables)
+    _, cache_sets, _ = _ssd_tbe_cache_sets(config, device)
+    physical_mb = fused_params.get("max_physical_l1_cache_size_mb")
+    if physical_mb is not None:
+        max_physical_sets = (physical_mb * 1024 * 1024) // (
+            assoc * element_size * row_dim
+        )
+        if max_physical_sets < 1:
+            raise ValueError(
+                "max_physical_l1_cache_size_mb must fit at least one physical cache set"
+            )
+        cache_sets = min(cache_sets, max_physical_sets)
+    slot_state_bytes = 8 + 8 + (4 if fused_params.get("prefetch_pipeline") else 0)
+    return cache_sets * assoc * (element_size * row_dim + slot_state_bytes)
+
+
 def _populate_ssd_tbe_params(  # noqa: C901
     config: GroupedEmbeddingConfig,
     device: torch.device | None = None,
@@ -766,24 +850,19 @@ def _populate_ssd_tbe_params(  # noqa: C901
             f"Dropping {invalid_keys} since they are not valid SSD TBE params."
         )
 
-    # populate number cache sets, aka number of rows of the cache space
-    if "cache_sets" not in ssd_tbe_params:
-        cache_load_factor = fused_params.get("cache_load_factor")
-        if cache_load_factor:
-            cache_load_factor = fused_params.get("cache_load_factor")
-            logger.info(
-                f"Using cache load factor from fused params dict: {cache_load_factor}"
-            )
-        else:
-            cache_load_factor = 0.2
-
-        local_rows_sum: int = sum(table.local_rows for table in config.embedding_tables)
-        cache_assoc = get_cache_assoc(device)
-        ssd_tbe_params["cache_sets"] = max(
-            # pyrefly: ignore [unsupported-operation]
-            int(cache_load_factor * local_rows_sum / cache_assoc),
-            1,
+    # populate number cache sets, aka number of rows of the cache space, capped by
+    # max_l1_cache_size (key_value_l1_device_bytes sizes the L1 from the same helper)
+    if "cache_sets" not in ssd_tbe_params and fused_params.get("cache_load_factor"):
+        logger.info(
+            f"Using cache load factor from fused params dict: {fused_params.get('cache_load_factor')}"
         )
+    cache_sets, capped_cache_sets, max_cache_sets = _ssd_tbe_cache_sets(config, device)
+    if capped_cache_sets < cache_sets:
+        logger.warning(
+            f"cache_sets {cache_sets} is larger than max_cache_sets {max_cache_sets} calculated "
+            "by max_l1_cache_size, cap at max_cache_sets instead"
+        )
+    ssd_tbe_params["cache_sets"] = capped_cache_sets
 
     # populate init min and max
     if config.is_using_virtual_table():
@@ -818,21 +897,6 @@ def _populate_ssd_tbe_params(  # noqa: C901
     if "weights_precision" not in ssd_tbe_params:
         weights_precision = data_type_to_sparse_type(config.data_type)
         ssd_tbe_params["weights_precision"] = weights_precision
-
-    if "max_l1_cache_size" in fused_params:
-        l1_cache_size = fused_params.get("max_l1_cache_size") * 1024 * 1024
-        max_dim: int = max(table.local_cols for table in config.embedding_tables)
-        weight_precision_bytes = ssd_tbe_params["weights_precision"].bit_rate() / 8
-        max_cache_sets = (
-            l1_cache_size / get_cache_assoc(device) / weight_precision_bytes / max_dim
-        )  # 100MB
-
-        if ssd_tbe_params["cache_sets"] > int(max_cache_sets):
-            logger.warning(
-                f"cache_sets {ssd_tbe_params['cache_sets']} is larger than max_cache_sets {max_cache_sets} calculated "
-                "by max_l1_cache_size, cap at max_cache_sets instead"
-            )
-            ssd_tbe_params["cache_sets"] = int(max_cache_sets)
 
     if "kvzch_tbe_config" in fused_params and config.is_using_virtual_table():
         ssd_tbe_params["kvzch_tbe_config"] = fused_params.get("kvzch_tbe_config")
@@ -3321,7 +3385,13 @@ _pinned_trimmer: Optional[_PinnedHostCacheTrimmer] = None
 _pinned_trimmer_initialized: bool = False
 
 
-def _maybe_trim_pinned_host_cache() -> None:
+def maybe_trim_pinned_host_cache() -> None:
+    """Counts a call, if TORCHREC_KVZCH_PINNED_TRIM_MIN_IDLE_GB is set, of a trimmer
+    of PyTorch's caching host allocator shared by the process: every
+    TORCHREC_KVZCH_PINNED_TRIM_EVERY_N_CALLS calls (default 100), and at most once per
+    TORCHREC_KVZCH_PINNED_TRIM_MIN_INTERVAL_SECS (default 900), it releases the idle
+    cached pinned blocks if at least that many GiB of them are idle. The KVZCH
+    enrichment cache calls it from its forward."""
     global _pinned_trimmer, _pinned_trimmer_initialized
     if float(os.environ.get(_PINNED_TRIM_MIN_IDLE_GB_ENV, "0")) <= 0:
         return
@@ -3331,13 +3401,13 @@ def _maybe_trim_pinned_host_cache() -> None:
         if _pinned_trimmer is not None:
             logger.info(
                 f"{_PINNED_TRIM_MIN_IDLE_GB_ENV} set: trimming idle cached pinned"
-                " host memory from the KVZCH enrichment cache forward"
+                " host memory"
             )
     if _pinned_trimmer is not None and not torch.compiler.is_compiling():
         _pinned_trimmer.maybe_trim()
 
 
-def _maybe_start_host_mem_logger() -> None:
+def maybe_start_host_mem_logger() -> None:
     """Log per-NUMA-node memory and /proc/vmstat reclaim/NUMA counters every
     TORCHREC_KVZCH_HOST_MEM_LOG_SECS seconds from local rank 0 (host-wide view)."""
     global _host_mem_logger_started
@@ -3372,7 +3442,7 @@ class ZeroCollisionEmbeddingEnrichmentCache(ZeroCollisionKeyValueEmbedding):
             backend_type,
             True,  # embedding_cache_mode
         )
-        _maybe_start_host_mem_logger()
+        maybe_start_host_mem_logger()
 
     @property
     def direct_backend_gather_enabled(self) -> bool:
@@ -3410,7 +3480,7 @@ class ZeroCollisionEmbeddingEnrichmentCache(ZeroCollisionKeyValueEmbedding):
         self.emb_module.reset_enrichment_cache()
 
     def forward(self, features: KeyedJaggedTensor) -> torch.Tensor:
-        _maybe_trim_pinned_host_cache()
+        maybe_trim_pinned_host_cache()
         # in the case of embedding_cache_mode, we don't need backward pass, so call forward in no_grad mode
         with torch.no_grad():
             return super().forward(features)
@@ -6343,6 +6413,9 @@ class ShardedBatchedFusedEmbeddingBag(BatchedFusedEmbeddingBag):
 
 
 class BatchedDenseEmbeddingBag(BaseBatchedEmbeddingBag[torch.Tensor]):
+    # Class-level default so instances restored without __init__ still have it.
+    _dp_fp32_grad: bool = False
+
     def __init__(
         self,
         config: GroupedEmbeddingConfig,
@@ -6377,6 +6450,39 @@ class BatchedDenseEmbeddingBag(BaseBatchedEmbeddingBag[torch.Tensor]):
             )
         )
         self.init_parameters()
+        # DATA_PARALLEL tables only: the lookup is then reduced by
+        # dp_fp32_grad.register_dp_fp32_grad_allreduce instead of DDP. FP32 weights
+        # already get an FP32 gradient from plain autograd.
+        self._dp_fp32_grad = (
+            should_use_dp_fp32_grad(fused_params)
+            and weights_precision != SparseType.FP32
+        )
+        if self._dp_fp32_grad:
+            self._emb_module.weights.grad_dtype = torch.float32
+
+    def forward(
+        self,
+        features: KeyedJaggedTensor,
+        vbe_output: Optional[torch.Tensor] = None,
+        vbe_output_offsets: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if not self._dp_fp32_grad:
+            return super().forward(features, vbe_output, vbe_output_offsets)
+        weights = features.weights_or_none()
+        if weights is not None and not torch.is_floating_point(weights):
+            weights = None
+        return DpFp32GradDenseLookup.apply(
+            self._emb_module.weights,
+            features.values().to(self._embedding_table_index_type),
+            features.offsets().to(self._embedding_table_offset_type),
+            weights,
+            self._emb_module,
+            (
+                features.stride_per_key_per_rank()
+                if features.variable_stride_per_key()
+                else None
+            ),
+        )
 
     @property
     def emb_module(

@@ -48,6 +48,7 @@ from torchrec.distributed.embedding_types import (
     DPLookupAwaitable,
     EmbeddingComputeKernel,
     KJTList,
+    output_dtensor_for_table,
     ShardedEmbeddingModule,
     ShardingType,
 )
@@ -293,6 +294,7 @@ def create_sharding_infos_by_sharding_device_group(
                         ),
                         enable_embedding_update=config.enable_embedding_update,
                         grouped_int4_group_size=config.grouped_int4_group_size,
+                        kv_zch_gpu_bucket_wise=config.kv_zch_gpu_bucket_wise,
                     ),
                     param_sharding=parameter_sharding,
                     param=param,
@@ -376,6 +378,8 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
         use_gather_select: bool = False,
         use_gather_select_per_sharding: Optional[Dict[str, bool]] = None,
         use_sorted_select: bool = False,
+        sorted_select_direct_rows: bool = False,
+        sorted_select_batch_segment_rows: bool = False,
         resize_awaitables: Optional[List[Awaitable[torch.Tensor]]] = None,
         use_packed_jagged_tensor: bool = False,
         use_lean_gather_backward: bool = False,
@@ -392,6 +396,8 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
         self._use_gather_select = use_gather_select
         self._use_gather_select_per_sharding = use_gather_select_per_sharding
         self._use_sorted_select = use_sorted_select
+        self._sorted_select_direct_rows = sorted_select_direct_rows
+        self._sorted_select_batch_segment_rows = sorted_select_batch_segment_rows
         self._resize_awaitables = resize_awaitables
         self._use_packed_jagged_tensor = use_packed_jagged_tensor
         self._use_lean_gather_backward = use_lean_gather_backward
@@ -457,6 +463,8 @@ class EmbeddingCollectionAwaitable(LazyAwaitable[Dict[str, JaggedTensor]]):
                     seq_vbe_ctx=seq_vbe_ctx,
                     use_gather_select=use_gather_select,
                     use_sorted_select=self._use_sorted_select,
+                    sorted_select_direct_rows=self._sorted_select_direct_rows,
+                    sorted_select_batch_segment_rows=self._sorted_select_batch_segment_rows,
                     use_lean_gather_backward=self._use_lean_gather_backward,
                 )
             jt_dict.update(constructed_jagged_tensors)
@@ -646,6 +654,10 @@ class ShardedEmbeddingCollection(
             module.use_gather_select_per_sharding()
         )
         self._use_sorted_select: bool = module.use_sorted_select()
+        self._sorted_select_direct_rows: bool = module.sorted_select_direct_rows()
+        self._sorted_select_batch_segment_rows: bool = (
+            module.sorted_select_batch_segment_rows()
+        )
         self._use_lean_gather_backward: bool = module.use_lean_gather_backward()
         self._inverse_indices_permute_per_sharding: Optional[List[torch.Tensor]] = None
         self._skip_missing_weight_key: List[str] = []
@@ -786,6 +798,7 @@ class ShardedEmbeddingCollection(
                                 table_name, config
                             ),
                             grouped_int4_group_size=config.grouped_int4_group_size,
+                            kv_zch_gpu_bucket_wise=config.kv_zch_gpu_bucket_wise,
                         ),
                         param_sharding=parameter_sharding,
                         param=param,
@@ -1077,6 +1090,7 @@ class ShardedEmbeddingCollection(
                 # whenever state_dict is called
                 # reference: ƒbgs _gen_named_parameters_by_table_ssd_pmt
                 self.embeddings[table_name].register_parameter("weight", tbe_slice)
+        sharded_tensor_fallback_tables: List[str] = []
         for table_name in self._model_parallel_name_to_local_shards.keys():
             local_shards = self._model_parallel_name_to_local_shards[table_name]
             shards_wrapper_map = self._model_parallel_name_to_shards_wrapper[table_name]
@@ -1097,9 +1111,17 @@ class ShardedEmbeddingCollection(
                         EmptyFusedOptimizer()
                     ]
 
-            if self._output_dtensor:
-                assert _model_parallel_name_to_compute_kernel[table_name] not in {
-                    EmbeddingComputeKernel.KEY_VALUE.value,
+            compute_kernel = _model_parallel_name_to_compute_kernel[table_name]
+            # must agree with the sharding's dtensor_metadata decision, which
+            # determines whether lookup.state_dict() above yields DTensor or ST
+            if output_dtensor_for_table(
+                self._output_dtensor,
+                isinstance(self._env, ShardingEnv2D),
+                compute_kernel,
+                none_throws(self.module_sharding_plan[table_name]).sharding_type,
+                table_name,
+            ):
+                assert compute_kernel not in {
                     EmbeddingComputeKernel.SSD_VIRTUAL_TABLE.value,
                     EmbeddingComputeKernel.DRAM_VIRTUAL_TABLE.value,
                     EmbeddingComputeKernel.DRAM_SSD_VIRTUAL_TABLE.value,
@@ -1146,6 +1168,8 @@ class ShardedEmbeddingCollection(
                         )
                     )
             else:
+                if self._output_dtensor:
+                    sharded_tensor_fallback_tables.append(table_name)
                 # created ShardedTensors once in init, use in post_state_dict_hook
                 # note: at this point kvstore backed tensors don't own valid snapshots, so no read
                 # access is allowed on them.
@@ -1180,6 +1204,16 @@ class ShardedEmbeddingCollection(
                         ),
                     )
                 )
+
+        if sharded_tensor_fallback_tables:
+            logger.warning(
+                f"ShardingEnv2D requests DTensor state, but row_wise KEY_VALUE "
+                f"tables {sharded_tensor_fallback_tables} use ShardedTensor over the "
+                "sharding process group. DMPCollection.sync() does not sync "
+                "KEY_VALUE tables across replicas; their DMPCollection context "
+                "must set excluded_from_sync=True and keep replicas consistent "
+                "by other means."
+            )
 
         def extract_sharded_kvtensors(
             module: ShardedEmbeddingCollection,
@@ -1769,6 +1803,8 @@ class ShardedEmbeddingCollection(
             use_gather_select=self._use_gather_select,
             use_gather_select_per_sharding=self._use_gather_select_per_sharding,
             use_sorted_select=self._use_sorted_select,
+            sorted_select_direct_rows=self._sorted_select_direct_rows,
+            sorted_select_batch_segment_rows=self._sorted_select_batch_segment_rows,
             use_packed_jagged_tensor=self._use_packed_jagged_tensor,
             use_lean_gather_backward=self._use_lean_gather_backward,
         )
@@ -1875,6 +1911,8 @@ class ShardedEmbeddingCollection(
             use_gather_select=self._use_gather_select,
             use_gather_select_per_sharding=self._use_gather_select_per_sharding,
             use_sorted_select=self._use_sorted_select,
+            sorted_select_direct_rows=self._sorted_select_direct_rows,
+            sorted_select_batch_segment_rows=self._sorted_select_batch_segment_rows,
             use_packed_jagged_tensor=self._use_packed_jagged_tensor,
             use_lean_gather_backward=self._use_lean_gather_backward,
             resize_awaitables=resize_awaitables,

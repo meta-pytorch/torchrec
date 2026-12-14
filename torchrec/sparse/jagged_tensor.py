@@ -5,8 +5,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
-
 import abc
 import logging
 import operator
@@ -532,6 +530,23 @@ def _optional_mask(
 @torch.fx.wrap
 def _arange(*args, **kwargs) -> torch.Tensor:
     return torch.arange(*args, **kwargs)
+
+
+@torch.jit.unused
+def _use_known_kjt_output_size(device_type: str) -> bool:
+    is_tpu = device_type == "tpu"
+    if torch._utils_internal.DISABLE_JUSTKNOBS:
+        return is_tpu
+
+    try:
+        return torch._utils_internal.justknobs_check(
+            "ai_infra/apf:torchrec_kjt_known_output_size",
+            default=is_tpu,
+            switchval=device_type,
+        )
+    except TypeError:
+        # PyTorch builds without switchval support fall back to the device type.
+        return is_tpu
 
 
 def _permute_tensor_by_segments(
@@ -1521,7 +1536,9 @@ def _length_per_key_from_stride_per_key(
     lengths: torch.Tensor, stride_per_key: List[int]
 ) -> List[int]:
     ret: List[int] = []
-    if _use_segment_sum_csr(stride_per_key):
+    if _use_segment_sum_csr(stride_per_key) or (
+        lengths.device.type == "tpu" and len(stride_per_key) > 0
+    ):
         stride_per_key_offsets = _to_offsets(
             _pin_and_move(
                 torch.tensor(stride_per_key, dtype=torch.int32), lengths.device
@@ -1815,6 +1832,12 @@ def _maybe_compute_kjt_to_jt_dict(
         return jt_dict
 
     _jt_dict: Dict[str, JaggedTensor] = {}
+    if values.device.type == "tpu":
+        total_len = sum(length_per_key)
+        if values.size(0) > total_len:
+            values = values[:total_len]
+        if weights is not None and weights.size(0) > total_len:
+            weights = weights[:total_len]
     if not torch.jit.is_scripting() and is_pt2_compiling():
         cat_size = 0
         total_size = values.size(0)
@@ -3127,26 +3150,26 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
             stride_per_key_tensor = _pin_and_move(
                 torch.tensor(stride_per_key), self.device()
             )
-            is_tpu = self.device().type == "tpu"
+            use_known_output_size = self.device().type == "tpu"
             if not torch.jit.is_scripting():
-                is_tpu = is_tpu or (
-                    getattr(torch, "tpu", None) is not None
-                    and torch.accelerator.current_accelerator(check_available=True)
-                    == torch.device("tpu")
-                )
+                use_known_output_size = _use_known_kjt_output_size(self.device().type)
             permuted_lengths, _ = _permute_tensor_by_segments(
                 self.lengths(),
                 stride_per_key_tensor,
                 indices_tensor,
                 None,
-                sum(stride_per_key[i] for i in indices) if is_tpu else None,
+                (
+                    sum(stride_per_key[i] for i in indices)
+                    if use_known_output_size
+                    else None
+                ),
             )
             permuted_values, permuted_weights = _permute_tensor_by_segments(
                 self.values(),
                 length_per_key_tensor,
                 indices_tensor,
                 self.weights_or_none(),
-                permuted_length_per_key_sum if is_tpu else None,
+                permuted_length_per_key_sum if use_known_output_size else None,
             )
         elif is_torchdynamo_compiling() and not torch.jit.is_scripting():
             (
@@ -3543,36 +3566,38 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
                 torch.ops.fbgemm.asynchronous_complete_cumsum(stride_per_rank_per_key)
             )
 
-            cumsum_lengths = torch.ops.fbgemm.asynchronous_complete_cumsum(lengths)
+            if lengths.device.type == "tpu" and lengths.numel() > 0:
+                length_per_key_tensor = torch.ops.fbgemm.segment_sum_csr(
+                    1, strides_cumsum, lengths
+                )
+            else:
+                cumsum_lengths = torch.ops.fbgemm.asynchronous_complete_cumsum(lengths)
 
-            length_per_key_tensor = (
-                cumsum_lengths[strides_cumsum[1:]] - cumsum_lengths[strides_cumsum[:-1]]
-            )
+                length_per_key_tensor = (
+                    cumsum_lengths[strides_cumsum[1:]]
+                    - cumsum_lengths[strides_cumsum[:-1]]
+                )
 
             with record_function("## dist_init:recat_values vb ##"):
                 if recat is not None:
-                    is_tpu = lengths.device.type == "tpu"
+                    use_known_output_size = lengths.device.type == "tpu"
                     if not torch.jit.is_scripting():
-                        is_tpu = is_tpu or (
-                            getattr(torch, "tpu", None) is not None
-                            and torch.accelerator.current_accelerator(
-                                check_available=True
-                            )
-                            == torch.device("tpu")
+                        use_known_output_size = _use_known_kjt_output_size(
+                            lengths.device.type
                         )
                     lengths, _ = _permute_tensor_by_segments(
                         lengths,
                         stride_per_rank_per_key,
                         torch.jit._unwrap_optional(recat),
                         None,
-                        lengths.numel() if is_tpu else None,
+                        lengths.numel() if use_known_output_size else None,
                     )
                     values, weights = _permute_tensor_by_segments(
                         values,
                         length_per_key_tensor,
                         torch.jit._unwrap_optional(recat),
                         weights,
-                        values.numel() if is_tpu else None,
+                        values.numel() if use_known_output_size else None,
                     )
 
             if stride_per_key_per_rank.numel() == 0:

@@ -14,7 +14,7 @@ from jax.experimental.pallas import tpu as pltpu, tpu_sc as plsc
 
 
 @functools.partial(jax.jit, static_argnames=["batch_size"])
-def segment_sum_csr_sc(
+def segment_sum_csr_sc(  # noqa: C901
     batch_size: int,
     csr_seg: jax.Array,
     values: jax.Array,
@@ -46,22 +46,25 @@ def segment_sum_csr_sc(
     )
     num_subcores = sc.num_cores * sc.num_subcores
     NL = 16
-    SEGMENT_GATHER_LEN = NL
+    CHUNK_LEN = 1024
 
-    # Parallelism strategy:assign each segment to a sub-core and sum through with the lanes
+    # Adaptive Split-K across subcores: when numb_segments < num_subcores (e.g. 1-2
+    # huge UHM VBE segments), split each segment across multiple subcores so all
+    # SparseCore subcores stay busy; when numb_segments >= num_subcores, 1 split/seg.
     numb_segments = len(csr_seg) - 1
-    n_blocks = (numb_segments + num_subcores - 1) // num_subcores
+    splits_per_seg = max(1, num_subcores // max(1, numb_segments))
+    total_workers = numb_segments * splits_per_seg
+    n_blocks = (total_workers + num_subcores - 1) // num_subcores
 
-    # Pad the arrays, or make them match the tile size
-    batch_size_arr = jnp.full((NL,), batch_size, dtype=jnp.int32)
     csr_seg = jnp.repeat(csr_seg, NL)
 
-    # Pad csr_seg till the end
-    pad_right = (-values.shape[0]) % NL
-    values = jnp.pad(values, (0, pad_right), constant_values=0)
+    # Pad values on the right to a multiple of CHUNK_LEN so aligned slice DMAs stay in bounds.
+    pad_right = (-values.shape[0]) % CHUNK_LEN
+    if pad_right > 0:
+        values = jnp.pad(values, (0, pad_right), constant_values=0)
 
     @pl.kernel(  # pyrefly: ignore [missing-attribute]
-        out_type=jax.ShapeDtypeStruct((numb_segments,), values.dtype),
+        out_type=jax.ShapeDtypeStruct((total_workers,), values.dtype),
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
             use_tc_tiling_on_sc=False,  # pyrefly: ignore [unexpected-keyword]
@@ -69,106 +72,129 @@ def segment_sum_csr_sc(
         ),
         scratch_types=[
             pltpu.VMEM((NL,), jnp.int32),
-            pltpu.VMEM((NL,), jnp.int32),
-            pltpu.VMEM((SEGMENT_GATHER_LEN,), values.dtype),
-            pltpu.VMEM((SEGMENT_GATHER_LEN,), jnp.int32),
+            pltpu.VMEM((2, CHUNK_LEN), values.dtype),
             pltpu.VMEM((NL,), values.dtype),
+            pltpu.SemaphoreType.DMA((2,)),
         ],
         name="segment_sum_csr_sc",
         mesh=mesh,
     )
     def _kernel(
-        batch_size_hbm,
         csr_seg_hbm,
         values_hbm,
         sum_arr_out,
-        batch_size_vmem,
         csr_seg_vmem,
         values_vmem,
-        indices_vmem,
         summation_buffer_vmem,
+        sem,
     ):
-
         @functools.partial(
             pltpu.emit_pipeline,
             grid=(n_blocks,),
         )
         def _inner():
-            # Grab the global subcore ID across all sparse cores.
             core_index = jax.lax.axis_index("c")
             subcore_in_core = jax.lax.axis_index("s")
             subcore_id = core_index * sc.num_subcores + subcore_in_core
-            # Grab the segment-id
-            segment_id = pl.program_id(0) * num_subcores + subcore_id
+            worker_id = pl.program_id(0) * num_subcores + subcore_id
 
-            @pl.when(segment_id < numb_segments)
-            def _valid_segment():
-                # Grab the start and end indices
+            @pl.when(worker_id < total_workers)
+            def _valid_worker():
+                segment_id = worker_id // splits_per_seg
+                split_id = worker_id % splits_per_seg
+
                 segment_id_tile = pl.multiple_of(segment_id * NL, NL)
                 pltpu.sync_copy(
                     csr_seg_hbm.at[pl.ds(segment_id_tile, NL)], csr_seg_vmem
                 )
                 start_id = csr_seg_vmem[...][0]
 
-                segment_id_tile = pl.multiple_of((segment_id + 1) * NL, NL)
-                pltpu.sync_copy(
-                    csr_seg_hbm.at[pl.ds(segment_id_tile, NL)], csr_seg_vmem
-                )
+                next_id_tile = pl.multiple_of((segment_id + 1) * NL, NL)
+                pltpu.sync_copy(csr_seg_hbm.at[pl.ds(next_id_tile, NL)], csr_seg_vmem)
                 end_id = csr_seg_vmem[...][0]
 
-                # Grab batch-size
-                batch_size_tile = pl.multiple_of(0, NL)
-                pltpu.sync_copy(
-                    batch_size_hbm.at[pl.ds(batch_size_tile, NL)], batch_size_vmem
-                )
-                batch_size = batch_size_vmem[...][0]
+                start_elem = start_id * batch_size
+                end_elem = end_id * batch_size
+                seg_len = jnp.maximum(end_elem - start_elem, 0)
+                per_split = (seg_len + splits_per_seg - 1) // splits_per_seg
+                lo = jnp.minimum(start_elem + split_id * per_split, end_elem)
+                hi = jnp.minimum(lo + per_split, end_elem)
 
-                # Grab the segments in term of chunks
-                segment_length = (end_id - start_id) * batch_size
-                numb_chunks = (
-                    segment_length + SEGMENT_GATHER_LEN - 1
-                ) // SEGMENT_GATHER_LEN
+                first_chunk = lo // CHUNK_LEN
+                last_chunk = (hi + CHUNK_LEN - 1) // CHUNK_LEN
+                num_chunks = jnp.maximum(last_chunk - first_chunk, 0)
 
-                # Float value
                 summation_buffer_vmem[...] = jnp.zeros(
                     (NL,), dtype=summation_buffer_vmem.dtype
                 )
 
-                @pl.loop(0, numb_chunks)
-                def _gather_segment_chunk(i):
-                    # Might have to check valid chunk as well
-                    @pl.when(i * SEGMENT_GATHER_LEN < segment_length)
-                    def _valid():
-                        chunk_start = start_id * batch_size + i * SEGMENT_GATHER_LEN
-                        positions = chunk_start + jnp.arange(
-                            SEGMENT_GATHER_LEN, dtype=jnp.int32
-                        )
-                        valid = positions < end_id * batch_size
-                        indices_vmem[...] = jnp.where(valid, positions, -1)
+                def _start_chunk(c, slot):
+                    base = pl.multiple_of((first_chunk + c) * CHUNK_LEN, CHUNK_LEN)
+                    pltpu.make_async_copy(
+                        values_hbm.at[pl.ds(base, CHUNK_LEN)],
+                        values_vmem.at[slot],
+                        sem.at[slot],
+                    ).start()
 
-                        # Grab the values  values
-                        pltpu.sync_copy(
-                            values_hbm.at[plsc.Indices(indices_vmem, ignored_value=-1)],
-                            values_vmem,
-                        )
+                def _wait_chunk(c, slot):
+                    base = pl.multiple_of((first_chunk + c) * CHUNK_LEN, CHUNK_LEN)
+                    pltpu.make_async_copy(
+                        values_hbm.at[pl.ds(base, CHUNK_LEN)],
+                        values_vmem.at[slot],
+                        sem.at[slot],
+                    ).wait()
 
-                        @pl.loop(0, SEGMENT_GATHER_LEN, step=NL)
-                        def _summation(j):
-                            segment_pos = (
-                                chunk_start + jnp.arange(NL, dtype=jnp.int32) + j
+                @pl.when(num_chunks > 0)
+                def _run_chunks():
+                    _start_chunk(0, 0)
+
+                    @pl.loop(0, num_chunks)
+                    def _chunk_loop(c):
+                        cur_slot = c & 1
+                        next_slot = cur_slot ^ 1
+
+                        @pl.when(c + 1 < num_chunks)
+                        def _prefetch():
+                            _start_chunk(c + 1, next_slot)
+
+                        _wait_chunk(c, cur_slot)
+                        base = (first_chunk + c) * CHUNK_LEN
+                        is_interior = (base >= lo) & (base + CHUNK_LEN <= hi)
+
+                        @pl.when(is_interior)
+                        def _sum_interior():
+                            @pl.loop(
+                                0,
+                                CHUNK_LEN,
+                                step=NL,
+                                init_carry=summation_buffer_vmem[...],
                             )
-                            segment_valid = segment_pos < batch_size * end_id
+                            def _acc_full(j, acc):
+                                return acc + values_vmem[cur_slot, pl.ds(j, NL)]
 
-                            values_lane = values_vmem[pl.ds(j, NL)]
-                            summation_buffer_vmem[...] += jnp.where(
-                                segment_valid, values_lane, 0
+                            summation_buffer_vmem[...] = _acc_full
+
+                        @pl.when(~is_interior)
+                        def _sum_boundary():
+                            @pl.loop(
+                                0,
+                                CHUNK_LEN,
+                                step=NL,
+                                init_carry=summation_buffer_vmem[...],
                             )
+                            def _acc_masked(j, acc):
+                                pos = base + j + jnp.arange(NL, dtype=jnp.int32)
+                                valid = (pos >= lo) & (pos < hi)
+                                return acc + jnp.where(
+                                    valid, values_vmem[cur_slot, pl.ds(j, NL)], 0
+                                )
+
+                            summation_buffer_vmem[...] = _acc_masked
 
                 output = jnp.sum(summation_buffer_vmem[...])
-                # Need to broadcast this output to a vmem reference to use sync_copy
                 summation_buffer_vmem[...] = jnp.broadcast_to(output, (NL,))
                 csr_seg_vmem[...] = jnp.where(
-                    jnp.arange(NL, dtype=jnp.int32) == 0, segment_id, -1
+                    jnp.arange(NL, dtype=jnp.int32) == 0, worker_id, -1
                 )
                 pltpu.sync_copy(
                     summation_buffer_vmem,
@@ -177,4 +203,7 @@ def segment_sum_csr_sc(
 
         _inner()
 
-    return _kernel(batch_size_arr, csr_seg, values)
+    partials = _kernel(csr_seg, values)
+    if splits_per_seg > 1:
+        return jnp.sum(partials.reshape(numb_segments, splits_per_seg), axis=1)
+    return partials

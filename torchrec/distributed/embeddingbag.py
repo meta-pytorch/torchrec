@@ -38,6 +38,10 @@ from torch.distributed._tensor import DTensor
 from torch.nn.modules.module import _IncompatibleKeys
 from torch.nn.parallel import DistributedDataParallel
 from torchrec.distributed.comm import get_local_size
+from torchrec.distributed.dp_fp32_grad import (
+    lookup_uses_dp_fp32_grad,
+    register_dp_fp32_grad_allreduce,
+)
 from torchrec.distributed.embedding_kernel import _any_weights_off_plan_device
 from torchrec.distributed.embedding_lookup import (
     GroupedPooledEmbeddingsLookup,
@@ -54,6 +58,7 @@ from torchrec.distributed.embedding_types import (
     BaseEmbeddingSharder,
     DPLookupAwaitable,
     EmbeddingComputeKernel,
+    GroupedEmbeddingConfig,
     KJTList,
     ShardedEmbeddingModule,
 )
@@ -84,7 +89,10 @@ from torchrec.distributed.sharding.dynamic_sharding import (
 )
 from torchrec.distributed.sharding.grid_sharding import GridPooledEmbeddingSharding
 from torchrec.distributed.sharding.rw_sharding import RwPooledEmbeddingSharding
-from torchrec.distributed.sharding.tw_sharding import TwPooledEmbeddingSharding
+from torchrec.distributed.sharding.tw_sharding import (
+    BaseTwEmbeddingSharding,
+    TwPooledEmbeddingSharding,
+)
 from torchrec.distributed.sharding.twcw_sharding import TwCwPooledEmbeddingSharding
 from torchrec.distributed.sharding.twrw_sharding import TwRwPooledEmbeddingSharding
 from torchrec.distributed.shards_wrapper import (
@@ -397,6 +405,9 @@ def create_sharding_infos_by_sharding_device_group(
                     grouped_int4_group_size=getattr(
                         config, "grouped_int4_group_size", 0
                     ),
+                    kv_zch_gpu_bucket_wise=getattr(
+                        config, "kv_zch_gpu_bucket_wise", False
+                    ),
                 ),
                 param_sharding=parameter_sharding,
                 param=param,
@@ -432,7 +443,7 @@ def construct_output_kt(
 
 
 class VariableBatchEmbeddingBagCollectionAwaitable(
-    LazyGetItemMixin[str, torch.Tensor], LazyAwaitable[KeyedTensor]
+    LazyGetItemMixin[str, torch.Tensor], LazyAwaitable[KeyedTensor], Multistreamable
 ):
     def __init__(
         self,
@@ -460,6 +471,22 @@ class VariableBatchEmbeddingBagCollectionAwaitable(
         self._module_fqn = module_fqn
         self._sharding_types = sharding_types
         self._resize_awaitables = resize_awaitables
+
+    def record_stream(self, stream: torch.Stream) -> None:
+        if self._result is not None:
+            values = self._result.values()
+            if values.device.type in ("cuda", "mtia"):
+                values.record_stream(stream)
+            return
+        for awaitable in self._awaitables:
+            if isinstance(awaitable, Multistreamable):
+                awaitable.record_stream(stream)
+        for tensor in (
+            self._inverse_indices[1],
+            self._inverse_indices_permute_indices,
+        ):
+            if tensor is not None and tensor.device.type in ("cuda", "mtia"):
+                tensor.record_stream(stream)
 
     def _wait_impl(self) -> KeyedTensor:
         embeddings = []
@@ -498,7 +525,7 @@ class VariableBatchEmbeddingBagCollectionAwaitable(
 
 
 class EmbeddingBagCollectionAwaitable(
-    LazyGetItemMixin[str, Tensor], LazyAwaitable[KeyedTensor]
+    LazyGetItemMixin[str, Tensor], LazyAwaitable[KeyedTensor], Multistreamable
 ):
     def __init__(
         self,
@@ -516,6 +543,16 @@ class EmbeddingBagCollectionAwaitable(
         self._module_fqn = module_fqn
         self._sharding_types = sharding_types
         self._resize_awaitables = resize_awaitables
+
+    def record_stream(self, stream: torch.Stream) -> None:
+        if self._result is not None:
+            values = self._result.values()
+            if values.device.type in ("cuda", "mtia"):
+                values.record_stream(stream)
+            return
+        for awaitable in self._awaitables:
+            if isinstance(awaitable, Multistreamable):
+                awaitable.record_stream(stream)
 
     def _wait_impl(self) -> KeyedTensor:
         embeddings = []
@@ -746,9 +783,11 @@ class ShardedEmbeddingBagCollection(
             self._table_names.append(config.name)
             self._table_name_to_config[config.name] = config
 
+            # These lookups pool MEAN as SUM. The EBC divides by bag length later.
             if table_name_to_parameter_sharding[config.name].sharding_type in [
                 ShardingType.TABLE_ROW_WISE.value,
                 ShardingType.ROW_WISE.value,
+                ShardingType.GRID_SHARD.value,
             ]:
                 self._pooling_type_to_rs_features[config.pooling.value].extend(
                     config.feature_names
@@ -928,6 +967,12 @@ class ShardedEmbeddingBagCollection(
                 if self._skip_data_parallel_grad_sync:
                     init_data_parallel_state(lookup, self._env.process_group)
                     continue
+                # Skip the DDP wrapping as it does not support fp32 grad on fp16 weight which is used by FUSED Kernel
+                # Register all reduce hooks for Data Parallel since DDP wrap is skiped
+                if lookup_uses_dp_fp32_grad(lookup):
+                    init_data_parallel_state(lookup, self._env.process_group)
+                    register_dp_fp32_grad_allreduce(lookup, self._env.process_group)
+                    continue
                 self._lookups[i] = DistributedDataParallel(
                     module=lookup,
                     device_ids=(
@@ -1062,6 +1107,9 @@ class ShardedEmbeddingBagCollection(
                     ),
                     grouped_int4_group_size=getattr(
                         config, "grouped_int4_group_size", 0
+                    ),
+                    kv_zch_gpu_bucket_wise=getattr(
+                        config, "kv_zch_gpu_bucket_wise", False
                     ),
                 ),
                 param_sharding=parameter_sharding,
@@ -1814,8 +1862,8 @@ class ShardedEmbeddingBagCollection(
             keyed_tensor_ordering.append(self._kjt_key_indices[key])
         self._kt_key_ordering = torch.tensor(keyed_tensor_ordering, device=self._device)
 
-        # One entry per output embedding (KeyedTensor key): only RW / TWRW MEAN
-        # embeddings are pooled as SUM by the lookup and need the divisor.
+        # One entry per output embedding (KeyedTensor key): only RW / TWRW / GRID
+        # MEAN embeddings are pooled as SUM by the lookup and need the divisor.
         embedding_name_to_table: Dict[str, str] = {}
         for config, names in zip(
             self._embedding_bag_configs,
@@ -2512,6 +2560,53 @@ class EmbeddingBagCollectionSharder(BaseEmbeddingSharder[EmbeddingBagCollection]
             for name, param in module.embedding_bags.named_parameters()
         }
 
+    def key_value_l1_grouping_sharding_types(
+        self, module: EmbeddingBagCollection
+    ) -> Set[str]:
+        return {ShardingType.TABLE_WISE.value, ShardingType.COLUMN_WISE.value}
+
+    def key_value_grouped_configs_per_rank(
+        self,
+        module: EmbeddingBagCollection,
+        params: Dict[str, ParameterSharding],
+        env: ShardingEnv,
+    ) -> List[List[GroupedEmbeddingConfig]]:
+        """
+        Builds the groups with `ShardedEmbeddingBagCollection`'s own
+        `create_grouped_sharding_infos` and `create_embedding_bag_sharding`, as its
+        constructor does, without building lookups or touching any weight. Like
+        the constructor, it fills empty `feature_names` and the `optimizer` key of
+        the parameters' `_optimizer_kwargs` in place, to the same values.
+        """
+        declared = self.key_value_l1_grouping_sharding_types(module)
+        configs_per_rank: List[List[GroupedEmbeddingConfig]] = [
+            [] for _ in range(env.world_size)
+        ]
+        for (
+            sharding_type,
+            sharding_infos,
+        ) in ShardedEmbeddingBagCollection.create_grouped_sharding_infos(
+            module, params, "embedding_bags.", self.fused_params
+        ).items():
+            if sharding_type not in declared:
+                continue
+            sharding = ShardedEmbeddingBagCollection.create_embedding_bag_sharding(
+                sharding_infos, env, permute_embeddings=True
+            )
+            if not isinstance(sharding, BaseTwEmbeddingSharding):
+                raise TypeError(
+                    f"{sharding_type} sharding {type(sharding).__name__} does not expose its TBE groups"
+                )
+            for rank, configs in enumerate(
+                sharding.grouped_embedding_configs_per_rank()
+            ):
+                configs_per_rank[rank].extend(
+                    config
+                    for config in configs
+                    if config.compute_kernel == EmbeddingComputeKernel.KEY_VALUE
+                )
+        return configs_per_rank
+
     def reshard(
         self,
         sharded_module: ShardedEmbeddingBagCollection,
@@ -2827,8 +2922,9 @@ def _create_mean_pooling_divisor(
 ) -> torch.Tensor:
     """
     Builds the divisor that `_apply_mean_pooling` applies to the whole output
-    KeyedTensor. Only RW / TWRW MEAN embeddings are pooled as SUM by the lookup
-    and get their bag length (or summed weights); every other embedding gets 1.
+    KeyedTensor. Only RW / TWRW / GRID MEAN embeddings are pooled as SUM by the
+    lookup and get their bag length (or summed weights); every other embedding
+    gets 1.
 
     `rs_mean_embedding_mask` has one entry per output embedding, in
     `embedding_names` order, so a feature shared by tables of different sharding
@@ -2911,7 +3007,7 @@ def _apply_mean_pooling(
     keyed_tensor: KeyedTensor, divisor: torch.Tensor
 ) -> KeyedTensor:
     """
-    Apply mean pooling to pooled embeddings in RW/TWRW sharding schemes.
+    Apply mean pooling to pooled embeddings in RW/TWRW/GRID sharding schemes.
     This function is applied as a callback to the awaitable
     """
     with record_function("## ebc apply mean pooling ##"):

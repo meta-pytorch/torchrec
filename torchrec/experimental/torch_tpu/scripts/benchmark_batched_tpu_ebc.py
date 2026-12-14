@@ -25,10 +25,10 @@ import torch_tpu  # noqa: F401
 from torch_tpu._internal import sync
 from torchrec.distributed.test_utils.test_model import ModelInput
 from torchrec.experimental.torch_tpu.modules.embedding_modules import (
-    _bucket_index_count,
     PallasTableBatchedEmbeddingBags,
 )
 from torchrec.experimental.torch_tpu.pallas import impl as pallas_impl  # noqa: F401
+from torchrec.experimental.torch_tpu.tpu_utils import bucket_capacity
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 
@@ -125,7 +125,7 @@ def _benchmark(
             num_tables, pooling_factor, dim, seed + request_index
         )
         num_indices = indices_cpu.numel()
-        bucket = _bucket_index_count(num_indices)
+        bucket = bucket_capacity(num_indices, min_capacity=16384)
         if bucket != num_indices:
             indices_cpu = torch.nn.functional.pad(
                 indices_cpu, (0, bucket - num_indices)
