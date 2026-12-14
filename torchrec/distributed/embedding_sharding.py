@@ -9,6 +9,7 @@
 import abc
 import copy
 import logging
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import filterfalse
@@ -141,6 +142,16 @@ logger: logging.Logger = logging.getLogger(__name__)
 class _MaxFeaturesPerTBE(NamedTuple):
     cap: int
     marker: str
+
+
+# `TORCHREC_MAX_FEATURES_PER_TBE` sets the cap, and
+# `TORCHREC_MAX_FEATURES_PER_TBE_MARKER` sets the feature-name substring that
+# selects the buckets it applies to; there is no default marker. Unset, empty or
+# "0" disables the cap. Each `group_tables` call reads both variables once. Set
+# them identically on every rank: each rank groups the tables of all ranks, and
+# the input and output dists depend on that grouping.
+MAX_FEATURES_PER_TBE_ENV: str = "TORCHREC_MAX_FEATURES_PER_TBE"
+MAX_FEATURES_PER_TBE_MARKER_ENV: str = "TORCHREC_MAX_FEATURES_PER_TBE_MARKER"
 
 
 # torch.Tensor.to can not be fx symbolic traced as it does not go through __torch_dispatch__ => fx.wrap it
@@ -614,10 +625,35 @@ def _get_grouped_bag_size_hints(
 
 def _max_features_per_tbe_override() -> Optional[_MaxFeaturesPerTBE]:
     """
-    Per-TBE feature cap applied by `group_tables`, or None to leave grouping
-    unchanged.
+    Read the per-TBE feature cap and its feature-name marker from the environment.
+
+    Returns None when the cap is disabled. Raises ValueError for a malformed or
+    incomplete configuration rather than silently training without the cap.
     """
-    return None
+    raw = os.environ.get(MAX_FEATURES_PER_TBE_ENV, "")
+    if raw in ("", "0"):
+        return None
+    try:
+        cap = int(raw)
+    except ValueError:
+        cap = 0
+    if cap < 1:
+        raise ValueError(
+            f"{MAX_FEATURES_PER_TBE_ENV}={raw!r} is not a positive integer. Unset "
+            f"it, or set it to 0, to disable the per-TBE feature cap."
+        )
+    marker = os.environ.get(MAX_FEATURES_PER_TBE_MARKER_ENV, "")
+    if not marker:
+        raise ValueError(
+            f"{MAX_FEATURES_PER_TBE_ENV}={cap} is set but "
+            f"{MAX_FEATURES_PER_TBE_MARKER_ENV} is not. The cap applies only to "
+            "TBE grouping buckets holding a feature whose name contains the "
+            "marker, and there is no default marker. If you do not want to cap "
+            f"features per TBE, unset {MAX_FEATURES_PER_TBE_ENV}. If you do, set "
+            f"{MAX_FEATURES_PER_TBE_MARKER_ENV} to the feature-name substring that "
+            "selects the tables to cap."
+        )
+    return _MaxFeaturesPerTBE(cap, marker)
 
 
 def _split_group_on_feature_cap(

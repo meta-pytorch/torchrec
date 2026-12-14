@@ -54,6 +54,8 @@ from torchrec.distributed.embedding_sharding import (
     _prefetch_and_cached,
     _set_sharding_context_post_a2a,
     group_tables,
+    MAX_FEATURES_PER_TBE_ENV,
+    MAX_FEATURES_PER_TBE_MARKER_ENV,
 )
 from torchrec.distributed.embedding_types import (
     GroupedEmbeddingConfig,
@@ -1265,6 +1267,51 @@ class TestMaxFeaturesPerTBE(unittest.TestCase):
         with _feature_cap(2, marker="F3_FIR_"):
             groups = group_tables([tables])[0]
         self.assertEqual([g.num_features() for g in groups], [2, 2])
+
+
+class TestMaxFeaturesPerTBEEnv(unittest.TestCase):
+    """Covers reading the per-TBE feature cap from the environment."""
+
+    def _groups(self, env: Dict[str, str]) -> List[GroupedEmbeddingConfig]:
+        with patch.dict(os.environ, env):
+            return group_tables([_cap_test_tables(7)])[0]
+
+    def test_unset_empty_or_zero_cap_disables(self) -> None:
+        with patch.dict(os.environ):
+            os.environ.pop(MAX_FEATURES_PER_TBE_ENV, None)
+            self.assertEqual(len(group_tables([_cap_test_tables(7)])[0]), 1)
+        for value in ("", "0"):
+            with self.subTest(value=value):
+                groups = self._groups({MAX_FEATURES_PER_TBE_ENV: value})
+                self.assertEqual(len(groups), 1)
+
+    def test_cap_and_marker_split_marked_buckets(self) -> None:
+        groups = self._groups(
+            {MAX_FEATURES_PER_TBE_ENV: "3", MAX_FEATURES_PER_TBE_MARKER_ENV: _MARKER}
+        )
+        self.assertEqual([g.num_features() for g in groups], [3, 3, 1])
+
+    def test_cap_without_marker_explains_both_fixes(self) -> None:
+        for marker_env in ({}, {MAX_FEATURES_PER_TBE_MARKER_ENV: ""}):
+            with self.subTest(marker_env=marker_env), patch.dict(os.environ):
+                os.environ.pop(MAX_FEATURES_PER_TBE_MARKER_ENV, None)
+                with self.assertRaises(ValueError) as error:
+                    self._groups({MAX_FEATURES_PER_TBE_ENV: "3", **marker_env})
+                self.assertIn(f"unset {MAX_FEATURES_PER_TBE_ENV}", str(error.exception))
+                self.assertIn(
+                    f"set {MAX_FEATURES_PER_TBE_MARKER_ENV}", str(error.exception)
+                )
+
+    def test_malformed_cap_is_rejected(self) -> None:
+        for value in ("not_an_int", "-1"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "not a positive integer"):
+                    self._groups(
+                        {
+                            MAX_FEATURES_PER_TBE_ENV: value,
+                            MAX_FEATURES_PER_TBE_MARKER_ENV: _MARKER,
+                        }
+                    )
 
 
 class TestMaxFeaturesPerTBEEndToEnd(unittest.TestCase):
