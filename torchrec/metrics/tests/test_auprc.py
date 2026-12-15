@@ -146,9 +146,9 @@ class AUPRCMetricValueTest(unittest.TestCase):
         expected_auprc = torch.tensor([1], dtype=torch.float)
         self.auprc.update(**self.batches)
         actual_auprc = self.auprc.compute()["auprc-DefaultTask|window_auprc"]
-        torch.allclose(expected_auprc, actual_auprc)
+        torch.testing.assert_close(actual_auprc, expected_auprc, check_dtype=False)
 
-    def test_calc_auprc_zero(self) -> None:
+    def test_calc_auprc_reversed(self) -> None:
         self.predictions["DefaultTask"] = torch.Tensor(
             [[0.0001 * x for x in range(10000)] * 2]
         )
@@ -157,10 +157,13 @@ class AUPRCMetricValueTest(unittest.TestCase):
             [[0] * 5000 + [1] * 10000 + [0] * 5000]
         )
 
+        # The reference value is rounded to four decimal places.
         expected_auprc = torch.tensor([0.3069], dtype=torch.float)
         self.auprc.update(**self.batches)
         actual_auprc = self.auprc.compute()["auprc-DefaultTask|window_auprc"]
-        torch.allclose(expected_auprc, actual_auprc)
+        torch.testing.assert_close(
+            actual_auprc, expected_auprc, rtol=0, atol=5e-5, check_dtype=False
+        )
 
     def test_calc_auprc_balanced(self) -> None:
         self.predictions["DefaultTask"] = torch.Tensor(
@@ -172,7 +175,7 @@ class AUPRCMetricValueTest(unittest.TestCase):
         expected_auprc = torch.tensor([0.5], dtype=torch.float)
         self.auprc.update(**self.batches)
         actual_auprc = self.auprc.compute()["auprc-DefaultTask|window_auprc"]
-        torch.allclose(expected_auprc, actual_auprc)
+        torch.testing.assert_close(actual_auprc, expected_auprc, check_dtype=False)
 
     def test_lifetime_auprc_uses_binned_global_curve(self) -> None:
         auprc = AUPRCMetric(
