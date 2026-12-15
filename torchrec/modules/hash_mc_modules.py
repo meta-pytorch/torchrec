@@ -569,8 +569,14 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
 
     def _compute_region_split(self, size_per_rank: torch.Tensor) -> Tuple[int, int]:
         assert (
-            0 <= self._percent_fresh_region < 100
-        ), f"percent_fresh_region must be in [0, 100), got {self._percent_fresh_region}"
+            0 < self._percent_fresh_region < 100
+        ), f"percent_fresh_region must be in (0, 100), got {self._percent_fresh_region}"
+        assert (
+            self._disable_fallback
+        ), "percent_fresh_region requires disable_fallback=True; otherwise a full Main region falls back into the Fresh tail"
+        assert (
+            self._opt_in_prob == -1
+        ), "percent_fresh_region is incompatible with opt-in; opt_in_prob must be -1"
         unique = torch.unique(size_per_rank[self._start_bucket : self._end_bucket])
         assert (
             unique.numel() == 1
@@ -578,9 +584,7 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         bucket_size = int(unique.item())
         fresh_size = math.floor(bucket_size * self._percent_fresh_region / 100)
         main_size = bucket_size - fresh_size
-        assert not (
-            self._percent_fresh_region > 0 and (fresh_size <= 0 or main_size <= 0)
-        ), (
+        assert fresh_size > 0 and main_size > 0, (
             f"percent_fresh_region={self._percent_fresh_region} with bucket_size={bucket_size} "
             f"yields ({main_size}, {fresh_size}); both regions must be non-empty"
         )
