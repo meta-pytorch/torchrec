@@ -7,14 +7,23 @@
 
 """Row-wise Adagrad that aggregates gradients across parameter replicas."""
 
+import logging
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, cast, Iterable, Mapping
+from typing import Any, cast, Dict, Iterable, Mapping, Protocol
 
 import torch
 import torch.distributed as dist
 from torch import nn, Tensor
 from torchrec.optim.keyed import KeyedOptimizerWrapper, OptimizerWrapper
 from torchrec.optim.rowwise_adagrad import RowWiseAdagrad
+
+logger: logging.Logger = logging.getLogger(__name__)
+
+# Weight dtypes the replica RowWise Adagrad update has been validated with.
+_SUPPORTED_TBE_WEIGHT_DTYPES: frozenset[torch.dtype] = frozenset(
+    {torch.float32, torch.float16}
+)
 
 
 class ReplicaGradientReduction(str, Enum):
@@ -115,14 +124,69 @@ def _all_reduce_gradient(
     return dense_grad
 
 
+class DeferredUniqueCountSource(Protocol):
+    """A TBE that trims its over-allocated ``OptimType.NONE`` gradient."""
+
+    def discard_none_unique_counts(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class SparseRowExchange:
+    """Settings for exchanging only touched gradient rows between 2 replicas.
+
+    ``count_source`` is the TBE whose deferred unique-row count trims each
+    backward's sparse gradient to its touched rows; ``size_group`` is a CPU
+    process group over the same replica ranks used to agree on message sizes
+    without a device sync.
+    """
+
+    count_source: DeferredUniqueCountSource
+    size_group: dist.ProcessGroup
+    peer_rank: int
+    num_rows: int
+    dim: int
+    log_every_n: int = 120
+    # Dedicated NCCL group for this TBE's rows; defaults to the replica group.
+    process_group: dist.ProcessGroup | None = None
+    # Start sending when backward accumulates this TBE's gradient.
+    early_launch: bool = False
+    # Apply the update right before this TBE's next forward instead of in step().
+    apply_before_next_lookup: bool = False
+    # All-gather the rows (padded to the larger count) instead of P2P send/recv.
+    use_all_gather: bool = False
+    # With early_launch: apply each update with the learning rate that was set
+    # when its backward ran, as a fused in-backward optimizer does, instead of
+    # the learning rate at step().
+    use_backward_lr: bool = False
+
+    def __post_init__(self) -> None:
+        if self.use_backward_lr and not self.early_launch:
+            raise ValueError("use_backward_lr requires early_launch")
+
+
+@dataclass
+class _PendingRows:
+    """``[rows, values]`` per replica in rank order, in flight until ``works``
+    complete."""
+
+    lists: list[list[Tensor]]
+    works: list[Any]
+    keepalive: Tensor
+
+
 class ReplicaAwareTBEOptimizer(OptimizerWrapper):
     """Adapt one flat FBGEMM TBE gradient to table-shaped RowWise Adagrad.
 
     ``OptimType.NONE`` exposes a sparse gradient on the TBE's flat physical
-    weight buffer. This optimizer densifies and all-reduces that buffer once,
-    then gives each table view its corresponding dense gradient before applying
-    ordinary RowWise Adagrad. The table tensors must share storage with
-    ``flat_weight``; updates therefore write directly into the TBE weights.
+    weight buffer. By default this optimizer densifies and all-reduces that
+    buffer once, then gives each table view its corresponding dense gradient
+    before applying ordinary RowWise Adagrad. The table tensors must share
+    storage with ``flat_weight``; updates therefore write directly into the TBE
+    weights.
+
+    With ``row_exchange``, two replicas instead exchange only the rows their
+    backward touched and apply RowWise Adagrad to the union of those rows in one
+    kernel; see ``SparseRowExchange``.
     """
 
     def __init__(
@@ -141,10 +205,18 @@ class ReplicaAwareTBEOptimizer(OptimizerWrapper):
         eps: float = 1e-10,
         *,
         maximize: bool = False,
+        row_exchange: SparseRowExchange | None = None,
     ) -> None:
+        if flat_weight.dtype not in _SUPPORTED_TBE_WEIGHT_DTYPES:
+            raise ValueError(
+                "replica gradient sync supports only FP32 and FP16 TBE weights, "
+                f"got {flat_weight.dtype} for tables {sorted(params)}"
+            )
         if set(params) != set(gradient_offsets):
             raise ValueError("TBE parameters and gradient offsets must have equal keys")
         for name, param in params.items():
+            # OptimType.NONE emits FP32 gradients for half-precision tables.
+            param.grad_dtype = None
             if param.dim() != 2 or not param.is_contiguous():
                 raise ValueError(
                     f"TBE parameter '{name}' must be a contiguous 2-D table"
@@ -168,17 +240,272 @@ class ReplicaAwareTBEOptimizer(OptimizerWrapper):
             ),
         )
         super().__init__(optimizer)
+        # Like FBGEMM's fused optimizers, keep the accumulators in FP32 for
+        # half-precision tables: FP16 squared gradients underflow.
+        for param in self.params.values():
+            self.state[param]["sum"] = self.state[param]["sum"].float()
         self._gradient_offsets = dict(gradient_offsets)
         self._flat_weight = flat_weight
         self._process_group = process_group
         self._gradient_reduction = ReplicaGradientReduction(gradient_reduction)
+        self._row_exchange = row_exchange
+        self._num_steps = 0
+        self._backward_lr: float | None = None
+        self._flat_state: Tensor | None = None
+        self._table_row_offsets: dict[str, int] = {}
+        self._pending: _PendingRows | None = None
+        self._ready: tuple[_PendingRows, float] | None = None
+        if row_exchange is not None:
+            self._validate_row_exchange(row_exchange)
+            if row_exchange.early_launch:
+                flat_weight.register_post_accumulate_grad_hook(self._on_grad_ready)
+            if row_exchange.apply_before_next_lookup:
+                module = row_exchange.count_source
+                if not isinstance(module, nn.Module):
+                    raise ValueError("apply_before_next_lookup needs the TBE module")
+                module.register_forward_pre_hook(self._apply_ready)
+                # Checkpoints read the TBE weights through the module.
+                module.register_state_dict_pre_hook(self._apply_ready)
 
     def zero_grad(self, set_to_none: bool = False) -> None:
+        # A backward that ran without a step (e.g. a model-stats pass) leaves an
+        # exchange in flight and a deferred count; its gradient is dropped here.
+        if self._pending is not None:
+            for work in self._pending.works:
+                work.wait()
+            self._pending = None
+        self._backward_lr = None
+        if self._row_exchange is not None:
+            self._row_exchange.count_source.discard_none_unique_counts()
         self._flat_weight.grad = None
         super().zero_grad(set_to_none=set_to_none)
 
+    def _param_group(self) -> Mapping[str, Any]:
+        return next(iter(self.param_groups))
+
+    def _validate_row_exchange(self, row_exchange: SparseRowExchange) -> None:
+        if dist.get_world_size(self._process_group) != 2:
+            raise ValueError("sparse row exchange supports exactly two replicas")
+        if self._flat_weight.numel() < row_exchange.num_rows * row_exchange.dim:
+            raise ValueError("flat TBE weight is smaller than num_rows * dim")
+        covered = 0
+        for name, offset in sorted(
+            self._gradient_offsets.items(), key=lambda item: item[1]
+        ):
+            param = self.params[name]
+            if param.shape[1] != row_exchange.dim or offset % row_exchange.dim:
+                raise ValueError(
+                    f"table '{name}' does not use the TBE's uniform row width"
+                )
+            row_offset = offset // row_exchange.dim
+            if row_offset != covered:
+                raise ValueError(f"table '{name}' rows are not contiguous")
+            self._table_row_offsets[name] = row_offset
+            covered += param.shape[0]
+        if covered != row_exchange.num_rows:
+            raise ValueError("TBE tables do not cover the linearized row space")
+
+    def _row_state(self, num_rows: int) -> Tensor:
+        """Return one FP32 accumulator whose slices back every table's state."""
+        flat = self._flat_state
+        if flat is not None and all(
+            self.state[self.params[name]]["sum"].data_ptr() == flat[offset:].data_ptr()
+            for name, offset in self._table_row_offsets.items()
+        ):
+            return flat
+        flat = torch.empty(
+            (num_rows,), dtype=torch.float32, device=self._flat_weight.device
+        )
+        for name, offset in self._table_row_offsets.items():
+            param = self.params[name]
+            state = self.state[param]
+            rows = param.shape[0]
+            flat[offset : offset + rows].copy_(state["sum"].reshape(-1))
+            state["sum"] = flat[offset : offset + rows].view(rows, 1)
+        self._flat_state = flat
+        return flat
+
+    def _launch_row_exchange(self, row_exchange: SparseRowExchange) -> _PendingRows:
+        """Slice this backward's touched rows and start sending them to the peer."""
+        # Imported on use so that installs without Triton can import this module.
+        from torchrec.optim.replica_row_exchange import (
+            all_gather_rows,
+            start_row_exchange_with_peer,
+        )
+
+        grad = self._flat_weight.grad
+        if grad is None or not grad.is_sparse:
+            raise RuntimeError("sparse row exchange expects a sparse TBE gradient")
+        if not grad.is_coalesced():
+            # Several backwards accumulated before this step.
+            grad = grad.coalesce()
+        rows = grad._indices()[0]
+        values = grad._values()
+        unique_rows = rows.numel()
+        group = row_exchange.process_group or self._process_group
+        with torch.profiler.record_function("## 2d_tbe_sparse_row_exchange ##"):
+            sizes = [torch.zeros(1, dtype=torch.int64) for _ in range(2)]
+            dist.all_gather(
+                sizes,
+                torch.tensor([unique_rows], dtype=torch.int64),
+                group=row_exchange.size_group,
+            )
+            counts = [int(size.item()) for size in sizes]
+            if row_exchange.use_all_gather:
+                capacity = max(counts)
+                send_rows, send_values = rows, values
+                if capacity > unique_rows:
+                    send_rows = torch.zeros(
+                        (capacity,), dtype=rows.dtype, device=rows.device
+                    )
+                    send_rows[:unique_rows].copy_(rows)
+                    send_values = torch.zeros(
+                        (capacity, values.shape[1]),
+                        dtype=values.dtype,
+                        device=values.device,
+                    )
+                    send_values[:unique_rows].copy_(values)
+                gathered, works = all_gather_rows([send_rows, send_values], group)
+                lists = [
+                    [tensor[index].narrow(0, 0, counts[index]) for tensor in gathered]
+                    for index in range(2)
+                ]
+            else:
+                peer_rows, peer_values, works = start_row_exchange_with_peer(
+                    rows,
+                    values,
+                    sum(counts) - unique_rows,
+                    row_exchange.peer_rank,
+                    group,
+                )
+                own = [rows, values]
+                peer = [peer_rows, peer_values]
+                lists = (
+                    [own, peer]
+                    if dist.get_rank() < row_exchange.peer_rank
+                    else [peer, own]
+                )
+        if self._num_steps % row_exchange.log_every_n == 0:
+            logger.info(
+                "2D sparse row exchange step %d: lr=%.6g rows=%d counts=%s "
+                "all_gather=%s early=%s deferred_apply=%s backward_lr=%s",
+                self._num_steps,
+                self._param_group()["lr"],
+                row_exchange.num_rows,
+                counts,
+                row_exchange.use_all_gather,
+                row_exchange.early_launch,
+                row_exchange.apply_before_next_lookup,
+                row_exchange.use_backward_lr,
+            )
+        return _PendingRows(lists=lists, works=works, keepalive=grad)
+
+    def _apply_rows(self, pending: _PendingRows, lr: float) -> None:
+        from torchrec.optim.replica_row_exchange import (
+            apply_two_replica_rowwise_adagrad,
+        )
+
+        row_exchange = self._row_exchange
+        assert row_exchange is not None
+        for work in pending.works:
+            work.wait()
+        self._num_steps += 1
+        num_rows = row_exchange.num_rows
+        (first_rows, first_values), (second_rows, second_values) = pending.lists
+        with torch.profiler.record_function("## 2d_tbe_sparse_rowwise_adagrad ##"):
+            apply_two_replica_rowwise_adagrad(
+                first_rows=first_rows,
+                first_values=first_values,
+                second_rows=second_rows,
+                second_values=second_values,
+                weight=self._flat_weight.view(-1)
+                .narrow(0, 0, num_rows * row_exchange.dim)
+                .view(num_rows, row_exchange.dim),
+                state=self._row_state(num_rows),
+                lr=lr,
+                eps=self._param_group()["eps"],
+                grad_scale=(
+                    0.5
+                    if self._gradient_reduction is ReplicaGradientReduction.MEAN
+                    else 1.0
+                ),
+            )
+
+    def _on_grad_ready(self, param: Tensor) -> None:
+        row_exchange = self._row_exchange
+        if row_exchange is None or not row_exchange.early_launch:
+            return
+        if self._pending is not None:
+            raise RuntimeError("a row exchange is already in flight for this TBE")
+        with torch.no_grad():
+            self._pending = self._launch_row_exchange(row_exchange)
+        if row_exchange.use_backward_lr:
+            self._backward_lr = float(self._param_group()["lr"])
+
+    def _apply_ready(self, *unused: Any) -> None:
+        ready = self._ready
+        if ready is None:
+            return
+        self._ready = None
+        with torch.no_grad():
+            self._apply_rows(*ready)
+
+    def _sparse_row_step(self, row_exchange: SparseRowExchange) -> None:
+        group = self._param_group()
+        if group["weight_decay"] != 0 or group["maximize"]:
+            raise RuntimeError(
+                "sparse row exchange supports weight_decay=0 and maximize=False"
+            )
+        pending = self._pending
+        if pending is None and self._flat_weight.grad is None:
+            # No backward since the last step (e.g. KeyedOptimizer.init_state).
+            # Like the dense path with zero gradients, only the step counters
+            # advance; a deferred update stays queued for the next lookup.
+            for param in self.params.values():
+                self.state[param]["step"] += 1
+            return
+        self._apply_ready()
+        self._pending = None
+        if pending is None:
+            pending = self._launch_row_exchange(row_exchange)
+        step = 0.0
+        for param in self.params.values():
+            step_t = self.state[param]["step"]
+            step_t += 1
+            step = float(step_t.item())
+        base_lr = group["lr"]
+        if row_exchange.use_backward_lr and self._backward_lr is not None:
+            base_lr = self._backward_lr
+            self._backward_lr = None
+        lr = base_lr / (1 + (step - 1) * group["lr_decay"])
+        self._flat_weight.grad = None
+        row_exchange.count_source.discard_none_unique_counts()
+        if row_exchange.apply_before_next_lookup:
+            self._ready = (pending, lr)
+        else:
+            self._apply_rows(pending, lr)
+
+    def state_dict(self) -> Dict[str, Any]:
+        self._apply_ready()
+        return super().state_dict()
+
+    @torch.no_grad()
+    def broadcast_weights(self) -> None:
+        """Copy the TBE weights of the lowest replica rank to every replica.
+
+        Gradient sync keeps replicas identical only if they start identical.
+        """
+        dist.broadcast(
+            self._flat_weight.detach(),
+            src=min(dist.get_process_group_ranks(self._process_group)),
+            group=self._process_group,
+        )
+
     @torch.no_grad()
     def step(self, closure: Any = None) -> None:
+        if self._row_exchange is not None:
+            self._sparse_row_step(self._row_exchange)
+            return
         with torch.profiler.record_function("## 2d_tbe_gradient_all_reduce ##"):
             dense_grad = _all_reduce_gradient(
                 self._flat_weight,
@@ -188,6 +515,8 @@ class ReplicaAwareTBEOptimizer(OptimizerWrapper):
             )
         if dense_grad is None:
             return
+        # OptimType.NONE reshapes the flat buffer to (-1, max_D); offsets are flat.
+        dense_grad = dense_grad.reshape(-1)
         for name, param in self.params.items():
             offset = self._gradient_offsets[name]
             param.grad = dense_grad.narrow(0, offset, param.numel()).view_as(param)

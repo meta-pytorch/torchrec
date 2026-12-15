@@ -7,12 +7,17 @@
 
 
 import unittest
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from fbgemm_gpu.split_embedding_configs import EmbOptimType
+from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
+    SplitTableBatchedEmbeddingBagsCodegen,
+)
 from torch._C._distributed_c10d import Backend as C10dBackend
 from torch.distributed.device_mesh import BackendConfig
 from torch.distributed.remote_device import _remote_device
@@ -624,6 +629,52 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "cannot run"):
             dmp.sync()
+
+    def test_replica_gradient_sync_rejects_bf16_tbe_weights(self) -> None:
+        flat_weight = torch.zeros(6, 2, dtype=torch.bfloat16)
+        kernel = MagicMock(spec=SplitTableBatchedEmbeddingBagsCodegen)
+        kernel.optimizer = EmbOptimType.NONE
+        kernel.weights_dev = flat_weight
+        kernel.split_embedding_weights.return_value = [flat_weight[:4], flat_weight[4:]]
+        kernel.table_names = ["table_0", "table_1"]
+        kernel.weights_physical_offsets = [0, 8]
+        dmp = self._dmp_shell(MockModule())
+        dmp._replica_gradient_sync_enabled = False
+        dmp._ctxs = cast(
+            Any,
+            [
+                SimpleNamespace(
+                    replica_pg=MagicMock(spec=dist.ProcessGroup),
+                    modules_to_sync=[(kernel, None)],
+                )
+            ],
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"supports only FP32 and FP16 TBE weights, got torch\.bfloat16 for "
+            r"tables \['table_0\.0', 'table_1\.1'\]",
+        ):
+            dmp.enable_replica_gradient_sync(lr=0.1, eps=1e-8)
+        self.assertFalse(dmp._replica_gradient_sync_enabled)
+
+    def test_row_exchange_options_require_sparse_row_exchange(self) -> None:
+        dmp = self._dmp_shell(MockModule())
+        dmp._replica_gradient_sync_enabled = False
+        dmp._ctxs = []
+
+        options: tuple[dict[str, Any], ...] = (
+            {"early_exchange": True},
+            {"apply_before_next_lookup": True},
+            {"exchange_all_gather": True},
+            {"exchange_min_ctas": 16},
+            {"use_backward_lr": True},
+        )
+        for option in options:
+            with self.subTest(option=option):
+                with self.assertRaisesRegex(ValueError, "require sparse_row_exchange"):
+                    dmp.enable_replica_gradient_sync(lr=0.1, eps=1e-8, **option)
+        self.assertFalse(dmp._replica_gradient_sync_enabled)
 
     def test_sync_keeps_default_allreduce_for_non_triton_module(self) -> None:
         dmp = self._dmp_shell(MockModule())
