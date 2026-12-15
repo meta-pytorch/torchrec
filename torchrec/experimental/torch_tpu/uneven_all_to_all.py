@@ -27,6 +27,7 @@ import torch
 import torch.distributed as dist
 from torchrec.experimental.torch_tpu.tpu_utils import (
     bucket_capacity,
+    mark_tpu_bucketed_base,
     pad_1d_tpu,
     pad_2d_rows_tpu,
     sync_tpu_tensors,
@@ -279,6 +280,7 @@ def _unpack_kjt_chunks(
             permuted_lengths_sum=cap_out_words,
         )
         sync_tpu_tensors([unpacked])
+        mark_tpu_bucketed_base(unpacked)
         if keep_bucketed:
             return unpacked
         res_u = unpacked[:n_out_words]

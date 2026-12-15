@@ -22,6 +22,7 @@ from torchrec.experimental.torch_tpu.pallas import (
 )
 from torchrec.experimental.torch_tpu.tpu_utils import (
     bucket_capacity,
+    mark_tpu_bucketed_base,
     mark_tpu_bucketed_cumsum,
     pad_1d_tpu,
     pad_2d_rows_tpu,
@@ -125,6 +126,8 @@ def permute_2D_sparse_data(
                 weights=None,
                 permuted_lengths_sum=cap_out,
             )
+            mark_tpu_bucketed_base(permuted_lengths)
+            mark_tpu_bucketed_base(permuted_values)
             return permuted_lengths[:perm_n], permuted_values, None
         values = values.to(torch.int32) if values.dtype == torch.int64 else values
         permuted_lengths, permuted_values = _permute_2d_sparse_data(
@@ -187,9 +190,13 @@ def permute_1D_sparse_data(
                 weights=None,
                 permuted_lengths_sum=cap_out,
             )
+            mark_tpu_bucketed_base(permuted_lengths)
+            mark_tpu_bucketed_base(permuted_indices)
             res_lengths = permuted_lengths[:perm_n]
             if perm_n < cap_p:
-                setattr(res_lengths, "_tpu_zero_padded_base", permuted_lengths)  # noqa: B010
+                setattr(  # noqa: B010
+                    res_lengths, "_tpu_zero_padded_base", permuted_lengths
+                )
             return res_lengths, permuted_indices[:permuted_lengths_sum], None
         indices = indices.to(torch.int32) if indices.dtype == torch.int64 else indices
         permuted_lengths, permuted_indices = _permute_1d_sparse_data(
