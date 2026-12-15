@@ -1235,10 +1235,48 @@ class BaseSparseFeaturesWriteDist(abc.ABC, nn.Module, Generic[F]):
         pass
 
 
+_BWD_COMMS_ATTRIBUTION_JK: str = "pytorch/torchrec:enable_bwd_comms_attribution"
+
+
 class BaseEmbeddingDist(abc.ABC, nn.Module, Generic[C, T, W]):
     """
     Converts output of EmbeddingLookup from model-parallel to data-parallel.
     """
+
+    # Trace attribution only. Set by the sharded module, which knows its
+    # own FQN; sharding classes do not. Subclasses that build a collective module
+    # forward these to it via `_label_collective_for_attribution`, so the BACKWARD
+    # collective -- which runs on the autograd thread, beyond the reach of the forward
+    # `[output_dist]_[{module_fqn}]` span -- can still name the module that issued it.
+    _attribution_module_fqn: Optional[str] = None
+    _attribution_sharding_type: Optional[str] = None
+
+    def set_attribution_labels(
+        self, module_fqn: Optional[str], sharding_type: Optional[str]
+    ) -> None:
+        """Label this dist for trace attribution. Affects annotations only.
+
+        A no-op unless ``_BWD_COMMS_ATTRIBUTION_JK`` is on. Every sharded module labels
+        its dists through here, so with the knob off no collective is labelled and the
+        backward annotation is skipped, exactly as before attribution existed.
+        """
+        if not torch._utils_internal.justknobs_check(
+            _BWD_COMMS_ATTRIBUTION_JK, default=False
+        ):
+            return
+        self._attribution_module_fqn = module_fqn
+        self._attribution_sharding_type = sharding_type
+
+    def _label_collective_for_attribution(self, collective: nn.Module) -> None:
+        """Forward this dist's labels to a collective module it just created.
+
+        Called at CREATION time rather than by walking submodules from the sharded
+        module, because these collectives are built lazily on the first forward --
+        when the sharded module stamps its output dists they do not exist yet.
+        """
+        setter = getattr(collective, "set_attribution_labels", None)
+        if callable(setter):
+            setter(self._attribution_module_fqn, self._attribution_sharding_type)
 
     @abc.abstractmethod
     def forward(

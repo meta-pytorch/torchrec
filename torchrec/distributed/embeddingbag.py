@@ -48,6 +48,7 @@ from torchrec.distributed.embedding_lookup import (
     PartiallyMaterializedTensor,
 )
 from torchrec.distributed.embedding_sharding import (
+    BaseEmbeddingDist,
     EmbeddingSharding,
     EmbeddingShardingContext,
     EmbeddingShardingInfo,
@@ -1900,6 +1901,26 @@ class ShardedEmbeddingBagCollection(
         for sharding in self._embedding_shardings:
             self._lookups.append(sharding.create_lookup())
 
+    def _stamp_output_dist_fqn(self) -> None:
+        """Label each output dist with the module FQN and its sharding type.
+
+        Attribution only: the label rides to the backward pass on the
+        collective's info object so a trace consumer can tell which module issued a
+        backward collective. Backward runs on the autograd thread, which the forward
+        ``[output_dist]_[{module_fqn}]`` span does not reach.
+
+        Set here rather than passed to each dist's constructor because the sharding
+        classes that build them (cw/tw/twrw/grid/tower) do not know the FQN, while
+        this module does. The dist forwards the labels to the collective it builds --
+        it cannot be stamped directly from here, because those collectives are created
+        lazily on the first forward and do not exist yet at this point.
+        """
+        if self._module_fqn is None:
+            return
+        for sharding_type, output_dist in zip(self._sharding_types, self._output_dists):
+            if isinstance(output_dist, BaseEmbeddingDist):
+                output_dist.set_attribution_labels(self._module_fqn, sharding_type)
+
     def _create_output_dist(self) -> None:
         embedding_shard_metadata: List[Optional[ShardMetadata]] = []
         for sharding in self._embedding_shardings:
@@ -1911,6 +1932,7 @@ class ShardedEmbeddingBagCollection(
             )
             self._uncombined_embedding_dims.extend(sharding.uncombined_embedding_dims())
             embedding_shard_metadata.extend(sharding.embedding_shard_metadata())
+        self._stamp_output_dist_fqn()
         self._dim_per_key = torch.tensor(self._embedding_dims, device=self._device)
 
         embedding_shard_offsets: List[int] = [

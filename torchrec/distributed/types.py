@@ -164,7 +164,8 @@ class ShardingType(Enum):
 
 class EmbeddingEvent(Enum):
     """
-    Events in sharded embedding module's forward, used for trace annotations
+    Events in sharded embedding module's forward and backward, used for trace
+    annotations
     """
 
     KJT_SPLITS_DIST = "splits_dist"
@@ -174,6 +175,16 @@ class EmbeddingEvent(Enum):
     # When .wait() is called on output_dist awaitable
     # Useful for linking backward comms event in trace to forward event
     OUTPUT_DIST_WAIT = "output_dist_wait"
+    # Backward counterparts. Emitted around the backward collective itself, which
+    # runs on the autograd thread where the forward spans above do not reach, so a
+    # consumer reading the trace cannot otherwise tell which module issued it. The
+    # FQN rides from forward to backward on the collective's info object (a2ai/rsi).
+    #
+    # Deliberately distinct values rather than reusing the forward ones: a forward
+    # span that is still open when a backward collective fires is pipeline overlap,
+    # not parentage, and attribution has to keep telling the two apart.
+    BWD_OUTPUT_DIST = "bwd_output_dist"
+    BWD_INPUT_DIST = "bwd_input_dist"
 
 
 class PipelineType(Enum):

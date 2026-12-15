@@ -657,6 +657,7 @@ class GridPooledEmbeddingDist(
                 callbacks=None,
                 codecs=self._cross_codecs,
             )
+            self._label_collective_for_attribution(self._variable_cross_dist)
         self._intra_dist = PooledEmbeddingsReduceScatter(
             pg=self._intra_pg,
             codecs=self._intra_codecs,
@@ -668,6 +669,7 @@ class GridPooledEmbeddingDist(
             codecs=self._cross_codecs,
             callbacks=self._callbacks,
         )
+        self._label_collective_for_attribution(self._cross_dist)
 
 
 class GridPooledEmbeddingSharding(

@@ -13,6 +13,15 @@ from unittest.mock import MagicMock, patch
 import hypothesis.strategies as st
 import torch
 import torch.distributed as dist
+from pyre_extensions import none_throws
+from torchrec.distributed.dist_data import (
+    PooledEmbeddingsAllToAll,
+    VariableBatchPooledEmbeddingsAllToAll,
+)
+from torchrec.distributed.embedding_sharding import (
+    BaseEmbeddingDist,
+    EmbeddingShardingContext,
+)
 
 try:
     from fbgemm_gpu.tbe.ssd import BackendType, EnrichmentPolicy, EnrichmentType
@@ -1139,3 +1148,107 @@ class TestMultiTBEVariableBatchLookup(unittest.TestCase):
         finally:
             torch.cuda.set_sync_debug_mode(sync_debug_mode)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+class AttributionLabelPropagationTest(unittest.TestCase):
+    """Labels must reach the collective the dist builds LAZILY on first forward.
+
+    Regression guard for lazily-built output dists. The first implementation stamped the labels by
+    walking `output_dist.modules()` from the sharded module at construction time. That
+    silently did nothing: `TwPooledEmbeddingDist` builds its `PooledEmbeddingsAllToAll`
+    inside `forward` (`if self._dist is None: self._create_output_dist_module(...)`),
+    so at stamping time the collective did not exist and the walk found nothing. Unit
+    tests passed anyway because they fed a `KernelContext` straight to the consumer and
+    never exercised the producer side -- the trace from a real run had 40
+    `All2All_Pooled_bwd` markers and zero `[bwd_output_dist]` spans.
+    """
+
+    class _FakeDist(
+        BaseEmbeddingDist[EmbeddingShardingContext, torch.Tensor, torch.Tensor]
+    ):
+        """Minimal dist that builds its collective lazily, as the real ones do."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.collective: Optional[PooledEmbeddingsAllToAll] = None
+
+        def forward(
+            self,
+            local_embs: torch.Tensor,
+            sharding_ctx: Optional[EmbeddingShardingContext] = None,
+        ) -> torch.Tensor:
+            if self.collective is None:
+                self.collective = PooledEmbeddingsAllToAll.__new__(
+                    PooledEmbeddingsAllToAll
+                )
+                torch.nn.Module.__init__(self.collective)
+                self.collective._module_fqn = None
+                self.collective._sharding_type = None
+                self._label_collective_for_attribution(self.collective)
+            return local_embs
+
+    def setUp(self) -> None:
+        knob = patch("torch._utils_internal.justknobs_check", return_value=True)
+        self.knob: MagicMock = knob.start()
+        self.addCleanup(knob.stop)
+
+    def test_labels_reach_a_lazily_created_collective(self) -> None:
+        dist = self._FakeDist()
+        dist.set_attribution_labels("sparse_arch.ebc", "column_wise")
+        # Labelled BEFORE the collective exists -- the ordering that broke before.
+        self.assertIsNone(dist.collective)
+
+        dist(torch.zeros(1))
+
+        collective = dist.collective
+        self.assertIsNotNone(collective)
+        self.assertEqual("sparse_arch.ebc", none_throws(collective)._module_fqn)
+        self.assertEqual("column_wise", none_throws(collective)._sharding_type)
+
+    def test_labels_reach_the_variable_batch_collective(self) -> None:
+        # The variable-batch pooled collective is the one that matters most in
+        # practice: on a 96-rank ads model 35 of 40 backward pooled collectives per
+        # step were `Variable_Batch_All2All_Pooled_bwd`, not the fixed-batch form.
+        # Wiring only the fixed-batch path covered 1 of 8 modules.
+        dist = self._FakeDist()
+        dist.set_attribution_labels(
+            "event_submodels_dict.app.vl_embedding_arch", "column_wise"
+        )
+        collective = VariableBatchPooledEmbeddingsAllToAll.__new__(
+            VariableBatchPooledEmbeddingsAllToAll
+        )
+        torch.nn.Module.__init__(collective)
+        collective._module_fqn = None
+        collective._sharding_type = None
+
+        dist._label_collective_for_attribution(collective)
+
+        self.assertEqual(
+            "event_submodels_dict.app.vl_embedding_arch", collective._module_fqn
+        )
+        self.assertEqual("column_wise", collective._sharding_type)
+
+    def test_unlabelled_dist_leaves_the_collective_unlabelled(self) -> None:
+        # No labels set: the collective must stay None-labelled so the annotation is
+        # skipped and attribution falls back to the wildcard, never to a wrong FQN.
+        dist = self._FakeDist()
+        dist(torch.zeros(1))
+        collective = dist.collective
+        self.assertIsNone(none_throws(collective)._module_fqn)
+        self.assertIsNone(none_throws(collective)._sharding_type)
+
+    def test_knob_off_leaves_the_dist_and_its_collective_unlabelled(self) -> None:
+        # Knob off is the rollout default: labelling must not happen, so the backward
+        # collective runs exactly as it did before attribution existed.
+        self.knob.return_value = False
+        dist = self._FakeDist()
+        dist.set_attribution_labels("sparse_arch.ebc", "column_wise")
+        dist(torch.zeros(1))
+
+        self.assertIsNone(dist._attribution_module_fqn)
+        self.assertIsNone(dist._attribution_sharding_type)
+        self.assertIsNone(none_throws(dist.collective)._module_fqn)
+        self.assertIsNone(none_throws(dist.collective)._sharding_type)
+        self.knob.assert_called_with(
+            "pytorch/torchrec:enable_bwd_comms_attribution", default=False
+        )

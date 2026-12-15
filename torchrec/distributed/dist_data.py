@@ -1650,6 +1650,13 @@ class PooledEmbeddingsAllToAll(nn.Module):
     ) -> None:
         super().__init__()
         self._pg = pg
+        # Trace attribution only. Set after construction by the sharded
+        # module, which knows its own FQN; the sharding classes that build this do
+        # not. Carried into the collective's info object so the BACKWARD collective,
+        # which runs on the autograd thread beyond the reach of the forward
+        # ``[output_dist]_[{module_fqn}]`` span, can still name its module.
+        self._module_fqn: Optional[str] = None
+        self._sharding_type: Optional[str] = None
         self._callbacks: List[Callable[[torch.Tensor], torch.Tensor]] = []
         if callbacks is not None:
             self._callbacks = callbacks
@@ -1759,6 +1766,8 @@ class PooledEmbeddingsAllToAll(nn.Module):
             a2a_pooled_embs_tensor=local_embs,
             batch_size_per_rank=batch_size_per_rank,
             dim_sum_per_rank=self._dim_sum_per_rank,
+            module_fqn=self._module_fqn,
+            sharding_type=self._sharding_type,
             # pyrefly: ignore[bad-argument-type]
             dim_sum_per_rank_tensor=self._dim_sum_per_rank_tensor,
             # pyrefly: ignore[bad-argument-type]
@@ -1779,6 +1788,21 @@ class PooledEmbeddingsAllToAll(nn.Module):
         pooled_embedding_awaitable.callbacks.extend(callbacks)
 
         return pooled_embedding_awaitable
+
+    def set_attribution_labels(
+        self, module_fqn: Optional[str], sharding_type: Optional[str]
+    ) -> None:
+        """Label this dist for trace attribution.
+
+        Set by the sharded module, which knows its own FQN; the sharding classes
+        that construct this do not. The labels ride to the backward pass on the
+        collective's info object so a backward collective -- which runs on the
+        autograd thread, beyond the reach of the forward
+        ``[output_dist]_[{module_fqn}]`` span -- can still name its module.
+        Affects annotations only, never the collective.
+        """
+        self._module_fqn = module_fqn
+        self._sharding_type = sharding_type
 
     @property
     def callbacks(self) -> List[Callable[[torch.Tensor], torch.Tensor]]:
@@ -1883,6 +1907,15 @@ class VariableBatchPooledEmbeddingsAllToAll(nn.Module):
         if callbacks is not None:
             self._callbacks = callbacks
         self._codecs = codecs
+        self._module_fqn: Optional[str] = None
+        self._sharding_type: Optional[str] = None
+
+    def set_attribution_labels(
+        self, module_fqn: Optional[str], sharding_type: Optional[str]
+    ) -> None:
+        """Label this dist for trace attribution. Annotations only."""
+        self._module_fqn = module_fqn
+        self._sharding_type = sharding_type
 
     def forward(
         self,
@@ -1943,6 +1976,8 @@ class VariableBatchPooledEmbeddingsAllToAll(nn.Module):
             if padded_output is not None
             else variable_batch_alltoall_pooled(
                 a2a_pooled_embs_tensor=local_embs,
+                module_fqn=self._module_fqn,
+                sharding_type=self._sharding_type,
                 batch_size_per_rank_per_feature=batch_size_per_rank_per_feature,
                 batch_size_per_feature_pre_a2a=batch_size_per_feature_pre_a2a,
                 emb_dim_per_rank_per_feature=self._emb_dim_per_rank_per_feature,
@@ -2148,6 +2183,9 @@ class PooledEmbeddingsReduceScatter(nn.Module):
     ) -> None:
         super().__init__()
         self._pg = pg
+        # Trace attribution only; see PooledEmbeddingsAllToAll.
+        self._module_fqn: Optional[str] = None
+        self._sharding_type: Optional[str] = None
         self._codecs = codecs
 
     def forward(

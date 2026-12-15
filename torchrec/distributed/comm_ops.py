@@ -20,8 +20,13 @@ from fbgemm_gpu.split_embedding_configs import SparseType
 from torch import nn, Tensor
 from torch.autograd import Function
 from torch.autograd.profiler import record_function
-from torchrec.distributed.types import Awaitable, NoWait, QuantizedCommCodecs
-from torchrec.distributed.utils import none_throws
+from torchrec.distributed.types import (
+    Awaitable,
+    EmbeddingEvent,
+    NoWait,
+    QuantizedCommCodecs,
+)
+from torchrec.distributed.utils import maybe_annotate_embedding_event, none_throws
 from torchrec.pt2.checks import is_non_strict_exporting, is_torchdynamo_compiling
 from torchrec.streamable import Multistreamable
 
@@ -467,6 +472,12 @@ class All2AllPooledInfo:
     recat_cumsum_dim_sum_per_rank_tensor: Optional[Tensor] = None
     column_permute: Optional[nn.Module] = None
     column_map: Optional[Tensor] = None
+    # Forward-to-backward channel for trace attribution only; never read by the
+    # collective itself. Backward runs on the autograd thread, where the forward
+    # ``[output_dist]_[{module_fqn}]`` span does not reach, so without this the
+    # backward collective cannot be attributed to the module that issued it.
+    module_fqn: Optional[str] = None
+    sharding_type: Optional[str] = None
 
 
 @dataclass
@@ -492,6 +503,10 @@ class VariableBatchAll2AllPooledInfo:
     codecs: Optional[QuantizedCommCodecs] = None
     input_splits: Optional[List[int]] = None
     output_splits: Optional[List[int]] = None
+    # Forward-to-backward channel for trace attribution only;
+    # never read by the collective itself.
+    module_fqn: Optional[str] = None
+    sharding_type: Optional[str] = None
 
 
 @dataclass
@@ -767,6 +782,8 @@ def alltoall_pooled(
     recat_cumsum_dim_sum_per_rank_tensor: Optional[Tensor] = None,
     column_permute: Optional[nn.Module] = None,
     column_map: Optional[Tensor] = None,
+    module_fqn: Optional[str] = None,
+    sharding_type: Optional[str] = None,
 ) -> Awaitable[Tensor]:
     """
     Performs AlltoAll operation for a single pooled embedding tensor.
@@ -801,6 +818,12 @@ def alltoall_pooled(
             `decode_pooled` can fuse into the decode).
         column_map (Optional[Tensor]): `_column_permute_map(column_permute, ...)`,
             required with `column_permute`.
+        module_fqn (Optional[str]): FQN of the sharded module issuing this
+            collective. Trace annotation only -- carried to the backward pass so the
+            backward collective can be attributed to its module. Does not affect the
+            collective.
+        sharding_type (Optional[str]): sharding type of the module issuing this
+            collective. Trace annotation only, as `module_fqn`.
 
     Returns:
         Awaitable[Tensor]: Async work handle which can be `wait()`-ed later to
@@ -834,6 +857,8 @@ def alltoall_pooled(
         return NoWait(permuted(a2a_pooled_embs_tensor))
 
     a2ai = All2AllPooledInfo(
+        module_fqn=module_fqn,
+        sharding_type=sharding_type,
         batch_size_per_rank=batch_size_per_rank,
         dim_sum_per_rank=dim_sum_per_rank,
         dim_sum_per_rank_tensor=dim_sum_per_rank_tensor,
@@ -1039,6 +1064,8 @@ def variable_batch_alltoall_pooled(
     group: Optional[dist.ProcessGroup] = None,
     codecs: Optional[QuantizedCommCodecs] = None,
     all_to_all_single_comm: Optional[All2AllSingle] = None,
+    module_fqn: Optional[str] = None,
+    sharding_type: Optional[str] = None,
 ) -> Awaitable[Tensor]:
 
     if group is None:
@@ -1048,6 +1075,8 @@ def variable_batch_alltoall_pooled(
         return NoWait(a2a_pooled_embs_tensor)
 
     a2ai = VariableBatchAll2AllPooledInfo(
+        module_fqn=module_fqn,
+        sharding_type=sharding_type,
         batch_size_per_rank_per_feature=batch_size_per_rank_per_feature,
         batch_size_per_feature_pre_a2a=batch_size_per_feature_pre_a2a,
         emb_dim_per_rank_per_feature=emb_dim_per_rank_per_feature,
@@ -2096,7 +2125,9 @@ class All2All_Pooled_Wait(Function):
             device=sharded_grad_output.device,
             dtype=sharded_grad_output.dtype,
         )
-        with record_function("## All2All_Pooled_bwd ##"):
+        with maybe_annotate_embedding_event(
+            EmbeddingEvent.BWD_OUTPUT_DIST, a2ai.module_fqn, a2ai.sharding_type
+        ), record_function("## All2All_Pooled_bwd ##"):
             req = dist.all_to_all_single(
                 output=sharded_grad_input,
                 input=sharded_grad_output,
@@ -2367,7 +2398,9 @@ class Variable_Batch_All2All_Pooled_Wait(Function):
             device=sharded_grad_output.device,
             dtype=sharded_grad_output.dtype,
         )
-        with record_function("## Variable_Batch_All2All_Pooled_bwd ##"):
+        with maybe_annotate_embedding_event(
+            EmbeddingEvent.BWD_OUTPUT_DIST, a2ai.module_fqn, a2ai.sharding_type
+        ), record_function("## Variable_Batch_All2All_Pooled_bwd ##"):
             req = dist.all_to_all_single(
                 output=sharded_grad_input,
                 input=sharded_grad_output,
