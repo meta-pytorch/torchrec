@@ -73,6 +73,7 @@ from torchrec.distributed.embedding_types import (
     EmbeddingComputeKernel,
     GroupedEmbeddingConfig,
     InputDistOutputs,
+    KJTList,
 )
 from torchrec.distributed.fused_params import (
     get_tbes_to_register_from_iterable,
@@ -1403,23 +1404,41 @@ class MetaInferGroupedEmbeddingsLookup(
         else:
             return torch.cat(embeddings, dim=dim)
 
-    def forward(
-        self,
-        sparse_features: KeyedJaggedTensor,
-    ) -> torch.Tensor:
-        embeddings: List[torch.Tensor] = []
-        features_by_group = (
+    def _split_features(
+        self, sparse_features: KeyedJaggedTensor
+    ) -> List[KeyedJaggedTensor]:
+        return (
             [sparse_features]
             if len(self._feature_splits) == 1
-            else sparse_features.split(
-                self._feature_splits,
-            )
+            else sparse_features.split(self._feature_splits)
         )
-        for i in range(len(self._emb_modules)):
-            # 2d embedding by nature
-            embeddings.append(self._emb_modules[i].forward(features_by_group[i]))
 
+    def forward(self, sparse_features: KeyedJaggedTensor) -> torch.Tensor:
+        features_by_group = self._split_features(sparse_features)
+        embeddings = [
+            module.forward(features_by_group[i])
+            for i, module in enumerate(self._emb_modules)
+        ]
         return self.embeddings_cat_empty_rank_handle_inference(embeddings)
+
+    def forward_with_cache_hits(
+        self, sparse_features: KeyedJaggedTensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        features_by_group = self._split_features(sparse_features)
+        embeddings: List[torch.Tensor] = []
+        hits: List[torch.Tensor] = []
+        for i, module in enumerate(self._emb_modules):
+            if not isinstance(module, QuantBatchedEmbedding):
+                raise ValueError(
+                    "Cache hit status requires a quantized embedding lookup"
+                )
+            embedding, group_hits = module.forward_with_cache_hits(features_by_group[i])
+            embeddings.append(embedding)
+            hits.append(group_hits)
+        output = self.embeddings_cat_empty_rank_handle_inference(embeddings)
+        if not hits:
+            return output, output.new_empty((0, 1), dtype=torch.uint8)
+        return output, self.embeddings_cat_empty_rank_handle_inference(hits)
 
     # pyrefly: ignore[bad-override]
     def state_dict(
@@ -1847,6 +1866,14 @@ class InferGroupedEmbeddingsLookup(
                     shard_index=shard_index,
                 )
             )
+
+    def forward_with_cache_hits(
+        self, sparse_features: KJTList
+    ) -> List[tuple[torch.Tensor, torch.Tensor]]:
+        return [
+            lookup.forward_with_cache_hits(sparse_features[i])
+            for i, lookup in enumerate(self._embedding_lookups_per_rank)
+        ]
 
     def get_tbes_to_register(
         self,

@@ -781,7 +781,9 @@ class QuantBatchedEmbedding(
             )
         ]
 
-    def forward(self, features: KeyedJaggedTensor) -> torch.Tensor:
+    def _lookup_indices_and_offsets(
+        self, features: KeyedJaggedTensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if self._is_kv_zch_gpu_bucket_wise:
             values, offsets, _ = _unwrap_kv_kjt(features)
         elif self._runtime_device.type == "cpu":
@@ -797,16 +799,22 @@ class QuantBatchedEmbedding(
                 features, getattr(self, "_nobag_max_bag_len", 0)
             )
 
-        if self._emb_module_registered:
-            return self.emb_module(
-                indices=values,
-                offsets=offsets,
-            )
-        else:
-            return self.emb_module.forward(
-                indices=values,
-                offsets=offsets,
-            )
+        return values, offsets
+
+    def forward(self, features: KeyedJaggedTensor) -> torch.Tensor:
+        values, offsets = self._lookup_indices_and_offsets(features)
+        tbe = self.emb_module
+        lookup = tbe if self._emb_module_registered else tbe.forward
+        return lookup(indices=values, offsets=offsets)
+
+    def forward_with_cache_hits(
+        self, features: KeyedJaggedTensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tbe = self.emb_module
+        if not isinstance(tbe, KVEmbeddingInference):
+            raise ValueError("Cache hit status requires a KV embedding")
+        values, offsets = self._lookup_indices_and_offsets(features)
+        return tbe.forward_with_cache_hits(values, offsets)
 
     def named_buffers(
         self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True

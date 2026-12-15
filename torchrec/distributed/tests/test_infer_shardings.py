@@ -32,7 +32,11 @@ from torchrec.distributed.planner.constants import DEFAULT_PERF_ESTIMATOR
 from torchrec.distributed.planner.enumerators import EmbeddingEnumerator
 from torchrec.distributed.planner.estimator import EmbeddingPerfEstimatorFactory
 from torchrec.distributed.planner.shard_estimators import EmbeddingStorageEstimator
-from torchrec.distributed.quant_embedding import QuantEmbeddingCollectionSharder
+from torchrec.distributed.quant_embedding import (
+    _construct_jagged_tensors_rw,
+    QuantEmbeddingCollectionSharder,
+    ShardedQuantEmbeddingCollection,
+)
 from torchrec.distributed.quant_embeddingbag import (
     QuantEmbeddingBagCollectionSharder,
     QuantFeatureProcessedEmbeddingBagCollectionSharder,
@@ -145,6 +149,40 @@ class InferShardingsTest(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         set_propogate_device(True)
+
+    def test_unbucketize_cache_hits_in_embedding_order(self) -> None:
+        features = ["history", "candidate"]
+        lengths = torch.tensor([2, 0, 1, 1])
+        unbucketize = torch.tensor([3, 0, 2, 1])
+        embeddings = _construct_jagged_tensors_rw(
+            [torch.tensor([[10, 11], [20, 21]]), torch.tensor([[30, 31], [40, 41]])],
+            features,
+            lengths,
+            None,
+            False,
+            unbucketize,
+        )
+        hits = _construct_jagged_tensors_rw(
+            [torch.tensor([[1], [0]], dtype=torch.uint8)] * 2,
+            features,
+            lengths,
+            None,
+            False,
+            unbucketize,
+        )
+
+        torch.testing.assert_close(
+            embeddings["history"].values(), torch.tensor([[40, 41], [10, 11]])
+        )
+        torch.testing.assert_close(
+            hits["history"].values(), torch.tensor([[0], [1]], dtype=torch.uint8)
+        )
+        torch.testing.assert_close(
+            embeddings["candidate"].values(), torch.tensor([[30, 31], [20, 21]])
+        )
+        torch.testing.assert_close(
+            hits["candidate"].values(), torch.tensor([[1], [0]], dtype=torch.uint8)
+        )
 
     def test_tw_mixed_float_and_int8_split_scale_bias_cpu(self) -> None:
         device = torch.device("cpu")
@@ -1149,6 +1187,17 @@ class InferShardingsTest(unittest.TestCase):
         ]
 
         sharded_model.load_state_dict(non_sharded_model.state_dict())
+
+        sharded_ec = sharded_model.get_submodule("_module_kjt_input.0")
+        assert isinstance(sharded_ec, ShardedQuantEmbeddingCollection)
+        keys, values, weights, lengths, offsets = inputs[0]
+        kjt = KeyedJaggedTensor(
+            keys=keys, values=values, weights=weights, lengths=lengths, offsets=offsets
+        )
+        with self.assertRaisesRegex(
+            ValueError, "unsupported with column-wise sharding"
+        ):
+            sharded_ec.forward_with_cache_hits(kjt)
 
         sharded_output = sharded_model(*inputs[0])
         non_sharded_output = non_sharded_model(*inputs[0])

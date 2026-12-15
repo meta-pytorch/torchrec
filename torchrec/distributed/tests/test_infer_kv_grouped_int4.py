@@ -209,7 +209,7 @@ class InferKVGroupedInt4Test(unittest.TestCase):
         self.assertEqual(loaded.grouped_int4_row_bytes, GROUPED_ROW_BYTES)
         self.assertTrue(loaded.embedding_cache_mode)
         self.assertEqual(_disable_random_init(loaded.kv_embedding_cache), 1)
-        self.assertIn("GroupedInt4E4M3ToHalf", loaded.forward.code)
+        self.assertIn("GroupedInt4E4M3ToHalf", loaded._forward_lookup.code)
 
     @skip_without_grouped_int4_fbgemm
     def test_di_table_wise_builds_grouped_kv_module(self) -> None:
@@ -250,7 +250,7 @@ class InferKVGroupedInt4Test(unittest.TestCase):
         )
         self.assertEqual(kv_modules[0].grouped_int4_group_size, 0)
         scripted = cast(torch.jit.ScriptModule, torch.jit.script(kv_modules[0]))
-        self.assertNotIn("GroupedInt4E4M3ToHalf", scripted.code)
+        self.assertNotIn("GroupedInt4E4M3ToHalf", scripted._forward_lookup.code)
 
     @skip_without_grouped_int4_fbgemm
     def test_unsharded_quant_ec_builds_grouped_kv_module(self) -> None:

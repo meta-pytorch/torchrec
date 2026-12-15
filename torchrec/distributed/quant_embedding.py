@@ -35,6 +35,7 @@ from torchrec.distributed.embedding import (
     create_sharding_infos_by_sharding_device_group,
     EmbeddingShardingInfo,
 )
+from torchrec.distributed.embedding_lookup import InferGroupedEmbeddingsLookup
 from torchrec.distributed.embedding_sharding import EmbeddingSharding
 from torchrec.distributed.embedding_types import (
     BaseQuantEmbeddingSharder,
@@ -917,15 +918,13 @@ class ShardedQuantEmbeddingCollection(
         )
 
     def compute(
-        self, ctx: EmbeddingCollectionContext, dist_input: ListOfKJTList
+        self,
+        ctx: EmbeddingCollectionContext,
+        dist_input: ListOfKJTList,
     ) -> List[List[torch.Tensor]]:
         ret: List[List[torch.Tensor]] = []
-
-        # for lookup, features in zip(self._lookups, dist_input):
         for i in range(len(self._lookups)):
-            lookup = self._lookups[i]
-            features = dist_input[i]
-            ret.append(lookup.forward(features))
+            ret.append(self._lookups[i].forward(dist_input[i]))
         return ret
 
     # pyrefly: ignore[bad-override]
@@ -1053,6 +1052,33 @@ class ShardedQuantEmbeddingCollection(
         ctx = self.create_context()
         dist_input = self.input_dist(ctx, *input, **kwargs)
         return self.compute_and_output_dist(ctx, dist_input)
+
+    def forward_with_cache_hits(
+        self, features: KeyedJaggedTensor
+    ) -> tuple[Dict[str, JaggedTensor], Dict[str, torch.Tensor]]:
+        if isinstance(self, ShardedQuantManagedCollisionEmbeddingCollection):
+            raise ValueError("Cache hit status is unsupported with managed collisions")
+        if any(
+            sharding_type == ShardingType.COLUMN_WISE.value
+            for sharding_type, _ in self._sharding_type_device_group_to_sharding
+        ):
+            raise ValueError(
+                "Cache hit status is unsupported with column-wise sharding"
+            )
+        ctx = self.create_context()
+        dist_input = self.input_dist(ctx, features)
+        embeddings: List[List[torch.Tensor]] = []
+        hits: List[List[torch.Tensor]] = []
+        for i, lookup in enumerate(self._lookups):
+            if not isinstance(lookup, InferGroupedEmbeddingsLookup):
+                raise ValueError("Cache hit status requires a grouped embedding lookup")
+            shard_outputs = lookup.forward_with_cache_hits(dist_input[i])
+            embeddings.append([embedding for embedding, _ in shard_outputs])
+            hits.append([hit for _, hit in shard_outputs])
+        return self.output_dist(ctx, embeddings), {
+            name: jt.values().squeeze(1)
+            for name, jt in self.output_dist(ctx, hits).items()
+        }
 
     def copy(self, device: torch.device) -> nn.Module:
         if self._has_uninitialized_output_dist:

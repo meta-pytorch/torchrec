@@ -949,10 +949,7 @@ class EmbeddingCollection(EmbeddingCollectionInterface, ModuleNoCopyMixin):
         # variant. Both keep the fx op name that downstream graph passes detect.
         return _maybe_quint4x2_to_int8(embedding)
 
-    def forward(
-        self,
-        features: KeyedJaggedTensor,
-    ) -> Dict[str, JaggedTensor]:
+    def forward(self, features: KeyedJaggedTensor) -> Dict[str, JaggedTensor]:
         """
         Args:
             features (KeyedJaggedTensor): KJT of form [F X B X L].
@@ -961,7 +958,19 @@ class EmbeddingCollection(EmbeddingCollectionInterface, ModuleNoCopyMixin):
             Dict[str, JaggedTensor]
         """
 
+        embeddings, _ = self._forward_lookup(features, include_cache_hits=False)
+        return embeddings
+
+    def forward_with_cache_hits(
+        self, features: KeyedJaggedTensor
+    ) -> tuple[Dict[str, JaggedTensor], Dict[str, Tensor]]:
+        return self._forward_lookup(features, include_cache_hits=True)
+
+    def _forward_lookup(
+        self, features: KeyedJaggedTensor, include_cache_hits: bool
+    ) -> tuple[Dict[str, JaggedTensor], Dict[str, Tensor]]:
         feature_embeddings: Dict[str, JaggedTensor] = {}
+        feature_hits: Dict[str, Tensor] = {}
         kjt_keys = _get_kjt_keys(features)
         # Cache the features order since the features will always have the same order of keys in inference.
         if getattr(self, MODULE_ATTR_CACHE_FEATURES_ORDER, False):
@@ -995,11 +1004,14 @@ class EmbeddingCollection(EmbeddingCollectionInterface, ModuleNoCopyMixin):
             indices, offsets = _fx_trec_unwrap_kjt(f)
             # pyrefly: ignore[bad-index]
             embedding_names = self._embedding_names_by_batched_tables[key]
-            lookup = (
-                emb_module(indices=indices, offsets=offsets)
-                if self.register_tbes
-                else emb_module.forward(indices=indices, offsets=offsets)
-            )
+            hits = None
+            if include_cache_hits:
+                if not isinstance(emb_module, KVEmbeddingInference):
+                    raise ValueError("Cache hit status requires a KV embedding")
+                lookup, hits = emb_module.forward_with_cache_hits(indices, offsets)
+            else:
+                lookup_tbe = emb_module if self.register_tbes else emb_module.forward
+                lookup = lookup_tbe(indices=indices, offsets=offsets)
             lookup = self._apply_maybe_quint4x2_to_int8(lookup)
             if getattr(self, MODULE_ATTR_USE_UNFLATTENED_LENGTHS_FOR_BATCHING, False):
                 lengths = _get_unflattened_lengths(lengths, len(embedding_names))
@@ -1008,19 +1020,30 @@ class EmbeddingCollection(EmbeddingCollectionInterface, ModuleNoCopyMixin):
                 if getattr(self, MODULE_ATTR_USE_BATCHING_HINTED_OUTPUT, True):
                     lookup = _get_batching_hinted_output(lengths=lengths, output=lookup)
                 lengths = _get_unflattened_lengths(lengths, len(embedding_names))
+            remove_padding = getattr(self, MODULE_ATTR_REMOVE_STBE_PADDING_BOOL, False)
             jt = construct_jagged_tensors_inference(
                 embeddings=lookup,
                 lengths=lengths,
                 values=indices,
                 embedding_names=embedding_names,
                 need_indices=self.need_indices(),
-                remove_padding=getattr(
-                    self, MODULE_ATTR_REMOVE_STBE_PADDING_BOOL, False
-                ),
+                remove_padding=remove_padding,
             )
             for embedding_name in embedding_names:
                 feature_embeddings[embedding_name] = jt[embedding_name]
-        return feature_embeddings
+            if hits is not None:
+                hit_rows = construct_jagged_tensors_inference(
+                    embeddings=hits,
+                    lengths=lengths,
+                    values=indices,
+                    embedding_names=embedding_names,
+                    remove_padding=remove_padding,
+                )
+                for embedding_name in embedding_names:
+                    feature_hits[embedding_name] = (
+                        hit_rows[embedding_name].values().squeeze(1)
+                    )
+        return feature_embeddings, feature_hits
 
     @classmethod
     def from_float(
