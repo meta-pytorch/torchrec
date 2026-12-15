@@ -13,6 +13,7 @@ from importlib import import_module
 from typing import Any, cast, ParamSpec, TypeVar
 
 import torch
+import torch.nn.functional as F
 from torchrec.pt2.checks import is_torchdynamo_compiling
 
 _P = ParamSpec("_P")
@@ -122,6 +123,39 @@ def tpu_defer_never(fn: Callable[_P, _R]) -> Callable[_P, _R]:
     return wrapper
 
 
+def mark_tpu_bucketed_base(tensor: torch.Tensor) -> torch.Tensor:
+    """Tag a bucketed backing tensor so sliced views can safely use `_dynamic_slice`."""
+    setattr(tensor, "_tpu_bucketed_base", True)  # noqa: B010
+    if tensor._base is not None and tensor._base.numel() == tensor.numel():
+        setattr(tensor._base, "_tpu_bucketed_base", True)  # noqa: B010
+    return tensor
+
+
+def _dynamic_slice_pad_1d_from_base(
+    x: torch.Tensor, base: torch.Tensor, capacity: int, zero_tail: bool
+) -> torch.Tensor | None:
+    """Slice and pad a bucketed-base view with static XLA shape via `_dynamic_slice`."""
+    if (
+        not getattr(base, "_tpu_bucketed_base", False)
+        or x.device.type != "tpu"
+        or not hasattr(torch.ops, "tpu")
+        or not hasattr(torch.ops.tpu, "_dynamic_slice")
+    ):
+        return None
+    flat_base = base.reshape(-1) if base.ndim != 1 else base
+    padded = F.pad(flat_base, (0, capacity))
+    # Citrine C3: allocate scalar index directly on device.
+    start_t = torch.tensor(x.storage_offset(), dtype=torch.int32, device=base.device)
+    out = torch.ops.tpu._dynamic_slice(padded, [start_t], [capacity])
+    if zero_tail:
+        # Citrine C3: allocate runtime length and iota directly on device.
+        n_t = torch.tensor(x.numel(), dtype=torch.int32, device=base.device)
+        idx = torch.arange(capacity, dtype=torch.int32, device=base.device)
+        out = torch.where(idx < n_t, out, out.new_zeros(()))
+    sync_tpu_tensors([out])
+    return mark_tpu_bucketed_base(out)
+
+
 def _pad_1d_tpu_from_base(
     x: torch.Tensor, capacity: int, zero_tail: bool
 ) -> torch.Tensor | None:
@@ -140,29 +174,31 @@ def _pad_1d_tpu_from_base(
         sync_tpu_tensors([out])
         out[: zp_base.numel()] = zp_base
         sync_tpu_tensors([out])
-        return out
-    if zero_tail:
-        return None
+        return mark_tpu_bucketed_base(out)
     base = x._base
     if (
         base is None
-        or base.ndim != 1
         or base.dtype != x.dtype
         or not base.is_contiguous()
         or not x.is_contiguous()
-        or x.storage_offset() != 0
-        or base.numel() < x.numel()
-        or base.numel() > capacity
+        or x.storage_offset() + x.numel() > base.numel()
     ):
         return None
     b_len = base.numel()
-    if b_len == capacity:
-        return base
-    out = base.new_zeros((capacity,))
-    sync_tpu_tensors([out])
-    out[:b_len] = base
-    sync_tpu_tensors([out])
-    return out
+    if (
+        not zero_tail
+        and base.ndim == 1
+        and x.storage_offset() == 0
+        and x.numel() <= b_len <= capacity
+    ):
+        if b_len == capacity:
+            return base
+        out = base.new_zeros((capacity,))
+        sync_tpu_tensors([out])
+        out[:b_len] = base
+        sync_tpu_tensors([out])
+        return mark_tpu_bucketed_base(out)
+    return _dynamic_slice_pad_1d_from_base(x, base, capacity, zero_tail)
 
 
 def mark_tpu_bucketed_cumsum(view: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
@@ -210,7 +246,7 @@ def pad_1d_tpu(
         if n > 0:
             out[:n] = x
         sync_tpu_tensors([out])
-        return out
+        return mark_tpu_bucketed_base(out)
     if fill_last and n > 0:
         return torch.cat([x, x[-1:].expand(capacity - n)])
     out = x.new_zeros((capacity,))

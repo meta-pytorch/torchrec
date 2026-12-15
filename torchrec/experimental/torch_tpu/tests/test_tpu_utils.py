@@ -17,6 +17,7 @@ import torch
 from torchrec.experimental.torch_tpu.tpu_utils import (
     _pad_1d_tpu_from_base,
     bucket_capacity,
+    mark_tpu_bucketed_base,
     mark_tpu_bucketed_cumsum,
     pad_1d_tpu,
     pad_2d_rows_tpu,
@@ -236,3 +237,70 @@ class TpuUtilsTest(unittest.TestCase):
             self.assertGreater(floor, 0)
             self.assertEqual(floor & (floor - 1), 0)
         self.assertGreaterEqual(TpuBucketConfig.INDEX, TpuBucketConfig.BAG)
+
+    def test_pad_1d_tpu_dynamic_slice_bucketed_base(self) -> None:
+        calls: list[tuple[int, int, int]] = []
+
+        def fake_dynamic_slice(
+            inp: torch.Tensor,
+            start_indices: list[torch.Tensor],
+            slice_sizes: list[int],
+        ) -> torch.Tensor:
+            start = int(start_indices[0].item())
+            size = slice_sizes[0]
+            # Simulate XLA's start clamping to verify F.pad prevents truncation.
+            clamped = min(max(start, 0), inp.size(0) - size)
+            calls.append((inp.size(0), clamped, size))
+            return inp[clamped : clamped + size]
+
+        fake_tpu_ns = type(
+            "_FakeTpuNs", (), {"_dynamic_slice": staticmethod(fake_dynamic_slice)}
+        )()
+        with (
+            patch.object(torch.ops, "tpu", fake_tpu_ns, create=True),
+            patch(
+                "torchrec.experimental.torch_tpu.tpu_utils.sync_tpu_tensors",
+                return_value=None,
+            ),
+        ):
+            # Tagged 1D bucketed bases (incl. non-power-of-2 bucket 192 & clamping cases)
+            for b_len, start, n, cap, zt in (
+                (128, 0, 5, 256, True),
+                (128, 100, 28, 128, True),
+                (192, 150, 42, 128, True),
+                (256, 200, 50, 128, True),
+                (256, 200, 50, 128, False),
+            ):
+                base = mark_tpu_bucketed_base(
+                    torch.arange(1, b_len + 1, dtype=torch.int32)
+                )
+                view = base[start : start + n].as_subclass(_FakeTpuTensor)
+                out = _pad_1d_tpu_from_base(view, cap, zero_tail=zt)
+                self.assertIsNotNone(out)
+                assert out is not None
+                self.assertEqual(out.numel(), cap)
+                self.assertTrue(torch.equal(out[:n], base[start : start + n]))
+                if zt:
+                    self.assertTrue(
+                        torch.equal(out[n:], torch.zeros(cap - n, dtype=torch.int32))
+                    )
+
+            # Tagged 2D bucketed base (e.g. from permute_2D_sparse_data -> view(-1))
+            base_2d = mark_tpu_bucketed_base(
+                torch.arange(1, 257, dtype=torch.int32).reshape(128, 2)
+            )
+            view_2d = base_2d.view(-1)[150:200].as_subclass(_FakeTpuTensor)
+            out_2d = _pad_1d_tpu_from_base(view_2d, 128, zero_tail=True)
+            self.assertIsNotNone(out_2d)
+            assert out_2d is not None
+            self.assertEqual(out_2d.numel(), 128)
+            self.assertTrue(torch.equal(out_2d[:50], base_2d.view(-1)[150:200]))
+            self.assertTrue(
+                torch.equal(out_2d[50:], torch.zeros(78, dtype=torch.int32))
+            )
+
+            # Untagged power-of-2 base must NOT trigger _dynamic_slice (no false positives)
+            untagged_base = torch.arange(1, 129, dtype=torch.int32)
+            untagged_view = untagged_base[10:30].as_subclass(_FakeTpuTensor)
+            self.assertIsNone(_pad_1d_tpu_from_base(untagged_view, 128, zero_tail=True))
+            self.assertEqual(len(calls), 6)
