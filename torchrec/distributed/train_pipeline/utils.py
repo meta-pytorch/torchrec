@@ -309,12 +309,26 @@ def _clear_input_dist_tensors(context: TrainPipelineContext) -> None:
         log_clear_input_dist_tensors(size)
 
 
-@attributed_logger("input_dist_start", owner_kwarg="context")
 def _start_data_dist(
     pipelined_modules: List[ShardedModule],
     batch: Pipelineable,
     context: TrainPipelineContext,
 ) -> None:
+    _prep_input_dist(pipelined_modules, batch, context)
+    _fuse_input_dist_splits(context)
+
+
+@attributed_logger("input_dist_start", owner_kwarg="context")
+def _prep_input_dist(
+    pipelined_modules: List[ShardedModule],
+    batch: Pipelineable,
+    context: TrainPipelineContext,
+) -> None:
+    """
+    Runs every step of `_start_data_dist` before the splits all-to-all: each pipelined
+    module's input_dist builds its splits request; `_fuse_input_dist_splits`
+    then issues the splits all-to-all.
+    """
     if context.version == 0:
         context.input_dist_splits_requests.clear()
         context.module_contexts_next_batch.clear()
@@ -355,8 +369,6 @@ def _start_data_dist(
     # KJT feature storage now — each sharded module has already permuted and extracted
     # its features, so the original input batch KJT storage can be cleared to free up HBM.
     _clear_releasable_inputs(context)
-
-    _fuse_input_dist_splits(context)
 
 
 @attributed_logger("input_dist_wait", owner_kwarg="context")
@@ -494,6 +506,7 @@ def start_embedding_lookup_post_prefetch(
     )
 
 
+@attributed_logger("input_dist_splits", owner_kwarg="context")
 def _fuse_input_dist_splits(context: TrainPipelineContext) -> None:
     names_per_pg = defaultdict(list)
     for name, request in context.input_dist_splits_requests.items():
