@@ -22,7 +22,7 @@ _R = TypeVar("_R")
 class TpuBucketConfig:
     """Fixed minimum TPU streaming bucket floors."""
 
-    INDEX: int = 2**23
+    INDEX: int = 2**24
     BAG: int = 2**21
     KJT_CHUNK: int = 2**15
 
