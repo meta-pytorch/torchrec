@@ -9,7 +9,7 @@
 import logging
 from collections import defaultdict
 from enum import Enum, unique
-from typing import Any, cast, Dict, List, Optional, Tuple, Union
+from typing import Any, cast, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -79,9 +79,9 @@ class GradientClippingOptimizer(OptimizerWrapper):
         # Otherwise, all parameters are treated as replicated and will be clipped locally.
         sharded_param_cnt = 0
         self._replicate_params: List[torch.Tensor] = []
-        self._sharded_params: Dict[Tuple[dist.ProcessGroup], List[torch.Tensor]] = (
-            defaultdict(list)
-        )
+        self._sharded_params: Dict[
+            Tuple[dist.ProcessGroup, ...], List[torch.Tensor]
+        ] = defaultdict(list)
 
         for param_group in self.param_groups:
             for param in param_group["params"]:
@@ -94,7 +94,6 @@ class GradientClippingOptimizer(OptimizerWrapper):
 
                 # Group parameters by model parallelism process group.
                 if param in param_to_pgs and len(param_to_pgs[param]) != 0:
-                    # pyrefly: ignore[bad-index]
                     self._sharded_params[tuple(param_to_pgs[param])].append(param)
                     sharded_param_cnt += 1
                 else:
@@ -268,9 +267,15 @@ class GradientClippingOptimizer(OptimizerWrapper):
         all_grads.extend(replicate_grads)
 
         if fast_clip:
+            bucket_reduce_specs = {
+                pgs: (_bucket_reduce_dtype(dist_params), dist_params[0].device)
+                for pgs, dist_params in self._sharded_params.items()
+                if dist_params
+            }
             total_norm = _compute_total_norm_fast(
                 replicate_grads=replicate_grads,
                 sharded_grads=sharded_grads,
+                bucket_reduce_specs=bucket_reduce_specs,
                 norm_type=self._norm_type,
             )
         else:
@@ -319,7 +324,8 @@ class GradientClippingOptimizer(OptimizerWrapper):
         clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
         if scale != 1.0:
             clip_coef_clamped = clip_coef_clamped * scale
-        torch._foreach_mul_(all_grads, clip_coef_clamped)
+        if all_grads:
+            torch._foreach_mul_(all_grads, clip_coef_clamped)
         return total_grad_norm
 
 
@@ -337,7 +343,7 @@ def _get_grads(
 
 def _compute_total_norm(
     replicate_grads: List[torch.Tensor],
-    sharded_grads: Dict[Tuple[dist.ProcessGroup], List[torch.Tensor]],
+    sharded_grads: Dict[Tuple[dist.ProcessGroup, ...], List[torch.Tensor]],
     norm_type: float = 2.0,  # can be a normal float, or torch.inf
     max_grad_norm: float = 1.0,
 ) -> torch.Tensor:
@@ -423,7 +429,7 @@ def _batch_cal_norm(
     grad_list: List[torch.Tensor],
     max_norm: float,
     norm_type: float = 2.0,
-    process_groups: Optional[Tuple[dist.ProcessGroup]] = None,
+    process_groups: Optional[Tuple[dist.ProcessGroup, ...]] = None,
 ) -> torch.Tensor:
     """Helper function that calculates the p-th power of the norm of a list of gradients in batches.
     If process_groups are passed in, the norm will be aggregated across all ranks in the process group.
@@ -529,9 +535,45 @@ def _coalesce_contiguous_base_tensors(
     return out
 
 
+def _real_dtype(dtype: torch.dtype) -> torch.dtype:
+    """Return the real floating dtype corresponding to a real or complex dtype."""
+    if dtype == torch.complex128:
+        return torch.float64
+    if dtype == torch.complex64:
+        return torch.float32
+    if dtype == torch.complex32:
+        return torch.float16
+    return dtype
+
+
+def _bucket_reduce_dtype(tensors: List[torch.Tensor]) -> torch.dtype:
+    """Compute a rank-consistent real reduction dtype with an FP32 minimum floor."""
+    reduce_dtype = torch.float64 if use_64bit_grad_norm else torch.float32
+    for t in tensors:
+        reduce_dtype = torch.promote_types(reduce_dtype, _real_dtype(t.dtype))
+    return reduce_dtype
+
+
+def _bucket_local_norm_power(
+    dist_params: List[torch.Tensor],
+    norm_type: float,
+    reduce_dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Compute local norm power in a rank-consistent real reduction dtype."""
+    initial_value = float("-inf") if norm_type == torch.inf else 0.0
+    local_norm = _local_norm_power(dist_params, norm_type) if dist_params else None
+    if local_norm is None:
+        return torch.tensor(initial_value, dtype=reduce_dtype, device=device)
+    return local_norm.to(reduce_dtype)
+
+
 def _compute_total_norm_fast(
     replicate_grads: List[torch.Tensor],
-    sharded_grads: Dict[Tuple[dist.ProcessGroup], List[torch.Tensor]],
+    sharded_grads: Dict[Tuple[dist.ProcessGroup, ...], List[torch.Tensor]],
+    bucket_reduce_specs: Dict[
+        Tuple[dist.ProcessGroup, ...], Tuple[torch.dtype, torch.device]
+    ],
     norm_type: float = 2.0,
 ) -> torch.Tensor:
     """Overlap async all_reduce across sharded PG buckets with replicate norm compute."""
@@ -539,29 +581,52 @@ def _compute_total_norm_fast(
     initial_value = float("-inf") if norm_type == torch.inf else 0.0
     reduce_op = dist.ReduceOp.MAX if norm_type == torch.inf else dist.ReduceOp.SUM
 
-    # Launch first PG all_reduce asynchronously for every non-empty sharded bucket
-    # before computing replicate_grad_norm so collectives overlap each other and
-    # overlap replicate norm compute.
+    # Launch first PG all_reduce asynchronously for every sharded bucket before
+    # computing replicate_grad_norm so collectives overlap each other and overlap
+    # replicate norm compute. When a multi-PG bucket defers pgs[1:], flush before
+    # any later bucket touches one of those deferred PGs so per-PG collective
+    # enqueue order stays identical to _compute_total_norm.
     pending: List[
         Tuple[torch.Tensor, Tuple[dist.ProcessGroup, ...], Optional[dist.Work]]
     ] = []
-    for pgs, dist_params in sharded_grads.items():
-        if not dist_params:
-            continue
-        local_norm = _local_norm_power(dist_params, norm_type)
-        if local_norm is None:
-            # All local shards in this bucket are empty under inf-norm on this rank;
-            # still participate in all_reduce(MAX) on device to avoid a collective hang.
-            norm_dtype = torch.float64 if use_64bit_grad_norm else torch.float32
-            local_norm = torch.tensor(
-                float("-inf"), dtype=norm_dtype, device=dist_params[0].device
+    deferred_pgs: Set[dist.ProcessGroup] = set()
+    sharded_grad_norm: Optional[torch.Tensor] = None
+
+    def _flush_pending() -> None:
+        nonlocal sharded_grad_norm
+        for local_norm, pgs, work in pending:
+            if work is not None:
+                work.wait()
+            for pg in pgs[1:]:
+                dist.all_reduce(local_norm, op=reduce_op, group=pg)
+            if use_64bit_grad_norm:
+                local_norm = local_norm.to(torch.float32)
+            sharded_grad_norm = (
+                local_norm
+                if sharded_grad_norm is None
+                else combine_norm_operator(
+                    sharded_grad_norm.to(local_norm.device, non_blocking=True),
+                    local_norm,
+                )
             )
+        pending.clear()
+        deferred_pgs.clear()
+
+    for pgs, (reduce_dtype, device) in bucket_reduce_specs.items():
+        if any(pg in deferred_pgs for pg in pgs):
+            _flush_pending()
+        dist_params = sharded_grads[pgs]
+        local_norm = _bucket_local_norm_power(
+            dist_params, norm_type, reduce_dtype, device
+        )
         work = (
             dist.all_reduce(local_norm, op=reduce_op, group=pgs[0], async_op=True)
             if pgs
             else None
         )
         pending.append((local_norm, pgs, work))
+        if len(pgs) > 1:
+            deferred_pgs.update(pgs[1:])
 
     replicate_grad_norm: Optional[torch.Tensor] = (
         _batch_cal_norm(grad_list=replicate_grads, max_norm=0.0, norm_type=norm_type)
@@ -569,28 +634,14 @@ def _compute_total_norm_fast(
         else None
     )
 
-    sharded_grad_norm: Optional[torch.Tensor] = None
-    for local_norm, pgs, work in pending:
-        if work is not None:
-            work.wait()
-        for pg in pgs[1:]:
-            dist.all_reduce(local_norm, op=reduce_op, group=pg)
-        if use_64bit_grad_norm:
-            local_norm = local_norm.to(torch.float32)
-        sharded_grad_norm = (
-            local_norm
-            if sharded_grad_norm is None
-            else combine_norm_operator(
-                sharded_grad_norm.to(local_norm.device, non_blocking=True),
-                local_norm,
-            )
-        )
+    _flush_pending()
 
-    if sharded_grad_norm is None and replicate_grad_norm is None:
-        combined_norm = torch.tensor(initial_value)
-    elif sharded_grad_norm is None:
-        assert replicate_grad_norm is not None
-        combined_norm = replicate_grad_norm
+    if sharded_grad_norm is None:
+        combined_norm = (
+            torch.tensor(initial_value)
+            if replicate_grad_norm is None
+            else replicate_grad_norm
+        )
     elif replicate_grad_norm is None:
         combined_norm = sharded_grad_norm
     else:
