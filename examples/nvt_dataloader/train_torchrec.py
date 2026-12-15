@@ -105,7 +105,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         type=float,
         default=0.80,
         help="The point through training at which learning rate should change to the value set by"
-        " lr_after_change_point. The default value is 0.80 which means that 80% through the total iterations (totaled"
+        " lr_after_change_point. The default value is 0.80 which means that 80%% through the total iterations (totaled"
         " across all epochs), the learning rate will change.",
     )
     parser.add_argument(
