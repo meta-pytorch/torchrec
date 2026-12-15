@@ -65,6 +65,41 @@ def _sharding_single_rank_test_with_nccl_timeout(**kwargs: Any) -> None:
         sharding_single_rank_test(**kwargs)
 
 
+GRID_4_RANK_MIN_PARTITIONS: dict[str, int] = {
+    "table_0": 8,
+    "table_1": 12,
+    "table_2": 16,
+    "table_3": 20,
+    "table_4": 8,
+    "table_5": 12,
+    "weighted_table_0": 8,
+    "weighted_table_1": 12,
+}
+
+GRID_8_RANK_MIN_PARTITIONS: dict[str, int] = {
+    "table_0": 8,
+    "table_1": 12,
+    "table_2": 8,
+    "table_3": 10,
+    "table_4": 4,
+    "table_5": 6,
+    "weighted_table_0": 2,
+    "weighted_table_1": 3,
+}
+
+
+def grid_shard_constraints(
+    min_partitions: dict[str, int],
+) -> dict[str, ParameterConstraints]:
+    return {
+        table_name: ParameterConstraints(
+            min_partition=min_partition,
+            sharding_types=[ShardingType.GRID_SHARD.value],
+        )
+        for table_name, min_partition in min_partitions.items()
+    }
+
+
 class ModelParallelTestShared(MultiProcessTestBase):
     def setUp(self, backend: str = "nccl") -> None:
         super().setUp()
@@ -355,7 +390,7 @@ class ModelParallelTestShared(MultiProcessTestBase):
 
 
 @skip_if_asan_class
-class _ModelParallelBase(ModelParallelTestShared):
+class ModelParallelTestBase(ModelParallelTestShared):
     # tests will skip if no backend specified
     backend = ""
 
@@ -637,6 +672,8 @@ class _ModelParallelBase(ModelParallelTestShared):
             data_type=data_type,
         )
 
+
+class _ModelParallelBase(ModelParallelTestBase):
     @unittest.skipIf(
         torch.cuda.device_count() < 2,
         "Not enough GPUs, this test requires at least two GPUs",
@@ -777,32 +814,7 @@ class _ModelParallelBase(ModelParallelTestShared):
             local_size=2,
             backend=self.backend,
             qcomms_config=qcomms_config,
-            constraints={
-                "table_0": ParameterConstraints(
-                    min_partition=8, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_1": ParameterConstraints(
-                    min_partition=12, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_2": ParameterConstraints(
-                    min_partition=16, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_3": ParameterConstraints(
-                    min_partition=20, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_4": ParameterConstraints(
-                    min_partition=8, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_5": ParameterConstraints(
-                    min_partition=12, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "weighted_table_0": ParameterConstraints(
-                    min_partition=8, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "weighted_table_1": ParameterConstraints(
-                    min_partition=12, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-            },
+            constraints=grid_shard_constraints(GRID_4_RANK_MIN_PARTITIONS),
             apply_optimizer_in_backward_config=apply_optimizer_in_backward_config,
             pooling=pooling,
         )
@@ -875,32 +887,7 @@ class _ModelParallelBase(ModelParallelTestShared):
             backend=self.backend,
             test_callable=_sharding_single_rank_test_with_nccl_timeout,
             qcomms_config=qcomms_config,
-            constraints={
-                "table_0": ParameterConstraints(
-                    min_partition=8, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_1": ParameterConstraints(
-                    min_partition=12, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_2": ParameterConstraints(
-                    min_partition=8, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_3": ParameterConstraints(
-                    min_partition=10, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_4": ParameterConstraints(
-                    min_partition=4, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "table_5": ParameterConstraints(
-                    min_partition=6, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "weighted_table_0": ParameterConstraints(
-                    min_partition=2, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-                "weighted_table_1": ParameterConstraints(
-                    min_partition=3, sharding_types=[ShardingType.GRID_SHARD.value]
-                ),
-            },
+            constraints=grid_shard_constraints(GRID_8_RANK_MIN_PARTITIONS),
             apply_optimizer_in_backward_config=apply_optimizer_in_backward_config,
             pooling=pooling,
         )
@@ -962,10 +949,14 @@ class _ModelParallelBase(ModelParallelTestShared):
 
 class _ModelParallelNonGlooBase(_ModelParallelBase):
     """
-    Sharding tests that Gloo does not support: the Gloo `reduce_scatter_base`
-    fallback does not support `async_op=True`, and FBGEMM `bounds_check_indices`
-    on CPU does not support variable batch sizes. The Gloo test classes inherit
-    `_ModelParallelBase` directly so these tests are never listed for them.
+    Sharding tests that the Gloo test classes do not run:
+    - With variable batch sizes, row-wise and table-row-wise sharding fail on
+      Gloo: its `allgather` requires the same tensor size on every rank.
+    - On CPU, the planner rejects the UVM and UVM-caching kernels.
+    - On CPU, the FBGEMM dense lookup fails for data-parallel tables with
+      per-feature variable batch sizes.
+    The CPU Gloo tests cover row-wise and table-row-wise sharding with the
+    FUSED kernel and a fixed batch size instead.
     """
 
     @unittest.skipIf(
