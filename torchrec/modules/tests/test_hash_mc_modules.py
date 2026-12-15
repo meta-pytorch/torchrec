@@ -2581,10 +2581,11 @@ class TestFreshRegionSplit(unittest.TestCase):
         output_segments: Optional[list[int]] = None,
         disable_fallback: bool = True,
         opt_in_prob: int = -1,
+        device: str = "cpu",
     ) -> HashZchManagedCollisionModule:
         return HashZchManagedCollisionModule(
             zch_size=zch_size,
-            device=torch.device("cpu"),
+            device=torch.device(device),
             total_num_buckets=total_num_buckets,
             percent_fresh_region=percent_fresh_region,
             output_segments=output_segments,
@@ -2646,3 +2647,111 @@ class TestFreshRegionSplit(unittest.TestCase):
     def test_rejects_opt_in(self) -> None:
         with self.assertRaises(AssertionError):
             self._build(1000, 2, 20.0, opt_in_prob=0)
+
+    def test_region_window_main(self) -> None:
+        # Main: modulo -> main_size (400); base unchanged.
+        m = self._build(1000, 2, 20.0)
+        local_sizes, offsets = torch.tensor([500, 500]), torch.tensor([0, 500])
+        region_sizes, region_offsets = m._region_window(
+            local_sizes, offsets, is_fresh=False
+        )
+        self.assertTrue(torch.equal(region_sizes, torch.tensor([400, 400])))
+        self.assertTrue(torch.equal(region_offsets, torch.tensor([0, 500])))
+
+    def test_region_window_fresh(self) -> None:
+        # Fresh: modulo -> fresh_size (100); base += main_size (400).
+        m = self._build(1000, 2, 20.0)
+        local_sizes, offsets = torch.tensor([500, 500]), torch.tensor([0, 500])
+        region_sizes, region_offsets = m._region_window(
+            local_sizes, offsets, is_fresh=True
+        )
+        self.assertTrue(torch.equal(region_sizes, torch.tensor([100, 100])))
+        self.assertTrue(torch.equal(region_offsets, torch.tensor([400, 900])))
+
+    def test_region_window_asserts_without_region(self) -> None:
+        # Precondition: caller must gate on a configured region; without one the
+        # helper asserts rather than silently no-op'ing.
+        m = self._build(1000, 2, 0)  # no split configured
+        local_sizes, offsets = torch.tensor([500, 500]), torch.tensor([0, 500])
+        with self.assertRaises(AssertionError):
+            m._region_window(local_sizes, offsets, is_fresh=False)
+
+    # pyre-ignore[56]
+    @unittest.skipIf(
+        torch.cuda.device_count() < 1,
+        "This test requires at least one GPU",
+    )
+    def test_remap_insert_targets_main_region(self) -> None:
+        # End-to-end insert through remap (input_mapper -> _region_window -> kernel):
+        # every assigned slot must land in the Main region's within-bucket window.
+        zch_size, total_num_buckets, percent = 100, 2, 20.0
+        bucket_size = zch_size // total_num_buckets  # 50
+        main_size = 40  # bucket_size * (1 - percent/100)
+        # ids alternate buckets (x % num_buckets), so 8 ids -> 4 per bucket,
+        # comfortably under the Main capacity (40/bucket) -> no misses.
+        num_ids = 8
+        m = self._build(
+            zch_size,
+            total_num_buckets,
+            percent,
+            device="cuda",
+        )
+        values = torch.arange(0, num_ids, dtype=torch.int64, device="cuda")
+        out = m(
+            {
+                "f": JaggedTensor(
+                    values=values,
+                    lengths=torch.tensor([num_ids], dtype=torch.int64, device="cuda"),
+                )
+            }
+        )["f"].values()
+        self.assertFalse(bool(torch.any(out < 0)), f"unexpected insert misses: {out=}")
+        in_bucket = out % bucket_size
+        self.assertTrue(bool(torch.all(in_bucket < main_size)), f"{in_bucket=}")
+
+    # pyre-ignore[56]
+    @unittest.skipIf(
+        torch.cuda.device_count() < 1,
+        "This test requires at least one GPU",
+    )
+    def test_full_main_region_does_not_spill_into_fresh(self) -> None:
+        # Saturate Main in EVERY bucket, then overflow each by one id.
+        # Circular probing must wrap WITHIN each bucket's Main (filling all its
+        # slots); the overflow ids must NOT spill into Fresh. With
+        # disable_fallback a miss is dropped from the output (not returned as -1),
+        # so a confined carve yields exactly region_size outputs per bucket, all
+        # inside the region; a leak would place an overflow in the neighbor region.
+        zch_size, total_num_buckets, percent = 20, 2, 20.0
+        bucket_size = zch_size // total_num_buckets  # 10
+        main_size = 8
+        region_size = main_size
+        in_bucket_lo, in_bucket_hi = 0, main_size
+        m = self._build(
+            zch_size,
+            total_num_buckets,
+            percent,
+            device="cuda",
+        )
+        # ids alternate buckets (x % num_buckets), so arange(0, 2*(region_size+1))
+        # puts region_size+1 ids in each bucket: region_size fill it, one overflows.
+        num_ids = total_num_buckets * (region_size + 1)
+        values = torch.arange(0, num_ids, dtype=torch.int64, device="cuda")
+        out = m(
+            {
+                "f": JaggedTensor(
+                    values=values,
+                    lengths=torch.tensor([num_ids], dtype=torch.int64, device="cuda"),
+                )
+            }
+        )["f"].values()
+        # Exactly region_size placed per bucket (overflows dropped, not spilled),
+        # all distinct and inside the region -> each bucket's region fully covered.
+        in_bucket = out % bucket_size
+        self.assertEqual(int(out.numel()), total_num_buckets * region_size, f"{out=}")
+        self.assertEqual(
+            int(torch.unique(out).numel()), total_num_buckets * region_size, f"{out=}"
+        )
+        self.assertTrue(
+            bool(torch.all((in_bucket >= in_bucket_lo) & (in_bucket < in_bucket_hi))),
+            f"{out=}",
+        )
