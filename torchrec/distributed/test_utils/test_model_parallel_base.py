@@ -579,7 +579,7 @@ class ModelParallelSingleRankBase(unittest.TestCase):
                     torch.testing.assert_close(src, dst, rtol=rtol, atol=atol)
 
 
-class ModelParallelStateDictBase(ModelParallelSingleRankBase):
+class ModelParallelStateDictTestBase(ModelParallelSingleRankBase):
     # tests will be skipped if no backend is specified
     backend: str = ""
 
@@ -1075,19 +1075,14 @@ class ModelParallelStateDictBase(ModelParallelSingleRankBase):
             if "." in key:
                 table_name = key.split(".")[-2]
                 v2 = sd1[key]
+                self.assertNotIsInstance(
+                    value, DTensor, "this test does not cover output_dtensor=True"
+                )
                 if isinstance(value, ShardedTensor):
                     self.assertEqual(
                         len(value.local_shards()), num_cw_shards_per_table[table_name]
                     )
                     dst = value.local_shards()[0].tensor
-                elif isinstance(value, DTensor):
-                    self.assertEqual(
-                        # pyrefly: ignore[missing-attribute]
-                        len(value._local_tensor.local_shards()),
-                        num_cw_shards_per_table[table_name],
-                    )
-                    # pyrefly: ignore[missing-attribute]
-                    dst = value._local_tensor.local_shards()[0]
                 else:
                     dst = value
 
@@ -1104,20 +1099,6 @@ class ModelParallelStateDictBase(ModelParallelSingleRankBase):
                             dst_local_shard.tensor,
                             rtol=0,
                             atol=0,
-                        )
-                elif isinstance(v2, DTensor):
-                    self.assertEqual(
-                        len(value._local_tensor.local_shards()),
-                        num_cw_shards_per_table[table_name],
-                    )
-
-                    for src_local_shard, dst_local_shard in zip(
-                        value._local_tensor.local_shards(),
-                        # pyrefly: ignore[missing-attribute]
-                        v2._local_tensor.local_shards(),
-                    ):
-                        torch.testing.assert_close(
-                            src_local_shard, dst_local_shard, rtol=0, atol=0
                         )
                 else:
                     src = v2
@@ -1151,120 +1132,9 @@ class ModelParallelStateDictBase(ModelParallelSingleRankBase):
                             rtol=0,
                             atol=0,
                         )
-                elif isinstance(dst_opt_state, DTensor):
-                    self.assertIsInstance(src_opt_state, DTensor)
-
-                    self.assertEqual(
-                        # pyrefly: ignore[missing-attribute]
-                        len(dst_opt_state._local_tensor.local_shards()),
-                        num_cw_shards_per_table[table_name],
-                    )
-
-                    self.assertEqual(
-                        len(src_opt_state._local_tensor.local_shards()),
-                        num_cw_shards_per_table[table_name],
-                    )
-
-                    for src_local_shard, dst_local_shard in zip(
-                        src_opt_state._local_tensor.local_shards(),
-                        # pyrefly: ignore[missing-attribute]
-                        dst_opt_state._local_tensor.local_shards(),
-                    ):
-                        torch.testing.assert_close(
-                            src_local_shard, dst_local_shard, rtol=0, atol=0
-                        )
                 elif isinstance(dst_opt_state, torch.Tensor):
                     self.assertIsInstance(src_opt_state, torch.Tensor)
 
-    @unittest.skipIf(
-        not torch.cuda.is_available(),
-        "Not enough GPUs, this test requires at least one GPU",
-    )
-    @given(
-        sharder_type=st.sampled_from(
-            [
-                SharderType.EMBEDDING_BAG_COLLECTION.value,
-            ]
-        ),
-        sharding_type=st.sampled_from(
-            [
-                ShardingType.TABLE_WISE.value,
-                ShardingType.COLUMN_WISE.value,
-                ShardingType.ROW_WISE.value,
-                ShardingType.TABLE_ROW_WISE.value,
-                ShardingType.TABLE_COLUMN_WISE.value,
-            ]
-        ),
-        kernel_type=st.sampled_from(
-            [
-                EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
-                EmbeddingComputeKernel.FUSED_UVM.value,
-            ]
-        ),
-        is_training=st.booleans(),
-        stochastic_rounding=st.booleans(),
-        dtype=st.sampled_from([DataType.FP32, DataType.FP16]),
-    )
-    @settings(verbosity=Verbosity.verbose, max_examples=4, deadline=None)
-    def test_numerical_equivalence_between_kernel_types(
-        self,
-        sharder_type: str,
-        sharding_type: str,
-        kernel_type: str,
-        is_training: bool,
-        stochastic_rounding: bool,
-        dtype: DataType,
-    ) -> None:
-        self._set_table_weights_precision(dtype)
-        fused_params = {
-            "stochastic_rounding": stochastic_rounding,
-            "cache_precision": dtype,
-        }
-
-        fused_sharders = [
-            cast(
-                ModuleSharder[nn.Module],
-                create_test_sharder(
-                    sharder_type,
-                    sharding_type,
-                    EmbeddingComputeKernel.FUSED.value,
-                    fused_params=fused_params,
-                ),
-            ),
-        ]
-        sharders = [
-            cast(
-                ModuleSharder[nn.Module],
-                create_test_sharder(
-                    sharder_type,
-                    sharding_type,
-                    kernel_type,
-                    fused_params=fused_params,
-                ),
-            ),
-        ]
-        (fused_model, _), _ = self._generate_dmps_and_batch(fused_sharders)
-        (model, _), batch = self._generate_dmps_and_batch(sharders)
-
-        # load the baseline model's state_dict onto the new model
-        model.load_state_dict(
-            cast("OrderedDict[str, torch.Tensor]", fused_model.state_dict())
-        )
-
-        if is_training:
-            for _ in range(4):
-                self._train_models(fused_model, model, batch)
-        self._eval_models(
-            fused_model, model, batch, is_deterministic=not stochastic_rounding
-        )
-        self._compare_models(
-            fused_model, model, is_deterministic=not stochastic_rounding
-        )
-
-    @unittest.skipIf(
-        not torch.cuda.is_available(),
-        "Not enough GPUs, this test requires at least one GPU",
-    )
     @given(
         sharder_type=st.sampled_from(
             [
@@ -1370,3 +1240,90 @@ class ModelParallelStateDictBase(ModelParallelSingleRankBase):
             )
             rtol, atol = _get_default_rtol_and_atol(fused_tensor, dense_tensor)
             torch.testing.assert_close(fused_tensor, dense_tensor, rtol=rtol, atol=atol)
+
+
+class ModelParallelStateDictBase(ModelParallelStateDictTestBase):
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    @given(
+        sharder_type=st.sampled_from(
+            [
+                SharderType.EMBEDDING_BAG_COLLECTION.value,
+            ]
+        ),
+        sharding_type=st.sampled_from(
+            [
+                ShardingType.TABLE_WISE.value,
+                ShardingType.COLUMN_WISE.value,
+                ShardingType.ROW_WISE.value,
+                ShardingType.TABLE_ROW_WISE.value,
+                ShardingType.TABLE_COLUMN_WISE.value,
+            ]
+        ),
+        kernel_type=st.sampled_from(
+            [
+                EmbeddingComputeKernel.FUSED_UVM_CACHING.value,
+                EmbeddingComputeKernel.FUSED_UVM.value,
+            ]
+        ),
+        is_training=st.booleans(),
+        stochastic_rounding=st.booleans(),
+        dtype=st.sampled_from([DataType.FP32, DataType.FP16]),
+    )
+    @settings(verbosity=Verbosity.verbose, max_examples=4, deadline=None)
+    def test_numerical_equivalence_between_kernel_types(
+        self,
+        sharder_type: str,
+        sharding_type: str,
+        kernel_type: str,
+        is_training: bool,
+        stochastic_rounding: bool,
+        dtype: DataType,
+    ) -> None:
+        self._set_table_weights_precision(dtype)
+        fused_params = {
+            "stochastic_rounding": stochastic_rounding,
+            "cache_precision": dtype,
+        }
+
+        fused_sharders = [
+            cast(
+                ModuleSharder[nn.Module],
+                create_test_sharder(
+                    sharder_type,
+                    sharding_type,
+                    EmbeddingComputeKernel.FUSED.value,
+                    fused_params=fused_params,
+                ),
+            ),
+        ]
+        sharders = [
+            cast(
+                ModuleSharder[nn.Module],
+                create_test_sharder(
+                    sharder_type,
+                    sharding_type,
+                    kernel_type,
+                    fused_params=fused_params,
+                ),
+            ),
+        ]
+        (fused_model, _), _ = self._generate_dmps_and_batch(fused_sharders)
+        (model, _), batch = self._generate_dmps_and_batch(sharders)
+
+        # load the baseline model's state_dict onto the new model
+        model.load_state_dict(
+            cast("OrderedDict[str, torch.Tensor]", fused_model.state_dict())
+        )
+
+        if is_training:
+            for _ in range(4):
+                self._train_models(fused_model, model, batch)
+        self._eval_models(
+            fused_model, model, batch, is_deterministic=not stochastic_rounding
+        )
+        self._compare_models(
+            fused_model, model, is_deterministic=not stochastic_rounding
+        )
