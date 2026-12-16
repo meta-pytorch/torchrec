@@ -105,7 +105,8 @@ def permute_2D_sparse_data(
             min_idx = TpuBucketConfig.INDEX
             cap_in = bucket_capacity(values.numel(), min_capacity=min_idx)
             cap_out = bucket_capacity(permuted_lengths_sum, min_capacity=min_idx)
-            vals_in = pad_1d_tpu(values, cap_in, zero_tail=False)
+            cap_io = max(cap_in, cap_out)
+            vals_in = pad_1d_tpu(values, cap_io, zero_tail=False)
             vals_in = (
                 vals_in.to(torch.int32) if vals_in.dtype == torch.int64 else vals_in
             )
@@ -113,22 +114,22 @@ def permute_2D_sparse_data(
             lengths_i32 = lengths.to(torch.int32)
             perm_n = perm_i32.numel()
             len_n = lengths_i32.shape[0]
-            cap_p = bucket_capacity(perm_n, min_capacity=128)
-            cap_l = bucket_capacity(
-                len_n + (1 if perm_n < cap_p else 0), min_capacity=128
-            )
-            lengths_in = pad_2d_rows_tpu(lengths_i32, cap_l)
-            perm_in = _pad_permute_indices(perm_i32, cap_p, cap_l - 1)
+            cap_pl = bucket_capacity(max(perm_n, len_n + 1), min_capacity=128)
+            lengths_in = pad_2d_rows_tpu(lengths_i32, cap_pl)
+            perm_in = _pad_permute_indices(perm_i32, cap_pl, cap_pl - 1)
             permuted_lengths, permuted_values = _permute_2d_sparse_data(
                 permute=perm_in,
                 lengths=lengths_in,
                 values=vals_in,
                 weights=None,
-                permuted_lengths_sum=cap_out,
+                permuted_lengths_sum=cap_io,
             )
             mark_tpu_bucketed_base(permuted_lengths)
             mark_tpu_bucketed_base(permuted_values)
-            return permuted_lengths[:perm_n], permuted_values, None
+            out_vals = (
+                permuted_values if cap_io == cap_out else permuted_values[:cap_out]
+            )
+            return permuted_lengths[:perm_n], out_vals, None
         values = values.to(torch.int32) if values.dtype == torch.int64 else values
         permuted_lengths, permuted_values = _permute_2d_sparse_data(
             permute=permute.to(torch.int32),
@@ -168,32 +169,30 @@ def permute_1D_sparse_data(
             and permute.numel() > 0
             and lengths.numel() > 0
         ):
-            min_bag = TpuBucketConfig.BAG
-            cap_in = bucket_capacity(indices.numel(), min_capacity=min_bag)
-            cap_out = bucket_capacity(permuted_lengths_sum, min_capacity=min_bag)
-            idx_in = pad_1d_tpu(indices, cap_in, zero_tail=False)
+            min_idx = TpuBucketConfig.INDEX
+            cap_in = bucket_capacity(indices.numel(), min_capacity=min_idx)
+            cap_out = bucket_capacity(permuted_lengths_sum, min_capacity=min_idx)
+            cap_io = max(cap_in, cap_out)
+            idx_in = pad_1d_tpu(indices, cap_io, zero_tail=False)
             idx_in = idx_in.to(torch.int32) if idx_in.dtype == torch.int64 else idx_in
             perm_i32 = permute.to(torch.int32)
             lengths_i32 = lengths.to(torch.int32)
             perm_n = perm_i32.numel()
             len_n = lengths_i32.numel()
-            cap_p = bucket_capacity(perm_n, min_capacity=128)
-            cap_l = bucket_capacity(
-                len_n + (1 if perm_n < cap_p else 0), min_capacity=128
-            )
-            lengths_in = pad_1d_tpu(lengths_i32, cap_l)
-            perm_in = _pad_permute_indices(perm_i32, cap_p, cap_l - 1)
+            cap_pl = bucket_capacity(max(perm_n, len_n + 1), min_capacity=8192)
+            lengths_in = pad_1d_tpu(lengths_i32, cap_pl)
+            perm_in = _pad_permute_indices(perm_i32, cap_pl, cap_pl - 1)
             permuted_lengths, permuted_indices = _permute_1d_sparse_data(
                 permute=perm_in,
                 lengths=lengths_in,
                 indices=idx_in,
                 weights=None,
-                permuted_lengths_sum=cap_out,
+                permuted_lengths_sum=cap_io,
             )
             mark_tpu_bucketed_base(permuted_lengths)
             mark_tpu_bucketed_base(permuted_indices)
             res_lengths = permuted_lengths[:perm_n]
-            if perm_n < cap_p:
+            if perm_n < cap_pl:
                 setattr(  # noqa: B010
                     res_lengths, "_tpu_zero_padded_base", permuted_lengths
                 )
