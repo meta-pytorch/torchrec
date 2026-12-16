@@ -22,6 +22,7 @@ from torchrec.experimental.torch_tpu.tpu_utils import (
     pad_1d_tpu,
     pad_2d_rows_tpu,
     slice_bucketed_rows_tpu,
+    tpu_bucket_floor,
     tpu_defer_never,
     tpu_sync_boundary,
     TpuBucketConfig,
@@ -304,3 +305,16 @@ class TpuUtilsTest(unittest.TestCase):
             untagged_view = untagged_base[10:30].as_subclass(_FakeTpuTensor)
             self.assertIsNone(_pad_1d_tpu_from_base(untagged_view, 128, zero_tail=True))
             self.assertEqual(len(calls), 6)
+
+    def test_tpu_bucket_floor_restores(self) -> None:
+        orig_idx, orig_chunk = TpuBucketConfig.INDEX, TpuBucketConfig.KJT_CHUNK
+        with tpu_bucket_floor(2**26):
+            self.assertEqual(TpuBucketConfig.INDEX, 2**26)
+            self.assertEqual(TpuBucketConfig.KJT_CHUNK, 2**19)
+        self.assertEqual(TpuBucketConfig.INDEX, orig_idx)
+        self.assertEqual(TpuBucketConfig.KJT_CHUNK, orig_chunk)
+        with self.assertRaises(RuntimeError):
+            with tpu_bucket_floor(2**25):
+                raise RuntimeError("boom")
+        self.assertEqual(TpuBucketConfig.INDEX, orig_idx)
+        self.assertEqual(TpuBucketConfig.KJT_CHUNK, orig_chunk)

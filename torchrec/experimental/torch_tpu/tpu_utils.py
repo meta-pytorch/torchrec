@@ -8,7 +8,8 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from importlib import import_module
 from typing import Any, cast, ParamSpec, TypeVar
 
@@ -25,7 +26,21 @@ class TpuBucketConfig:
 
     INDEX: int = 2**24
     BAG: int = 2**21
-    KJT_CHUNK: int = 2**15
+    KJT_CHUNK: int = 2**17
+    PREWARM_INDEX_BUCKETS: tuple[int, ...] = (2**24, 2**25, 2**26)
+
+
+@contextmanager
+def tpu_bucket_floor(index_cap: int) -> Iterator[None]:
+    """Temporarily set ``TpuBucketConfig`` index/KJT floors for startup pre-warming."""
+    prev_idx, prev_chunk = TpuBucketConfig.INDEX, TpuBucketConfig.KJT_CHUNK
+    TpuBucketConfig.INDEX = index_cap
+    TpuBucketConfig.KJT_CHUNK = max(prev_chunk, index_cap // 128)
+    try:
+        yield
+    finally:
+        TpuBucketConfig.INDEX = prev_idx
+        TpuBucketConfig.KJT_CHUNK = prev_chunk
 
 
 def bucket_capacity(

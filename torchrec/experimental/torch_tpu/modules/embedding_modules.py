@@ -591,7 +591,10 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
         if pad_bags > 0 or offsets.storage_offset() != 0:
             offsets = pad_1d_tpu(offsets, cap_bags + 1, fill_last=True)
 
-        bucket = bucket_capacity(indices.numel(), min_capacity=self.BUCKET_CAPACITY)
+        bucket = bucket_capacity(
+            indices.numel(),
+            min_capacity=max(self.BUCKET_CAPACITY, TpuBucketConfig.INDEX),
+        )
         indices = pad_1d_tpu(indices, bucket, zero_tail=False)
 
         # Need VBE metadata (on device) to re-order from feature-major order to rank-major order
@@ -604,7 +607,7 @@ class PallasTableBatchedEmbeddingBags(nn.Module):
         )
 
         max_b_arg = (
-            bucket_capacity(vbe_metadata.max_B_feature_rank, min_capacity=1024)
+            bucket_capacity(vbe_metadata.max_B_feature_rank, min_capacity=65536)
             if offsets.device.type == "tpu"
             and batch_sizes_per_feature is not None
             and vbe_metadata.max_B_feature_rank is not None
