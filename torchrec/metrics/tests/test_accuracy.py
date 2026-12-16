@@ -134,7 +134,7 @@ class AccuracyMetricValueTest(unittest.TestCase):
         actual_accuracy = self.accuracy.compute()[
             "accuracy-DefaultTask|window_accuracy"
         ]
-        torch.allclose(expected_accuracy, actual_accuracy)
+        torch.testing.assert_close(actual_accuracy, expected_accuracy)
 
     def test_calc_acc_zero(self) -> None:
         self.predictions["DefaultTask"] = torch.Tensor(
@@ -150,7 +150,7 @@ class AccuracyMetricValueTest(unittest.TestCase):
         actual_accuracy = self.accuracy.compute()[
             "accuracy-DefaultTask|window_accuracy"
         ]
-        torch.allclose(expected_accuracy, actual_accuracy)
+        torch.testing.assert_close(actual_accuracy, expected_accuracy)
 
     def test_calc_accuracy_balanced(self) -> None:
         self.predictions["DefaultTask"] = torch.Tensor(
@@ -164,7 +164,7 @@ class AccuracyMetricValueTest(unittest.TestCase):
         actual_accuracy = self.accuracy.compute()[
             "accuracy-DefaultTask|window_accuracy"
         ]
-        torch.allclose(expected_accuracy, actual_accuracy)
+        torch.testing.assert_close(actual_accuracy, expected_accuracy)
 
 
 def generate_model_outputs_cases() -> Iterable[Dict[str, Union[float, torch.Tensor]]]:
