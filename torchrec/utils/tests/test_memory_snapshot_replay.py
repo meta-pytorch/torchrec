@@ -150,6 +150,12 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(len(result.peak_reserved_by_step), 4)
             self.assertEqual(result.ooms, 0)
 
+    def test_memory_held_before_the_replay_is_left_out(self) -> None:
+        held = torch.empty(52 * 1024 + 1, dtype=torch.uint8, device="cuda")
+        result = replay(_snapshot(), marker=MARKER)
+        self.assertEqual(result.peak_allocated, 14 * MIB)
+        del held
+
     def test_scale_must_be_positive(self) -> None:
         for scale in (0.0, -1.0):
             with self.assertRaises(ValueError):

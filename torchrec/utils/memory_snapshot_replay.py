@@ -122,7 +122,8 @@ class ReplayResult:
 
     Attributes:
         peak_reserved: peak memory the allocator reserved during the replay.
-        peak_allocated: peak memory allocated during the replay.
+        peak_allocated: peak memory the replay's own tensors held; memory the
+            process had already allocated is left out.
         recorded_peak_reserved: peak memory the recorded job reserved over the
             trace, for comparison.
         peak_reserved_by_step: peak reserved within each step (between ``marker``
@@ -181,6 +182,8 @@ def replay(  # noqa: C901
     step_peaks: list[int] = []
     # Blocks from before the trace that don't fit (the stats are reset after them).
     early_ooms = 0
+    # Resetting the peak stats keeps what the process already holds in them.
+    held_before = torch.cuda.memory_allocated(dev)
     try:
         for addr, size, stream in preexisting_blocks(snapshot, device):
             try:
@@ -214,7 +217,7 @@ def replay(  # noqa: C901
         torch.cuda.empty_cache()
     return ReplayResult(
         peak_reserved=int(stats["reserved_bytes.all.peak"] / scale),
-        peak_allocated=int(stats["allocated_bytes.all.peak"] / scale),
+        peak_allocated=int((stats["allocated_bytes.all.peak"] - held_before) / scale),
         recorded_peak_reserved=recorded_peak_reserved(snapshot, device),
         peak_reserved_by_step=[int(p / scale) for p in step_peaks],
         alloc_retries=stats.get("num_alloc_retries", 0),
