@@ -393,6 +393,8 @@ class ModelParallelTestShared(MultiProcessTestBase):
 class ModelParallelTestBase(ModelParallelTestShared):
     # tests will skip if no backend specified
     backend = ""
+    # Hosts in the hierarchical sharding tests, two ranks per host.
+    num_hosts = 1
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -587,6 +589,8 @@ class ModelParallelTestBase(ModelParallelTestShared):
                 ),
             ],
             backend=self.backend,
+            world_size=2 * self.num_hosts,
+            local_size=2,
             qcomms_config=qcomms_config,
             constraints={
                 table_name: ParameterConstraints(min_partition=4)
