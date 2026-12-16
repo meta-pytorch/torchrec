@@ -37,6 +37,7 @@ _cpu_only = unittest.skipIf(
 @_cpu_only
 class ModelParallelTestGloo(ModelParallelTestBase):
     backend = "gloo"
+    num_hosts = 2
 
     def _test_cpu_sharding(
         self,
@@ -72,7 +73,9 @@ class ModelParallelTestGloo(ModelParallelTestBase):
         self._test_cpu_sharding(ShardingType.ROW_WISE)
 
     def test_sharding_twrw(self) -> None:
-        self._test_cpu_sharding(ShardingType.TABLE_ROW_WISE)
+        self._test_cpu_sharding(
+            ShardingType.TABLE_ROW_WISE, world_size=2 * self.num_hosts, local_size=2
+        )
 
     def test_sharding_grid(self) -> None:
         self._test_cpu_sharding(
