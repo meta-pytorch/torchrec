@@ -166,9 +166,12 @@ class MLP(torch.nn.Module):
                             activation=(
                                 torch.nn.Identity()
                                 if not activation_on_last and i == len(layer_sizes) - 1
-                                else SwishLayerNorm(layer_sizes[i], device=device)
+                                else SwishLayerNorm(
+                                    layer_sizes[i], device=device, dtype=dtype
+                                )
                             ),
                             device=device,
+                            dtype=dtype,
                         )
                         for i in range(len(layer_sizes))
                     ]

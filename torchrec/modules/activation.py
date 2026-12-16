@@ -26,6 +26,7 @@ class SwishLayerNorm(nn.Module):
             If an input tensor has shape [batch_size, d1, d2, d3], setting
             input_dim=[d2, d3] will do the layer normalization on last two dimensions.
         device (Optional[torch.device]): default compute device.
+        dtype (Optional[torch.dtype]): dtype of the layer normalization parameters.
 
     Example::
 
@@ -36,10 +37,11 @@ class SwishLayerNorm(nn.Module):
         self,
         input_dims: Union[int, List[int], torch.Size],
         device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
     ) -> None:
         super().__init__()
         self.norm: torch.nn.modules.Sequential = nn.Sequential(
-            nn.LayerNorm(input_dims, device=device),
+            nn.LayerNorm(input_dims, device=device, dtype=dtype),
             nn.Sigmoid(),
         )
 

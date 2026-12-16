@@ -108,3 +108,15 @@ class TestMLP(unittest.TestCase):
 
         gm = symbolic_trace(m)
         torch.jit.script(gm)
+
+    def test_mlp_dtype(self) -> None:
+        in_features = 3
+        layer_sizes = [16, 8]
+        for activation in ["relu", "sigmoid", "swish_layernorm"]:
+            m = MLP(
+                in_features, layer_sizes, activation=activation, dtype=torch.float64
+            )
+            for name, param in m.named_parameters():
+                self.assertEqual(param.dtype, torch.float64, f"{activation}: {name}")
+            output = m(torch.randn(2, in_features, dtype=torch.float64))
+            self.assertEqual(output.dtype, torch.float64)
