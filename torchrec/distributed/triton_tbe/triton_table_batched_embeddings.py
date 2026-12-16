@@ -1020,16 +1020,18 @@ def table_batched_embedding_bag_forward_weighted_capped_kernel(  # noqa: TR001
     B,
     total_B,
     BLOCK_SIZE: tl.constexpr,
-    BAGS_PER_PROGRAM: tl.constexpr,
+    # Runtime int, not tl.constexpr: it follows the batch size, so a constexpr recompiles
+    # (~200 ms) per new batch size; a runtime int keeps at most 3 variants (==1, %16, other).
+    bags_per_program,
     vbe: tl.constexpr = False,
     info_B_num_bits=0,
     info_B_mask=0,
     ENABLE_TRITON_TBE_OPTIMIZATIONS: tl.constexpr = False,
 ) -> None:
-    first_b_t = tl.program_id(0).to(tl.int64) * BAGS_PER_PROGRAM
+    first_b_t = tl.program_id(0).to(tl.int64) * bags_per_program
     col_offsets = tl.arange(0, BLOCK_SIZE)
 
-    for bag_slot in tl.range(0, BAGS_PER_PROGRAM):
+    for bag_slot in tl.range(0, bags_per_program):
         b_t = first_b_t + bag_slot
         if b_t < total_B:
             if vbe:
@@ -1487,12 +1489,14 @@ def table_batched_embedding_bag_forward_unweighted_capped_kernel(  # noqa: TR001
     B,
     T: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    BAGS_PER_PROGRAM: tl.constexpr,
+    # Runtime int, not tl.constexpr: it follows the batch size, so a constexpr recompiles
+    # (~200 ms) per new batch size; a runtime int keeps at most 3 variants (==1, %16, other).
+    bags_per_program,
     vbe: tl.constexpr = False,
     FUSED_BOUNDS_CHECK: tl.constexpr = False,
     ENABLE_TRITON_TBE_OPTIMIZATIONS: tl.constexpr = False,
 ) -> None:
-    base_b = tl.program_id(0).to(tl.int64) * BAGS_PER_PROGRAM
+    base_b = tl.program_id(0).to(tl.int64) * bags_per_program
     col_offsets = tl.arange(0, BLOCK_SIZE)
     warning_count = 0
 
@@ -1514,7 +1518,7 @@ def table_batched_embedding_bag_forward_unweighted_capped_kernel(  # noqa: TR001
             B_end = tl.load(B_offsets_ptr + t + 1).to(tl.int64)
             B_t = B_end - B_start
 
-        for bag_slot in tl.range(0, BAGS_PER_PROGRAM):
+        for bag_slot in tl.range(0, bags_per_program):
             b = base_b + bag_slot
             if vbe:
                 b_t = B_start + b
@@ -3669,7 +3673,7 @@ class TritonTBE(torch.autograd.Function):
                     B,
                     total_B,
                     BLOCK_SIZE=block_size,
-                    BAGS_PER_PROGRAM=bags_per_program,
+                    bags_per_program=bags_per_program,
                     vbe=vbe,
                     info_B_num_bits=info_B_num_bits,
                     info_B_mask=info_B_mask,
@@ -3844,7 +3848,7 @@ class TritonTBE(torch.autograd.Function):
                         B,
                         T,
                         BLOCK_SIZE=block_size,
-                        BAGS_PER_PROGRAM=bags_per_program,
+                        bags_per_program=bags_per_program,
                         vbe=vbe,
                         FUSED_BOUNDS_CHECK=fused_bounds_check,
                         ENABLE_TRITON_TBE_OPTIMIZATIONS=enable_triton_tbe_optimizations,
