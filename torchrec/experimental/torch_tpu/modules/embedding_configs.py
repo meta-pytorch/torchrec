@@ -37,7 +37,7 @@ class SparseCoreEmbeddingConfig:
     """Wrapper config class that attaches TPU sequence bounds to a standard BaseEmbeddingConfig."""
 
     config: Union[EmbeddingConfig, EmbeddingBagConfig]
-    max_seq_len: Optional[int] = None
+    max_seq_len: Optional[Union[int, Dict[str, int]]] = None
     max_ids_per_partition: int = 256
     max_unique_ids_per_partition: int = 256
     suggested_coo_buffer_size_per_device: Optional[int] = None
@@ -45,6 +45,55 @@ class SparseCoreEmbeddingConfig:
     _stacked_config: Optional["StackedSparseCoreEmbeddingConfig"] = dataclasses.field(
         default=None, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        if self.max_seq_len is None:
+            return
+        if isinstance(self.max_seq_len, int):
+            if isinstance(self.max_seq_len, bool) or self.max_seq_len <= 0:
+                raise ValueError(
+                    f"max_seq_len for table '{self.name}' must be a positive int,"
+                    f" got {self.max_seq_len!r}"
+                )
+        elif isinstance(self.max_seq_len, dict):
+            if not self.max_seq_len:
+                raise ValueError(
+                    f"max_seq_len dict for table '{self.name}' must not be empty"
+                )
+            expected_features = set(self.feature_names)
+            provided_features = set(self.max_seq_len.keys())
+            if provided_features != expected_features:
+                missing = sorted(expected_features - provided_features)
+                extra = sorted(provided_features - expected_features)
+                raise ValueError(
+                    f"max_seq_len dict keys for table '{self.name}' must match"
+                    f" feature_names {sorted(expected_features)}"
+                    f" (missing={missing}, unexpected={extra})"
+                )
+            for feat, seq_len in self.max_seq_len.items():
+                if (
+                    isinstance(seq_len, bool)
+                    or not isinstance(seq_len, int)
+                    or seq_len <= 0
+                ):
+                    raise ValueError(
+                        f"max_seq_len for feature '{feat}' in table '{self.name}'"
+                        f" must be a positive int, got {seq_len!r}"
+                    )
+            self.max_seq_len = dict(self.max_seq_len)
+        else:
+            raise TypeError(
+                f"max_seq_len for table '{self.name}' must be an int,"
+                f" dict[str, int], or None, got {type(self.max_seq_len).__name__}"
+            )
+
+    def get_max_seq_len(self, feature_name: str) -> Optional[int]:
+        """Returns max_seq_len for the given feature, or None when unset."""
+        if feature_name not in self.feature_names:
+            raise KeyError(f"Feature '{feature_name}' not found in table '{self.name}'")
+        if isinstance(self.max_seq_len, dict):
+            return self.max_seq_len[feature_name]
+        return self.max_seq_len
 
     @property
     def name(self) -> str:
@@ -163,7 +212,23 @@ class StackedSparseCoreEmbeddingConfig:
 
     @property
     def max_seq_len(self) -> Optional[int]:
-        return self.tables[0].max_seq_len
+        if not self.tables or not self.is_unpooled:
+            return None
+        seq_lens = {
+            table.get_max_seq_len(f)
+            for table in self.tables
+            for f in table.feature_names
+        }
+        return next(iter(seq_lens)) if len(seq_lens) == 1 else None
+
+    def get_max_seq_len(self, feature_name: str) -> Optional[int]:
+        """Returns max_seq_len for the given feature across tables in this stack."""
+        for table in self.tables:
+            if feature_name in table.feature_names:
+                return table.get_max_seq_len(feature_name)
+        raise KeyError(
+            f"Feature '{feature_name}' not found in stack '{self.stack_table_name}'"
+        )
 
     @property
     def total_features(self) -> int:
@@ -214,7 +279,12 @@ class StackedSparseCoreEmbeddingConfig:
                     t.config.pooling.name if hasattr(t.config, "pooling") else "SUM"
                 )
             else:
-                max_seq_len = getattr(t, "max_seq_len", None)
+                raw_max_seq_len = getattr(t, "max_seq_len", None)
+                max_seq_len = (
+                    dict(raw_max_seq_len)
+                    if isinstance(raw_max_seq_len, dict)
+                    else raw_max_seq_len
+                )
 
             tables_info.append(
                 {

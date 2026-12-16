@@ -464,12 +464,18 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
         self._feature_to_table_config: Dict[str, SparseCoreEmbeddingConfig] = {}
         self._feature_to_stack_config: Dict[str, StackedSparseCoreEmbeddingConfig] = {}
         self._stack_unstack_metadata: Dict[
-            str, tuple[list[tuple[str, SparseCoreEmbeddingConfig]], list[int]]
+            str,
+            tuple[
+                list[tuple[str, SparseCoreEmbeddingConfig]],
+                list[int],
+                list[int],
+            ],
         ] = {}
 
         for stack_config in self._stacked_configs:
             table_feature_list = []
             per_feature_dims = []
+            per_feature_batch_sizes = []
             for config in stack_config.tables:
                 self._table_configs[config.name] = config
                 for feature_name in config.feature_names:
@@ -477,10 +483,18 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                     self._feature_to_stack_config[feature_name] = stack_config
                     table_feature_list.append((feature_name, config))
                     per_feature_dims.append(config.embedding_dim)
+                    if isinstance(config.config, EmbeddingConfig):
+                        max_seq_len_feat = config.get_max_seq_len(feature_name)
+                        assert max_seq_len_feat is not None
+                        feat_batch_size = self._batch_size * max_seq_len_feat
+                    else:
+                        feat_batch_size = self._batch_size
+                    per_feature_batch_sizes.append(feat_batch_size)
 
             self._stack_unstack_metadata[stack_config.stack_name] = (
                 table_feature_list,
                 per_feature_dims,
+                per_feature_batch_sizes,
             )
 
             num_embeddings = stack_config.stack_num_embeddings
@@ -659,60 +673,27 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
             self._device
         )
 
-    def _unstack_activation(
-        self,
-        out: torch.Tensor,
-        num_features: int,
-        feature_batch_size: int,
-    ) -> torch.Tensor:
-        """Unstacks and uninterleaves activations across SparseCore cores.
-
-        Args:
-          out: The output tensor from sparse-dense matmul of shape
-            [feature_batch_size * num_features, embedding_dim].
-          num_features: Number of features stacked on this table.
-          feature_batch_size: Batch size per feature (process-local batch size for
-            EBC, or batch_size * max_seq_len for EC).
-
-        Returns:
-          Tensor of shape [num_features, feature_batch_size, embedding_dim].
-        """
-        if feature_batch_size % self._num_sc_per_device != 0:
-            raise ValueError(
-                f"feature_batch_size ({feature_batch_size}) must be divisible by"
-                f" num_sc_per_device ({self._num_sc_per_device})"
-            )
-        per_sc_batch_size = feature_batch_size // self._num_sc_per_device
-        return (
-            out.contiguous()
-            .view(self._num_sc_per_device, num_features, per_sc_batch_size, -1)
-            .transpose(0, 1)
-            .reshape(num_features, feature_batch_size, -1)
-        )
-
     def _unstack_and_slice_features(
         self,
         out: torch.Tensor,
         stack_config: StackedSparseCoreEmbeddingConfig,
-        feature_batch_size: int,
     ) -> List[tuple[str, torch.Tensor, SparseCoreEmbeddingConfig]]:
         """Unstacks, uninterleaves, and unpads embedding feature activations.
 
         Args:
           out: The output tensor from sparse-dense matmul of shape
-            [feature_batch_size * total_features, stack_embedding_dim].
+            [sum(per_feature_batch_sizes), stack_embedding_dim].
           stack_config: Configuration of the stacked table.
-          feature_batch_size: Batch size per feature (process-local batch size for
-            EBC, or batch_size * max_seq_len for EC).
 
         Returns:
           List of (feature_name, unpadded_feature_tensor, table_config) tuples.
         """
-        table_feature_list, per_feature_dims = self._stack_unstack_metadata[
-            stack_config.stack_name
-        ]
+        (
+            table_feature_list,
+            per_feature_dims,
+            per_feature_batch_sizes,
+        ) = self._stack_unstack_metadata[stack_config.stack_name]
         if self._use_custom_embedding_formatting and out.device.type == "tpu":
-            per_feature_batch_sizes = [feature_batch_size] * len(table_feature_list)
             unstacked_tensors = torch.tpu.ops.sparse_dense_matmul_activation_unstack(
                 out,
                 per_feature_batch_sizes,
@@ -725,18 +706,28 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                 )
             ]
 
-        unstacked = self._unstack_activation(
-            out, stack_config.total_features, feature_batch_size
+        if len(table_feature_list) == 1:
+            feat_name, tbl = table_feature_list[0]
+            feat_emb = out
+            if stack_config.stack_embedding_dim > tbl.embedding_dim:
+                feat_emb = feat_emb[:, : tbl.embedding_dim]
+            return [(feat_name, feat_emb, tbl)]
+
+        num_sc = self._num_sc_per_device
+        per_sc_sizes = [bs // num_sc for bs in per_feature_batch_sizes]
+        chunks = torch.split(
+            out.contiguous().view(num_sc, sum(per_sc_sizes), -1),
+            per_sc_sizes,
+            dim=1,
         )
         results = []
-        feat_idx = 0
-        for table in stack_config.tables:
-            for feature_name in table.feature_names:
-                feat_emb = unstacked[feat_idx]
-                if stack_config.stack_embedding_dim > table.embedding_dim:
-                    feat_emb = feat_emb[:, : table.embedding_dim]
-                results.append((feature_name, feat_emb, table))
-                feat_idx += 1
+        for (feat_name, tbl), chunk, bs in zip(
+            table_feature_list, chunks, per_feature_batch_sizes
+        ):
+            feat_emb = chunk.reshape(bs, -1)
+            if stack_config.stack_embedding_dim > tbl.embedding_dim:
+                feat_emb = feat_emb[:, : tbl.embedding_dim]
+            results.append((feat_name, feat_emb, tbl))
         return results
 
     def _run_table_lookup(
@@ -879,47 +870,23 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
         """Loads individual table weights from state dict into stacked parameters."""
         self.set_unstacked_table_weights(state_dict)
 
-    def _stack_gradient(
+    def _stack_feature_gradients(
         self,
-        grad: torch.Tensor,
-        num_features: int,
-        feature_batch_size: int,
+        feature_grads: List[torch.Tensor],
+        per_feature_batch_sizes: List[int],
     ) -> torch.Tensor:
-        """Stacks and interleaves feature gradients across SparseCore cores.
-
-        Inverse of `_unstack_activation`.
-
-        Args:
-          grad: Gradients of shape [num_features, feature_batch_size,
-            embedding_dim].
-          num_features: Number of features stacked on this table.
-          feature_batch_size: Batch size per feature.
-
-        Returns:
-          Stacked gradient tensor of shape [feature_batch_size * num_features,
-          embedding_dim].
-        """
-        if feature_batch_size % self._num_sc_per_device != 0:
-            raise ValueError(
-                f"feature_batch_size ({feature_batch_size}) must be divisible by"
-                f" num_sc_per_device ({self._num_sc_per_device})"
-            )
-        per_sc_batch_size = feature_batch_size // self._num_sc_per_device
-        return (
-            grad.contiguous()
-            .view(num_features, self._num_sc_per_device, per_sc_batch_size, -1)
-            .transpose(0, 1)
-            .reshape(feature_batch_size * num_features, -1)
-        )
+        """Stacks and interleaves per-feature gradients across SparseCore cores."""
+        if len(feature_grads) == 1:
+            return feature_grads[0]
+        num_sc = self._num_sc_per_device
+        slices = [
+            grad.contiguous().view(num_sc, bs // num_sc, -1)
+            for grad, bs in zip(feature_grads, per_feature_batch_sizes)
+        ]
+        return torch.cat(slices, dim=1).reshape(sum(per_feature_batch_sizes), -1)
 
     def _get_table_weight(self, stack_name: str) -> torch.Tensor:
         return getattr(self, self._weight_dict_name)[stack_name].weight
-
-    def _get_batch_size_per_feature(
-        self, stack_config: StackedSparseCoreEmbeddingConfig
-    ) -> int:
-        del stack_config
-        return self._batch_size
 
     def sc_forward(
         self,
@@ -946,10 +913,7 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                 embedding_table = embedding_tables[stack_config.stack_name]
             else:
                 embedding_table = self._get_table_weight(stack_config.stack_name)
-            total_batch_size = (
-                self._get_batch_size_per_feature(stack_config)
-                * stack_config.total_features
-            )
+            total_batch_size = stack_config.get_total_sample_count(self._batch_size)
             raw_outputs[stack_config.stack_name] = self._run_table_lookup(
                 stack_config, features, embedding_table, total_batch_size
             )
@@ -1036,10 +1000,7 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                 velocity.to_local() if isinstance(velocity, dt.DTensor) else velocity
             )
 
-            total_batch_size = (
-                self._get_batch_size_per_feature(stack_config)
-                * stack_config.total_features
-            )
+            total_batch_size = stack_config.get_total_sample_count(self._batch_size)
 
             lr = self.learning_rate
             max_ids = (
@@ -1184,8 +1145,7 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
 
         raw_gradients = {}
         for stack_config in self._stacked_configs:
-            feature_batch_size = self._get_batch_size_per_feature(stack_config)
-            num_features = stack_config.total_features
+            feature_batch_size = self._batch_size
             stack_dim = stack_config.stack_embedding_dim
             feature_grads = []
             for table in stack_config.tables:
@@ -1214,9 +1174,8 @@ class _SparseCoreFusedEmbeddingBase(FusedOptimizerModule):
                                 device=dev,
                             )
                         )
-            stacked_f_grads = torch.stack(feature_grads, dim=0)
-            raw_gradients[stack_config.stack_name] = self._stack_gradient(
-                stacked_f_grads, num_features, feature_batch_size
+            raw_gradients[stack_config.stack_name] = self._stack_feature_gradients(
+                feature_grads, [feature_batch_size] * len(feature_grads)
             )
         return raw_gradients
 
@@ -1276,7 +1235,7 @@ class SparseCoreFusedEmbeddingBagCollection(
         for stack_config in self._stacked_configs:
             out = raw_activations[stack_config.stack_name]
             for feature_name, feat_emb, _ in self._unstack_and_slice_features(
-                out, stack_config, self._batch_size
+                out, stack_config
             ):
                 pooled_embeddings.append(feat_emb)
                 embedding_names.append(feature_name)
@@ -1345,14 +1304,6 @@ class SparseCoreFusedEmbeddingCollection(
                 configs.append(config)
         return configs
 
-    def _get_batch_size_per_feature(
-        self, stack_config: StackedSparseCoreEmbeddingConfig
-    ) -> int:
-        multiplier = (
-            stack_config.max_seq_len if stack_config.max_seq_len is not None else 1
-        )
-        return self._batch_size * multiplier
-
     def forward(
         self, features: KeyedSparseCorePreprocessedInput
     ) -> Dict[str, JaggedTensor]:
@@ -1373,12 +1324,6 @@ class SparseCoreFusedEmbeddingCollection(
             raise ValueError("raw_activations must be provided.")
         output_dict = {}
         for stack_config in self._stacked_configs:
-            if stack_config.max_seq_len is None:
-                raise ValueError(
-                    "max_seq_len must be specified for sequence table"
-                    f" {stack_config.stack_name}"
-                )
-            seq_batch_size = self._batch_size * stack_config.max_seq_len
             out = raw_activations[stack_config.stack_name]
             stack_inputs = (
                 features.table_tensors[stack_config.stack_name]
@@ -1386,8 +1331,8 @@ class SparseCoreFusedEmbeddingCollection(
                 else None
             )
 
-            for feature_name, feat_emb, _ in self._unstack_and_slice_features(
-                out, stack_config, seq_batch_size
+            for feature_name, feat_emb, table in self._unstack_and_slice_features(
+                out, stack_config
             ):
                 if (
                     stack_inputs is not None
@@ -1401,9 +1346,11 @@ class SparseCoreFusedEmbeddingCollection(
                         lengths=lengths,
                     )
                 else:
+                    feat_max_seq_len = table.get_max_seq_len(feature_name)
+                    assert feat_max_seq_len is not None
                     lengths = torch.full(
                         (self._batch_size,),
-                        stack_config.max_seq_len,
+                        feat_max_seq_len,
                         dtype=torch.int32,
                         device=feat_emb.device,
                     )
@@ -1462,19 +1409,17 @@ class SparseCoreFusedEmbeddingCollection(
 
         raw_gradients = {}
         for stack_config in self._stacked_configs:
-            if stack_config.max_seq_len is None:
-                raise ValueError(
-                    "max_seq_len must be specified for sequence table"
-                    f" {stack_config.stack_name}"
-                )
-            max_seq = stack_config.max_seq_len
-            seq_batch_size = self._batch_size * max_seq
-            num_features = stack_config.total_features
+            _, _, per_feature_batch_sizes = self._stack_unstack_metadata[
+                stack_config.stack_name
+            ]
             stack_dim = stack_config.stack_embedding_dim
             feature_grads = []
             for table in stack_config.tables:
                 table_dim = table.embedding_dim
                 for feature_name in table.feature_names:
+                    max_seq = table.get_max_seq_len(feature_name)
+                    assert max_seq is not None
+                    seq_batch_size = self._batch_size * max_seq
                     if (
                         feature_name in unstacked_gradients
                         and unstacked_gradients[feature_name] is not None
@@ -1493,11 +1438,15 @@ class SparseCoreFusedEmbeddingCollection(
                                 f_grad = torch.nn.functional.pad(
                                     f_grad, (0, 0, 0, max_seq - f_grad.shape[1])
                                 )
+                            elif f_grad.shape[1] > max_seq:
+                                f_grad = f_grad[:, :max_seq, :]
                             f_grad = f_grad.reshape(-1, f_grad.shape[-1])
                         elif f_grad.shape[0] < seq_batch_size:
                             f_grad = torch.nn.functional.pad(
                                 f_grad, (0, 0, 0, seq_batch_size - f_grad.shape[0])
                             )
+                        elif f_grad.shape[0] > seq_batch_size:
+                            f_grad = f_grad[:seq_batch_size]
                         if stack_dim > table_dim:
                             f_grad = torch.nn.functional.pad(
                                 f_grad, (0, stack_dim - table_dim)
@@ -1511,8 +1460,7 @@ class SparseCoreFusedEmbeddingCollection(
                                 device=dev,
                             )
                         )
-            stacked_f_grads = torch.stack(feature_grads, dim=0)
-            raw_gradients[stack_config.stack_name] = self._stack_gradient(
-                stacked_f_grads, num_features, seq_batch_size
+            raw_gradients[stack_config.stack_name] = self._stack_feature_gradients(
+                feature_grads, per_feature_batch_sizes
             )
         return raw_gradients
