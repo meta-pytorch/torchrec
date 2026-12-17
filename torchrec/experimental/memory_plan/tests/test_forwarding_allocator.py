@@ -21,6 +21,7 @@ import time
 import traceback
 import unittest
 from typing import Any, Callable
+from unittest import mock
 
 import torch
 from torchrec.experimental.memory_plan import forwarding
@@ -208,6 +209,14 @@ def _two_devices() -> None:
     _check(int((a.sum() + b.cpu().sum().to("cuda:0")).item()) == 2 * MIB, "bad sum")
 
 
+def _bench_right_after_install() -> None:
+    """Right after install nothing has initialized CUDA: the bench op does it."""
+    ns = forwarding.bench_alloc_free(MIB, 10, False)
+    raw = forwarding.counters()["raw_alloc"]
+    if not (ns > 0 and raw >= 11):
+        raise AssertionError(f"{ns} ns per alloc+free, {raw} raw allocations")
+
+
 def _install_after_init() -> None:
 
     early = torch.ones(MIB, device="cuda")
@@ -271,6 +280,37 @@ def _cuda_works_in_a_child_forked_after_install() -> None:
     )
 
 
+def _install_from_env_when_requested() -> None:
+    result = forwarding.install_from_env()
+    _check(result == forwarding.InstallResult.INSTALLED, f"got {result!r}")
+    _check(forwarding.is_installed(), "wrapper is not the current allocator")
+
+
+def _install_from_env_after_init() -> None:
+    torch.ones(MIB, device="cuda")
+    result = forwarding.install_from_env()
+    _check(result == forwarding.InstallResult.INSTALLED, f"got {result!r}")
+    _check(forwarding.is_installed(), "wrapper is not the current allocator")
+    _check(not forwarding.registry_is_wrapper(), "late install wrote the registry")
+
+
+def _install_from_env_not_requested() -> None:
+    result = forwarding.install_from_env()
+    _check(result == forwarding.InstallResult.NOT_REQUESTED, f"got {result!r}")
+    _check(not forwarding.is_installed(), "installed without the setting")
+
+
+class MissingExtensionTest(unittest.TestCase):
+    def test_missing_extension_is_reported(self) -> None:
+        missing = "/nonexistent/_memory_plan_ops.so"
+        with (
+            mock.patch.object(forwarding, "_PACKAGED_LIBRARY", missing),
+            mock.patch.object(forwarding, "_BUCK_LIBRARY", missing),
+            self.assertRaisesRegex(RuntimeError, "not built"),
+        ):
+            forwarding.ops.__wrapped__()
+
+
 @unittest.skipIf(not torch.cuda.is_available(), "needs a CUDA device")
 class ForwardingAllocatorTest(unittest.TestCase):
     def _assert_child_ok(self, error: str) -> None:
@@ -280,6 +320,9 @@ class ForwardingAllocatorTest(unittest.TestCase):
         self.assertFalse(forwarding.is_installed())
         self.assertFalse(forwarding.registry_is_wrapper())
         self.assertEqual(forwarding.counters(), {})
+
+    def test_bench_right_after_install(self) -> None:
+        self._assert_child_ok(_in_fresh_process(_bench_right_after_install))
 
     def test_bench_rejects_nonpositive_arguments(self) -> None:
         for nbytes, iters in ((0, 10), (MIB, 0), (-1, 10)):
@@ -338,6 +381,22 @@ class ForwardingAllocatorTest(unittest.TestCase):
 
     def test_later_swap_replaces_both_entry_points(self) -> None:
         self._assert_child_ok(_in_fresh_process(_later_swap_replaces_both_entry_points))
+
+    def test_install_from_env(self) -> None:
+        env = {forwarding.BACKEND_ENV: "planned"}
+        self._assert_child_ok(
+            _in_fresh_process(
+                _install_from_env_when_requested, install_first=False, env=env
+            )
+        )
+        self._assert_child_ok(
+            _in_fresh_process(_install_from_env_not_requested, install_first=False)
+        )
+        self._assert_child_ok(
+            _in_fresh_process(
+                _install_from_env_after_init, install_first=False, env=env
+            )
+        )
 
 
 if __name__ == "__main__":

@@ -10,8 +10,13 @@
 
 #include <c10/cuda/CUDACachingAllocator.h>
 
+#include "torchrec/experimental/memory_plan/csrc/planned_arena.h"
+
+#include <array>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 
 namespace torchrec::memory_plan {
 
@@ -27,12 +32,13 @@ struct ForwardingCounters {
 };
 
 // A CUDA allocator that wraps the allocator that was current when it was
-// installed (the native caching allocator by default) and forwards every call
-// to it. The memory planner will intercept planned allocations here; this
-// version forwards everything.
+// installed (the native caching allocator by default). Once a memory plan is
+// loaded, it serves planned allocations from its arena and forwards
+// everything else, and everything it declines, to the wrapped allocator. It
+// never plans inside a private-pool scope (MemPool, CUDA graph capture).
 class ForwardingAllocator final : public cca::CUDAAllocator {
  public:
-  explicit ForwardingAllocator(cca::CUDAAllocator* inner) : inner_{inner} {}
+  explicit ForwardingAllocator(cca::CUDAAllocator* inner);
 
   const ForwardingCounters& counters() const {
     return counters_;
@@ -40,6 +46,14 @@ class ForwardingAllocator final : public cca::CUDAAllocator {
   cca::CUDAAllocator* inner() const {
     return inner_;
   }
+  PlannedArena& planner() {
+    return planner_;
+  }
+
+  // Loads a plan; it is picked up on the next eligible request.
+  void
+  loadPlan(const PlanSpec& spec, bool aligned, bool oob_fit, bool verify_only);
+  void freePlanned(void* ptr);
 
   c10::DataPtr allocate(size_t n) override;
   c10::DeleterFnPtr raw_deleter() const override;
@@ -160,8 +174,37 @@ class ForwardingAllocator final : public cca::CUDAAllocator {
   std::string name() override;
 
  private:
+  static constexpr size_t kMaxDevices = 64;
+
+  static bool inRange(c10::DeviceIndex device);
+  // Cheap checks first: most allocations are below the plan's minimum size.
+  bool plannable(size_t n) const;
+  bool outsidePoolScopes(c10::DeviceIndex device) const;
+  bool anyCaptureActive() const;
+  static void decrementToZero(std::atomic<int>& count);
+  template <typename Fn>
+  auto forwardWithRetry(Fn&& fn) -> decltype(fn());
+  void onArenaMapped();
+  void applyMemoryFraction(c10::DeviceIndex device);
+  bool fitsMemoryFraction(c10::DeviceIndex device, size_t bytes);
+  int64_t arenaReserved(c10::DeviceIndex device) const;
+  void notePeak(c10::DeviceIndex device, size_t stat, int64_t combined);
+
   cca::CUDAAllocator* inner_;
   mutable ForwardingCounters counters_;
+  PlannedArena planner_;
+  std::atomic<bool> plan_loaded_{false};
+  std::atomic<size_t> plan_min_size_{SIZE_MAX};
+  std::array<std::atomic<int>, kMaxDevices> pool_scopes_{};
+  std::array<std::atomic<int>, kMaxDevices> captures_{};
+  // Combined (wrapped plus planned) peaks: reserved, allocated, active,
+  // requested.
+  static constexpr size_t kPeakStats = 4;
+  std::array<std::array<std::atomic<int64_t>, kPeakStats>, kMaxDevices>
+      combined_peaks_{};
+  std::mutex fraction_mutex_;
+  std::array<std::optional<double>, kMaxDevices> requested_fraction_{};
+  std::array<int64_t, kMaxDevices> fraction_arena_bytes_{};
 };
 
 enum class InstallResult : int64_t {
@@ -169,7 +212,12 @@ enum class InstallResult : int64_t {
   kAlreadyInstalled = 1,
   kRefusedInitialized = 2,
   kRefusedBackend = 3,
+  kNotRequested = 4,
 };
+
+// The setting that selects the planned allocator, shaped like
+// PYTORCH_CUDA_ALLOC_CONF's backend:<name>: "planned" installs it.
+constexpr const char* kBackendEnv = "TORCHREC_CUDA_ALLOC_BACKEND";
 
 // Installs the forwarding allocator as the process CUDA allocator. It wraps
 // only the native caching allocator: any other selected backend is refused
@@ -183,5 +231,8 @@ enum class InstallResult : int64_t {
 // pre-init swap through it replaces both entry points.
 InstallResult installForwardingAllocator(bool allow_after_init);
 ForwardingAllocator* installedForwardingAllocator();
+// Installs it (after initialization too, without the registry write) if
+// kBackendEnv is "planned"; otherwise kNotRequested.
+InstallResult installFromEnv();
 
 } // namespace torchrec::memory_plan
