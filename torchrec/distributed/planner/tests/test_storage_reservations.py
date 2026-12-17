@@ -6,8 +6,11 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import itertools
+import pickle
 import unittest
 from typing import cast, List, Optional
+from unittest.mock import MagicMock, patch
 
 from torch import nn
 from torchrec.distributed.embedding_tower_sharding import (
@@ -24,7 +27,14 @@ from torchrec.distributed.planner.storage_reservations import (
     HeuristicalStorageReservation,
     SKUAwareStorageReservation,
 )
-from torchrec.distributed.planner.types import PlannerError, PlannerErrorType, Topology
+from torchrec.distributed.planner.types import (
+    hash_planner_context_inputs,
+    PlannerError,
+    PlannerErrorType,
+    Storage,
+    StorageReservation,
+    Topology,
+)
 from torchrec.distributed.planner.utils import gb_to_bytes
 from torchrec.distributed.test_utils.test_model import TestTowerInteraction
 from torchrec.distributed.types import ModuleSharder
@@ -38,6 +48,141 @@ class TestModel(nn.Module):
         super().__init__()
         self.dense_arch = nn.Linear(10, 10)
         self.shardable_sparse = shardable_sparse
+
+
+class TestForwardOnlyReservationCredit(unittest.TestCase):
+    """Byte credits change only accelerator HBM, bounded by device capacity."""
+
+    def test_credit_changes_legacy_cache_key_below_topology_rounding(self) -> None:
+        topology = Topology(world_size=1, compute_device="cuda", hbm_cap=80 * 1024**3)
+        enumerator = MagicMock()
+        enumerator.last_stored_search_space = []
+        keys = []
+        for credit in (0, 0, 40):
+            reservation = FixedPercentageStorageReservation(
+                0.6, hbm_credit_bytes=credit
+            )
+            reservation.reserve(topology, 1, nn.Linear(2, 1), [])
+            keys.append(
+                hash_planner_context_inputs(topology, 1, enumerator, reservation, None)
+            )
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0], keys[2])
+
+    def test_credit_raises_accelerator_hbm_capped_at_capacity(self) -> None:
+        def fixed(credit: int) -> StorageReservation:
+            return FixedPercentageStorageReservation(0.6, hbm_credit_bytes=credit)
+
+        def heuristical(credit: int) -> StorageReservation:
+            return HeuristicalStorageReservation(0.6, hbm_credit_bytes=credit)
+
+        def sku_aware(credit: int) -> StorageReservation:
+            return SKUAwareStorageReservation(margin_bytes=600, hbm_credit_bytes=credit)
+
+        # CPU topologies have no HBM, which SKUAware rejects before any credit. TPU
+        # input memory is not modeled, so TPU gets no credit.
+        cases = [
+            *itertools.product(
+                (fixed, heuristical, sku_aware), ("cuda", "mtia", "tpu")
+            ),
+            (fixed, "cpu"),
+        ]
+        for (make, compute_device), credit in itertools.product(cases, (100, 900)):
+            with self.subTest(
+                policy=make.__name__, device=compute_device, credit=credit
+            ):
+                topology = Topology(
+                    world_size=2,
+                    compute_device=compute_device,
+                    hbm_cap=1000,
+                    ddr_cap=2000,
+                )
+                baseline = make(0).reserve(topology, 1, nn.Linear(2, 1), [])
+                reservation = make(credit)
+                actual = reservation.reserve(topology, 1, nn.Linear(2, 1), [])
+                for base, device in zip(baseline.devices, actual.devices):
+                    expected = base.storage.hbm
+                    if compute_device in ("cuda", "mtia"):
+                        expected = min(1000, expected + credit)
+                    self.assertEqual(device.storage.hbm, expected)
+                    self.assertEqual(device.storage.ddr, base.storage.ddr)
+                cached = cast(Topology, reservation.last_reserved_topology)
+                self.assertEqual(
+                    cached.devices[0].storage.hbm, actual.devices[0].storage.hbm
+                )
+                self.assertEqual(reservation.request_hash_extension(), (credit,))
+                self.assertIsNone(make(0).request_hash_extension())
+
+    def test_credit_never_returns_kjt_reservation(self) -> None:
+        topology = Topology(world_size=1, compute_device="cuda", hbm_cap=1000)
+
+        def reserve(reservation: StorageReservation, kjt_hbm: int) -> int:
+            with patch(
+                "torchrec.distributed.planner.storage_reservations._get_kjt_storage",
+                return_value=Storage(hbm=kjt_hbm, ddr=0),
+            ):
+                reserved = reservation.reserve(topology, 1, nn.Linear(2, 1), [])
+            return reserved.devices[0].storage.hbm
+
+        # Credit beyond the static/percentage and dense terms stops at capacity - kjt.
+        sku_aware = SKUAwareStorageReservation(margin_bytes=200, hbm_credit_bytes=500)
+        self.assertEqual(reserve(sku_aware, 900), 100)
+        heuristical = HeuristicalStorageReservation(0.5, hbm_credit_bytes=900)
+        self.assertEqual(reserve(heuristical, 300), 700)
+        with self.assertRaises(PlannerError):
+            reserve(sku_aware, 1000)
+
+        # When the reservation is the whole budget it also holds the input batches:
+        # an 80-unit rank reserving 8 with a kjt of 4 can get back only 4, and a
+        # reservation already below the kjt gets nothing (and never less).
+        topology = Topology(world_size=1, compute_device="cuda", hbm_cap=80)
+        fixed = FixedPercentageStorageReservation(0.1, hbm_credit_bytes=6)
+        self.assertEqual(reserve(fixed, 4), 76)
+        self.assertEqual(reserve(fixed, 10), 72)
+        sku_aware = SKUAwareStorageReservation(
+            margin_bytes=8, reserve_module_terms=False, hbm_credit_bytes=6
+        )
+        self.assertEqual(reserve(sku_aware, 4), 76)
+        self.assertEqual(reserve(sku_aware, 10), 72)
+
+    def test_credit_defaults_to_zero_when_restored_from_old_pickle(self) -> None:
+        topology = Topology(world_size=1, compute_device="cuda", hbm_cap=1000)
+        for reservation in (
+            FixedPercentageStorageReservation(0.6),
+            HeuristicalStorageReservation(0.6),
+            SKUAwareStorageReservation(margin_bytes=600),
+        ):
+            with self.subTest(policy=type(reservation).__name__):
+                baseline = reservation.reserve(topology, 1, nn.Linear(2, 1), [])
+                del reservation.__dict__["_hbm_credit_bytes"]
+                restored = pickle.loads(pickle.dumps(reservation))
+                self.assertIsNone(restored.request_hash_extension())
+                self.assertEqual(
+                    restored.reserve(topology, 1, nn.Linear(2, 1), [])
+                    .devices[0]
+                    .storage.hbm,
+                    baseline.devices[0].storage.hbm,
+                )
+
+    def test_sku_aware_credit_keeps_static_deficit(self) -> None:
+        gib = 1024**3
+        topology = Topology(world_size=1, compute_device="cuda", hbm_cap=40 * gib)
+
+        def reserve(credit: int) -> Topology:
+            return SKUAwareStorageReservation(
+                margin_bytes=0,
+                model_base_bytes=48 * gib,
+                reserve_module_terms=False,
+                hbm_credit_bytes=credit,
+            ).reserve(topology, 1, nn.Linear(2, 1), [])
+
+        # A 5 GiB credit leaves an 8 GiB static over-reservation 3 GiB short.
+        with self.assertRaises(PlannerError) as context:
+            reserve(5 * gib)
+        self.assertEqual(
+            context.exception.error_type, PlannerErrorType.INSUFFICIENT_STORAGE
+        )
+        self.assertEqual(reserve(10 * gib).devices[0].storage.hbm, 2 * gib)
 
 
 class TestHeuristicalStorageReservation(unittest.TestCase):
