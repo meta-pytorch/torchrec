@@ -9,11 +9,14 @@
 #include "torchrec/experimental/memory_plan/csrc/forwarding_allocator.h"
 
 #include <c10/core/Allocator.h>
+#include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAStream.h>
-#include <torch/library.h>
+#include <c10/util/Exception.h>
 
-#include <chrono>
+#include <algorithm>
+#include <cstdlib>
 #include <mutex>
+#include <string_view>
 
 namespace torchrec::memory_plan {
 
@@ -23,13 +26,121 @@ constexpr auto kRelaxed = std::memory_order_relaxed;
 void bump(std::atomic<int64_t>& counter) {
   counter.fetch_add(1, kRelaxed);
 }
+
+constexpr size_t kPlanRounding = 512;
+
+void plannedDelete(void* ptr) {
+  if (auto* wrapper = installedForwardingAllocator()) {
+    wrapper->freePlanned(ptr);
+  }
+}
+
+constexpr auto kAggregate =
+    static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
 } // namespace
+
+ForwardingAllocator::ForwardingAllocator(cca::CUDAAllocator* inner)
+    : inner_{inner} {
+  // The wrapped allocator, not this one: the arena's cache release must not
+  // recurse into the planner. It runs under the arena's lock, and while memory
+  // history is recorded the wrapped emptyCache may take the GIL to gather a
+  // stack; a thread holding the GIL and waiting for the arena (freeing a
+  // planned tensor, reading stats) would then deadlock. So the cache is not
+  // released while history is recorded.
+  planner_.setReleaseCache([this] {
+    if (!inner_->isHistoryEnabled()) {
+      inner_->emptyCache({0, 0});
+    }
+  });
+  planner_.setOnMapped([this] { onArenaMapped(); });
+  planner_.setMayMap([this](size_t bytes) {
+    return fitsMemoryFraction(
+        static_cast<c10::DeviceIndex>(planner_.device()), bytes);
+  });
+  planner_.setCaptureActive([this] { return anyCaptureActive(); });
+}
+
+void ForwardingAllocator::loadPlan(
+    const PlanSpec& spec,
+    bool aligned,
+    bool oob_fit,
+    bool verify_only) {
+  planner_.load(spec, aligned, oob_fit, verify_only);
+  plan_min_size_.store(planner_.minSize());
+  plan_loaded_.store(true);
+}
+
+void ForwardingAllocator::freePlanned(void* ptr) {
+  planner_.free(ptr);
+}
+
+bool ForwardingAllocator::inRange(c10::DeviceIndex device) {
+  return device >= 0 && static_cast<size_t>(device) < kMaxDevices;
+}
+
+bool ForwardingAllocator::plannable(size_t n) const {
+  const size_t rounded =
+      (n + kPlanRounding - 1) / kPlanRounding * kPlanRounding;
+  return plan_loaded_.load(kRelaxed) &&
+      rounded >= plan_min_size_.load(kRelaxed);
+}
+
+// A scope opened before a late install ends here without a matching begin.
+void ForwardingAllocator::decrementToZero(std::atomic<int>& count) {
+  int n = count.load();
+  while (n > 0 && !count.compare_exchange_weak(n, n - 1)) {
+  }
+}
+
+bool ForwardingAllocator::outsidePoolScopes(c10::DeviceIndex device) const {
+  return inRange(device) && pool_scopes_[device].load() == 0 &&
+      captures_[device].load() == 0;
+}
+
+// A capture on any device counts: the arena's device sync and unmap can
+// invalidate a global-mode capture on another device.
+bool ForwardingAllocator::anyCaptureActive() const {
+  return std::any_of(captures_.begin(), captures_.end(), [](const auto& n) {
+    return n.load() > 0;
+  });
+}
+
+// On an out-of-memory from the wrapped allocator, unmap idle arena pieces and
+// retry once.
+template <typename Fn>
+auto ForwardingAllocator::forwardWithRetry(Fn&& fn) -> decltype(fn()) {
+  try {
+    return fn();
+  } catch (const c10::OutOfMemoryError&) {
+    if (!plan_loaded_.load(kRelaxed) || planner_.releaseIdle() == 0) {
+      throw;
+    }
+  }
+  return fn();
+}
 
 c10::DataPtr ForwardingAllocator::allocate(size_t n) {
   bump(counters_.allocate);
-  return inner_->allocate(n);
+  if (plannable(n)) {
+    const auto device = c10::cuda::current_device();
+    if (outsidePoolScopes(device)) {
+      const auto stream = c10::cuda::getCurrentCUDAStream(device).stream();
+      if (void* ptr = planner_.alloc(n, device, stream)) {
+        return {
+            ptr,
+            ptr,
+            &plannedDelete,
+            c10::Device(c10::DeviceType::CUDA, device)};
+      }
+    }
+  }
+  return forwardWithRetry([&] { return inner_->allocate(n); });
 }
 
+// The wrapped allocator's own deleter: PyTorch compares storages' deleters with
+// it (record_stream, CUDA graph trees). Allocator::raw_allocate could take a
+// planned block and free it here, but on CUDA only raw_alloc is used, which is
+// never planned.
 c10::DeleterFnPtr ForwardingAllocator::raw_deleter() const {
   return inner_->raw_deleter();
 }
@@ -55,9 +166,60 @@ void ForwardingAllocator::emptyCache(c10::MempoolId_t mempool_id) {
   inner_->emptyCache(mempool_id);
 }
 
+int64_t ForwardingAllocator::arenaReserved(c10::DeviceIndex device) const {
+  if (!plan_loaded_.load(kRelaxed) || planner_.device() != device) {
+    return 0;
+  }
+  return static_cast<int64_t>(planner_.mappedBytes());
+}
+
+void ForwardingAllocator::notePeak(
+    c10::DeviceIndex device,
+    size_t stat,
+    int64_t combined) {
+  if (!inRange(device)) {
+    return;
+  }
+  auto& peak = combined_peaks_[device][stat];
+  int64_t seen = peak.load();
+  while (combined > seen && !peak.compare_exchange_weak(seen, combined)) {
+  }
+}
+
+// Planned memory is added to the wrapped allocator's numbers: the arena's
+// mapped bytes to reserved, live planned bytes to allocated and active.
+// Combined peaks are sampled, not tracked per event: the reserved peak at each
+// stats read and arena growth, the allocated and active peaks at each stats
+// read only, so a planned peak between reads (e.g. mid-backward) is missed.
+// The combined peaks outlive the arena, until resetPeakStats.
 c10::CachingDeviceAllocator::DeviceStats ForwardingAllocator::getDeviceStats(
     c10::DeviceIndex device) {
-  return inner_->getDeviceStats(device);
+  auto stats = inner_->getDeviceStats(device);
+  const std::array<decltype(&stats.reserved_bytes[kAggregate]), kPeakStats>
+      combined{
+          &stats.reserved_bytes[kAggregate],
+          &stats.allocated_bytes[kAggregate],
+          &stats.active_bytes[kAggregate],
+          &stats.requested_bytes[kAggregate]};
+  const int64_t arena = arenaReserved(device);
+  if (arena != 0) {
+    const auto live = static_cast<int64_t>(planner_.liveBytes());
+    combined[0]->current += arena;
+    for (size_t k = 1; k < kPeakStats; ++k) {
+      combined[k]->current += live;
+    }
+  }
+  if (!inRange(device)) {
+    return stats;
+  }
+  for (size_t k = 0; k < kPeakStats; ++k) {
+    if (arena != 0) {
+      notePeak(device, k, combined[k]->current);
+    }
+    combined[k]->peak =
+        std::max(combined[k]->peak, combined_peaks_[device][k].load());
+  }
+  return stats;
 }
 
 void ForwardingAllocator::resetAccumulatedStats(c10::DeviceIndex device) {
@@ -66,6 +228,78 @@ void ForwardingAllocator::resetAccumulatedStats(c10::DeviceIndex device) {
 
 void ForwardingAllocator::resetPeakStats(c10::DeviceIndex device) {
   inner_->resetPeakStats(device);
+  if (inRange(device)) {
+    for (auto& peak : combined_peaks_[device]) {
+      peak.store(0);
+    }
+  }
+}
+
+// Called by the arena under its own lock whenever its mapped bytes change.
+void ForwardingAllocator::onArenaMapped() {
+  const auto device = static_cast<c10::DeviceIndex>(planner_.device());
+  const int64_t arena = arenaReserved(device);
+  notePeak(
+      device,
+      0,
+      inner_->getDeviceStats(device).reserved_bytes[kAggregate].current +
+          arena);
+  if (!inRange(device)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(fraction_mutex_);
+  fraction_arena_bytes_[device] = arena;
+  applyMemoryFraction(device);
+}
+
+// A requested memory fraction covers the arena too: the wrapped allocator
+// gets what is left after the arena's mapped bytes, as the arena last
+// reported them (reading the arena here would take its lock under
+// fraction_mutex_, inverting the order). Called with fraction_mutex_ held.
+void ForwardingAllocator::applyMemoryFraction(c10::DeviceIndex device) {
+  const auto& requested = requested_fraction_[device];
+  if (!requested) {
+    return;
+  }
+  const auto total = static_cast<double>(inner_->getMemoryInfo(device).second);
+  inner_->setMemoryFraction(
+      std::max(
+          0.0,
+          *requested -
+              static_cast<double>(fraction_arena_bytes_[device]) / total),
+      device);
+}
+
+// Under a requested memory fraction, the arena maps only what fits next to the
+// wrapped allocator's reserved memory. The wrapped allocator's cap is lowered
+// for the piece before its reserved memory is read, so it can't grow into the
+// piece meanwhile; a piece that doesn't fit (or fails to map, see
+// PlannedArena) puts the cap back. Called under the arena's lock, so the arena
+// is read before fraction_mutex_ is taken.
+bool ForwardingAllocator::fitsMemoryFraction(
+    c10::DeviceIndex device,
+    size_t bytes) {
+  if (!inRange(device)) {
+    return true;
+  }
+  const int64_t arena = arenaReserved(device);
+  std::lock_guard<std::mutex> lock(fraction_mutex_);
+  const auto& requested = requested_fraction_[device];
+  if (!requested) {
+    return true;
+  }
+  fraction_arena_bytes_[device] = arena + static_cast<int64_t>(bytes);
+  applyMemoryFraction(device);
+  const auto total = static_cast<double>(inner_->getMemoryInfo(device).second);
+  const auto inner_reserved = static_cast<double>(
+      inner_->getDeviceStats(device).reserved_bytes[kAggregate].current);
+  if (inner_reserved + static_cast<double>(fraction_arena_bytes_[device]) <=
+      *requested * total) {
+    return true;
+  }
+  fraction_arena_bytes_[device] = arena;
+  applyMemoryFraction(device);
+  return false;
 }
 
 std::pair<size_t, size_t> ForwardingAllocator::getMemoryInfo(
@@ -75,18 +309,22 @@ std::pair<size_t, size_t> ForwardingAllocator::getMemoryInfo(
 
 void* ForwardingAllocator::raw_alloc(size_t nbytes) {
   bump(counters_.raw_alloc);
-  return inner_->raw_alloc(nbytes);
+  return forwardWithRetry([&] { return inner_->raw_alloc(nbytes); });
 }
 
 void* ForwardingAllocator::raw_alloc_with_stream(
     size_t nbytes,
     cudaStream_t stream) {
   bump(counters_.raw_alloc);
-  return inner_->raw_alloc_with_stream(nbytes, stream);
+  return forwardWithRetry(
+      [&] { return inner_->raw_alloc_with_stream(nbytes, stream); });
 }
 
 void ForwardingAllocator::raw_delete(void* ptr) {
   bump(counters_.raw_delete);
+  if (plan_loaded_.load(kRelaxed) && planner_.free(ptr)) {
+    return;
+  }
   inner_->raw_delete(ptr);
 }
 
@@ -95,13 +333,25 @@ void ForwardingAllocator::init(int device_count) {
 }
 
 double ForwardingAllocator::getMemoryFraction(c10::DeviceIndex device) {
+  if (inRange(device)) {
+    std::lock_guard<std::mutex> lock(fraction_mutex_);
+    if (requested_fraction_[device]) {
+      return *requested_fraction_[device];
+    }
+  }
   return inner_->getMemoryFraction(device);
 }
 
 void ForwardingAllocator::setMemoryFraction(
     double fraction,
     c10::DeviceIndex device) {
-  inner_->setMemoryFraction(fraction, device);
+  if (!inRange(device)) {
+    inner_->setMemoryFraction(fraction, device);
+    return;
+  }
+  std::lock_guard<std::mutex> lock(fraction_mutex_);
+  requested_fraction_[device] = fraction;
+  applyMemoryFraction(device);
 }
 
 std::vector<cca::StreamSegmentSize>
@@ -124,6 +374,9 @@ void ForwardingAllocator::cacheInfo(
 }
 
 void* ForwardingAllocator::getBaseAllocation(void* ptr, size_t* size) {
+  if (plan_loaded_.load(kRelaxed) && planner_.sizeOf(ptr, size)) {
+    return ptr;
+  }
   return inner_->getBaseAllocation(ptr, size);
 }
 
@@ -131,20 +384,34 @@ void ForwardingAllocator::recordStream(
     const c10::DataPtr& ptr,
     c10::cuda::CUDAStream stream) {
   bump(counters_.record_stream);
+  if (ptr.get_deleter() == &plannedDelete) {
+    planner_.recordStream(ptr.get(), stream);
+    return;
+  }
   inner_->recordStream(ptr, stream);
 }
 
 cca::SnapshotInfo ForwardingAllocator::snapshot(
     c10::MempoolId_t mempool_id,
     bool include_traces) {
-  return inner_->snapshot(mempool_id, include_traces);
+  auto info = inner_->snapshot(mempool_id, include_traces);
+  if (plan_loaded_.load(kRelaxed) && mempool_id == c10::MempoolId_t{0, 0}) {
+    auto arena = planner_.segments();
+    info.segments.insert(info.segments.end(), arena.begin(), arena.end());
+  }
+  return info;
 }
 
+// Allocations inside a private-pool scope (MemPool, graph capture) belong to
+// that pool: the planner stays out of them on the scope's device.
 void ForwardingAllocator::beginAllocateToPool(
     c10::DeviceIndex device,
     c10::MempoolId_t mempool_id,
     std::function<bool(cudaStream_t)> filter) {
   bump(counters_.begin_allocate_to_pool);
+  if (inRange(device)) {
+    ++pool_scopes_[device];
+  }
   inner_->beginAllocateToPool(device, mempool_id, std::move(filter));
 }
 
@@ -153,6 +420,9 @@ void ForwardingAllocator::beginAllocateToPoolNoGrow(
     c10::MempoolId_t mempool_id,
     std::function<bool(cudaStream_t)> filter) {
   bump(counters_.begin_allocate_to_pool);
+  if (inRange(device)) {
+    ++pool_scopes_[device];
+  }
   inner_->beginAllocateToPoolNoGrow(device, mempool_id, std::move(filter));
 }
 
@@ -160,14 +430,23 @@ void ForwardingAllocator::endAllocateToPool(
     c10::DeviceIndex device,
     c10::MempoolId_t mempool_id) {
   inner_->endAllocateToPool(device, mempool_id);
+  if (inRange(device)) {
+    decrementToZero(pool_scopes_[device]);
+  }
 }
 
 void ForwardingAllocator::markCaptureBegin(c10::DeviceIndex device) {
+  if (inRange(device)) {
+    ++captures_[device];
+  }
   inner_->markCaptureBegin(device);
 }
 
 void ForwardingAllocator::markCaptureEnd(c10::DeviceIndex device) {
   inner_->markCaptureEnd(device);
+  if (inRange(device)) {
+    decrementToZero(captures_[device]);
+  }
 }
 
 bool ForwardingAllocator::isCaptureContext(c10::DeviceIndex device) {
@@ -414,78 +693,12 @@ ForwardingAllocator* installedForwardingAllocator() {
   return installedSlot().load();
 }
 
-namespace {
-int64_t installOp(bool allow_after_init) {
-  return static_cast<int64_t>(installForwardingAllocator(allow_after_init));
-}
-
-bool isInstalledOp() {
-  auto* wrapper = installedForwardingAllocator();
-  return wrapper != nullptr && cca::allocator.load() == wrapper;
-}
-
-bool registryIsWrapperOp() {
-  auto* wrapper = installedForwardingAllocator();
-  return wrapper != nullptr &&
-      c10::GetAllocator(c10::DeviceType::CUDA) == wrapper;
-}
-
-std::vector<int64_t> countersOp() {
-  auto* wrapper = installedForwardingAllocator();
-  if (wrapper == nullptr) {
-    return {};
+InstallResult installFromEnv() {
+  const char* backend = std::getenv(kBackendEnv);
+  if (backend == nullptr || std::string_view(backend) != "planned") {
+    return InstallResult::kNotRequested;
   }
-  const auto& c = wrapper->counters();
-  return {
-      c.allocate.load(kRelaxed),
-      c.raw_alloc.load(kRelaxed),
-      c.raw_delete.load(kRelaxed),
-      c.record_stream.load(kRelaxed),
-      c.empty_cache.load(kRelaxed),
-      c.begin_allocate_to_pool.load(kRelaxed),
-  };
-}
-} // namespace
-
-namespace {
-// Mean nanoseconds per alloc+free through the current CUDA allocator, on the
-// current stream, so native and wrapped runs measure the same call path.
-double benchAllocFreeOp(int64_t nbytes, int64_t iters, bool use_data_ptr) {
-  TORCH_CHECK(
-      nbytes > 0 && iters > 0,
-      "bench_alloc_free needs positive nbytes and iters, got ",
-      nbytes,
-      " and ",
-      iters);
-  auto* alloc = cca::get();
-  const auto size = static_cast<size_t>(nbytes);
-  const auto stream = c10::cuda::getCurrentCUDAStream();
-  // Warm the cache so the loop measures cached reuse, not first-time mapping.
-  alloc->raw_delete(alloc->raw_alloc_with_stream(size, stream));
-  const auto start = std::chrono::steady_clock::now();
-  for (int64_t i = 0; i < iters; ++i) {
-    if (use_data_ptr) {
-      auto ptr = alloc->allocate(size);
-    } else {
-      alloc->raw_delete(alloc->raw_alloc_with_stream(size, stream));
-    }
-  }
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  return static_cast<double>(
-             std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
-                 .count()) /
-      static_cast<double>(iters);
-}
-} // namespace
-
-TORCH_LIBRARY(torchrec_memory_plan_fwd, m) {
-  m.def("install(bool allow_after_init=False) -> int", &installOp);
-  m.def("is_installed() -> bool", &isInstalledOp);
-  m.def("registry_is_wrapper() -> bool", &registryIsWrapperOp);
-  m.def("counters() -> int[]", &countersOp);
-  m.def(
-      "bench_alloc_free(int nbytes, int iters, bool use_data_ptr) -> float",
-      &benchAllocFreeOp);
+  return installForwardingAllocator(/*allow_after_init=*/true);
 }
 
 } // namespace torchrec::memory_plan
