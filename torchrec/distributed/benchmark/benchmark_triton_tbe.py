@@ -29,11 +29,16 @@ checked against Triton.
 """
 
 import logging
+import random
+import statistics
+import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator
 
 import torch
+import triton
 import yaml
 from fbgemm_gpu.split_embedding_configs import EmbOptimType as OptimType, SparseType
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
@@ -1193,6 +1198,181 @@ class FbgemmUVMTBEForwardConfig(TraceTBEForwardConfig):
 @register_benchmark(FbgemmUVMTBEForwardConfig)
 def fbgemm_uvm_tbe_forward(config: TraceTBEForwardConfig) -> None:
     _run_trace_forward(config, "fbgemm_uvm")
+
+
+@dataclass
+class TritonTBEBatchSizeSweepConfig(TBEComparisonConfig):
+    """Replay shifting batch sizes through the capped Triton UVM forward.
+
+    Online eval batch sizes shift from step to step. The capped forward derives
+    the bags per program from the batch size; a kernel that takes it as a Triton
+    constexpr compiles a new variant for each new value before the batch runs.
+    The first pass over a random
+    sequence of batch sizes reports those compile stalls; the second pass, with
+    every kernel compiled, reports the steady-state forward time.
+    """
+
+    name: str = "triton_tbe_batch_size_sweep"
+    num_tables: int = 3
+    embedding_dim: str = "64,128,256"
+    optimizer: str = "exact_sgd"
+    forward_block_limit: int = 48
+    min_batch_size: int = 1
+    max_batch_size: int = 960
+    num_sweep_batches: int = 200
+    stall_ms: float = 50.0
+
+
+@dataclass(frozen=True)
+class BatchSizeSweepResult:
+    batch_sizes: list[int]
+    first_pass_ms: list[float]
+    second_pass_ms: list[float]
+    stall_ms: float
+    first_pass_compiles: int = 0
+    second_pass_compiles: int = 0
+
+    def summary(self) -> dict[str, float]:
+        stalls = [ms for ms in self.first_pass_ms if ms > self.stall_ms]
+        return {
+            "num_batches": len(self.batch_sizes),
+            "distinct_batch_sizes": len(set(self.batch_sizes)),
+            "first_pass_compiles": self.first_pass_compiles,
+            "second_pass_compiles": self.second_pass_compiles,
+            "first_pass_total_s": sum(self.first_pass_ms) / 1e3,
+            "first_pass_stalls": len(stalls),
+            "first_pass_stall_total_s": sum(stalls) / 1e3,
+            "first_pass_max_ms": max(self.first_pass_ms),
+            "second_pass_total_s": sum(self.second_pass_ms) / 1e3,
+            "second_pass_median_ms": statistics.median(self.second_pass_ms),
+            "second_pass_max_ms": max(self.second_pass_ms),
+        }
+
+
+def _make_sweep_request(
+    workload: TBEModuleSpec,
+    batch_size: int,
+    bag_sizes: list[int],
+    generator: torch.Generator,
+    device: torch.device,
+    weighted: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    feature_rows = torch.tensor(
+        [workload.table_rows[table] for table in workload.feature_table_map],
+        device=device,
+    )
+    # Each feature's lengths are uniform on [0, 2 * its bag size].
+    length_bounds = torch.tensor(
+        [2 * bag_size + 1 for bag_size in bag_sizes], device=device
+    ).repeat_interleave(batch_size)
+    lengths = (
+        torch.rand(
+            length_bounds.numel(),
+            generator=generator,
+            device=device,
+            dtype=torch.float64,
+        )
+        * length_bounds
+    ).long()
+    offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
+    index_rows = feature_rows.repeat_interleave(batch_size).repeat_interleave(lengths)
+    indices = (
+        torch.rand(
+            index_rows.numel(), generator=generator, device=device, dtype=torch.float64
+        )
+        * index_rows
+    ).long()
+    per_sample_weights = (
+        torch.rand(indices.numel(), generator=generator, device=device)
+        if weighted
+        else None
+    )
+    return indices, offsets, per_sample_weights
+
+
+@contextmanager
+def _count_triton_compiles() -> Iterator[list[str]]:
+    """Yields the names of the Triton kernels compiled inside the block.
+
+    Kernels loaded from Triton's on-disk cache also reach the listener, with
+    ``cache_hit=True``; they are not compiles and are not counted.
+    """
+    names: list[str] = []
+    previous = triton.knobs.compilation.listener
+
+    def listener(**kwargs: Any) -> None:
+        if previous is not None:
+            previous(**kwargs)
+        if not kwargs.get("cache_hit", False):
+            names.append(str(kwargs["metadata"].get("name", "?")))
+
+    triton.knobs.compilation.listener = listener
+    try:
+        yield names
+    finally:
+        triton.knobs.compilation.listener = previous
+
+
+def _time_forward_pass(
+    module: TritonTableBatchedEmbeddingBags,
+    requests: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]],
+) -> list[float]:
+    times_ms = []
+    with torch.no_grad():
+        for indices, offsets, per_sample_weights in requests:
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            module(indices, offsets, per_sample_weights)
+            torch.cuda.synchronize()
+            times_ms.append((time.perf_counter() - start) * 1e3)
+    return times_ms
+
+
+def run_batch_size_sweep(config: TritonTBEBatchSizeSweepConfig) -> BatchSizeSweepResult:
+    device = torch.device("cuda")
+    workload = _parse_comparison_workload(config)
+    module = _make_triton_tbe(workload, config, device, kernel_name="triton_uvm_capped")
+    rng = random.Random(config.seed)
+    batch_sizes = [
+        rng.randint(config.min_batch_size, config.max_batch_size)
+        for _ in range(config.num_sweep_batches)
+    ]
+    generator = torch.Generator(device=device).manual_seed(config.seed)
+    requests = [
+        _make_sweep_request(
+            workload,
+            batch_size,
+            workload.bag_sizes,
+            generator,
+            device,
+            config.weighted,
+        )
+        for batch_size in batch_sizes
+    ]
+    # An empty on-disk cache keeps the first pass cold on every run, not only
+    # on a host's first run.
+    with tempfile.TemporaryDirectory() as cache_dir, triton.knobs.cache.scope():
+        triton.knobs.cache.dir = cache_dir
+        with _count_triton_compiles() as first_pass_compiles:
+            first_pass_ms = _time_forward_pass(module, requests)
+        with _count_triton_compiles() as second_pass_compiles:
+            second_pass_ms = _time_forward_pass(module, requests)
+    return BatchSizeSweepResult(
+        batch_sizes=batch_sizes,
+        first_pass_ms=first_pass_ms,
+        second_pass_ms=second_pass_ms,
+        stall_ms=config.stall_ms,
+        first_pass_compiles=len(first_pass_compiles),
+        second_pass_compiles=len(second_pass_compiles),
+    )
+
+
+@register_benchmark(TritonTBEBatchSizeSweepConfig)
+def triton_tbe_batch_size_sweep(config: TritonTBEBatchSizeSweepConfig) -> None:
+    """Measure Triton recompile stalls and forward time under shifting batch sizes."""
+
+    for key, value in run_batch_size_sweep(config).summary().items():
+        print(f"{key}: {value:.3f}" if isinstance(value, float) else f"{key}: {value}")
 
 
 if __name__ == "__main__":
