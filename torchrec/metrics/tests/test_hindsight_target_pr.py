@@ -12,6 +12,7 @@ from typing import Dict, Optional, Type
 
 import torch
 from torchrec.metrics.hindsight_target_pr import (
+    compute_false_neg_sum,
     compute_precision,
     compute_recall,
     compute_threshold_idx,
@@ -111,7 +112,7 @@ class TestHindsightTargetRecallMetric(TestMetric):
             fp_sum[i] = torch.sum(
                 weights * ((predictions >= threshold) * (1 - labels)), -1
             )
-            fn_sum[i] = torch.sum(weights * ((predictions <= threshold) * labels), -1)
+            fn_sum[i] = torch.sum(weights * ((predictions < threshold) * labels), -1)
         return {
             "true_pos_sum": tp_sum,
             "false_pos_sum": fp_sum,
@@ -135,6 +136,17 @@ class TestHindsightTargetPRMetricTest(unittest.TestCase):
     pr_task_name: str = "hindsight_target_pr"
     precision_task_name: str = "hindsight_target_precision"
     recall_task_name: str = "hindsight_target_recall"
+
+    def test_prediction_equal_to_endpoint_threshold_is_not_false_negative(self) -> None:
+        false_neg_sum = compute_false_neg_sum(
+            labels=torch.tensor([1.0]),
+            predictions=torch.tensor([1.0]),
+            weights=torch.ones(1),
+        )
+
+        torch.testing.assert_close(
+            false_neg_sum[-1], torch.tensor(0.0, dtype=torch.double)
+        )
 
     def test_hindsight_target_pr_unfused(self) -> None:
         rec_metric_value_test_launcher(
