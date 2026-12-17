@@ -729,6 +729,9 @@ class KeyValueParams:
         ssd_rocksdb_shards: Optional[int]: rocksdb shards number
         ssd_rocksdb_stats_dump_period_sec (Optional[int]): Periodic RocksDB stats
             dump interval in seconds; zero disables dumping, None preserves the backend default.
+        ssd_rocksdb_info_log_level (Optional[str]): Minimum level RocksDB writes to
+            each shard's info LOG file ("DEBUG", "INFO", "WARN", "ERROR", "FATAL",
+            "HEADER"); None preserves the backend default (INFO).
         gather_ssd_cache_stats: bool: whether enable ssd stats collection, std reporter and ods reporter
         stats_reporter_config
             report_interval: int: report interval in train iteration if gather_ssd_cache_stats is enabled
@@ -776,6 +779,7 @@ class KeyValueParams:
     ps_max_key_per_request: Optional[int] = None
     ps_max_local_index_length: Optional[int] = None
     ssd_rocksdb_stats_dump_period_sec: Optional[int] = None
+    ssd_rocksdb_info_log_level: Optional[str] = None
 
     def __hash__(self) -> int:
         return hash(
@@ -784,6 +788,7 @@ class KeyValueParams:
                 self.ssd_rocksdb_write_buffer_size,
                 self.ssd_rocksdb_shards,
                 self.ssd_rocksdb_stats_dump_period_sec,
+                self.ssd_rocksdb_info_log_level,
                 # Parameter Server (PS) Attributes
                 self.ps_hosts,
                 self.ps_client_thread_num,
