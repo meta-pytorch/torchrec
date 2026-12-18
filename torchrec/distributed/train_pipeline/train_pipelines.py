@@ -35,9 +35,13 @@ import torch
 from torch.autograd.profiler import record_function
 from torchrec.distributed.comm_ops import Request  # noqa: F401
 from torchrec.distributed.dist_data import KJTAllToAllTensorsAwaitable
-from torchrec.distributed.embedding import EmbeddingCollectionAwaitable  # noqa: F401
+from torchrec.distributed.embedding import (  # noqa: F401
+    EmbeddingCollectionAwaitable,
+    ShardedEmbeddingCollection,
+)
 from torchrec.distributed.embeddingbag import (
     EmbeddingBagCollectionAwaitable,  # noqa: F401
+    ShardedEmbeddingBagCollection,
 )
 
 try:
@@ -133,6 +137,7 @@ from torchrec.distributed.train_pipeline.utils import (
     _wait_for_events,
     AsyncInplaceCopyMixin,
     DataLoadingThread,
+    find_ddp_modules,
     is_deferred_dp_supported,
     prefetch_embeddings,
     use_context_for_postprocs,
@@ -1913,6 +1918,16 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         defer_pipeline_stream_fences (bool): defer whole-stream waits by recording
             per-module lookup completion events and keeping produced tensors alive
             on their consuming streams.
+        enable_async_optimizer_step (bool): see `TrainPipelineSparseDist`. With
+            DATA_PARALLEL tables, use ``defer_dp_lookup=True`` so their lookups
+            run in the forward, after the optimizer step; without it, the
+            pipeline uses the regular optimizer step. It also does when
+            a pipelined module is not exactly a ``ShardedEmbeddingBagCollection``
+            or ``ShardedEmbeddingCollection`` (feature-processed embedding modules
+            and embedding towers, for example, read weights the step updates in
+            their lookups), unless ``emb_lookup_stream="current"`` and
+            ``embedding_lookup_before_optimizer`` is off, so lookups run on the
+            main stream after the step.
     """
 
     # The PipelinedForward class that is used in _rewrite_model
@@ -1944,6 +1959,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         embedding_lookup_before_optimizer: bool = False,
         defer_dp_lookup: bool = False,
         defer_pipeline_stream_fences: bool = False,
+        enable_async_optimizer_step: bool = False,
     ) -> None:
         super().__init__(
             model=model,
@@ -1958,6 +1974,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             enqueue_batch_after_forward=enqueue_batch_after_forward,
             free_features_storage_early=free_features_storage_early,
             clear_data_dist_inputs=clear_data_dist_inputs,
+            enable_async_optimizer_step=enable_async_optimizer_step,
         )
 
         self._embedding_lookup_phase = _resolve_embedding_lookup_phase(
@@ -1969,6 +1986,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         self._embedding_lookup_after_data_dist = embedding_lookup_after_data_dist
 
         self._defer_dp_lookup = defer_dp_lookup
+        self._emb_lookup_on_current_stream: bool = emb_lookup_stream == "current"
         self._deferred_dp_module_context_names: Optional[List[str]] = None
         self._selective_emb_lookup_module_name: Optional[str] = None
         self._selective_emb_lookup_stream: Optional[torch.Stream] = None
@@ -2005,6 +2023,65 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             self._emb_lookup_stream = self._data_dist_stream
         else:
             raise RuntimeError(f"Unknown emb_lookup_stream {emb_lookup_stream}")
+
+    def _enable_async_optimizer_step(self) -> None:
+        """
+        Falls back to the regular optimizer step when the model has DATA_PARALLEL
+        tables and ``defer_dp_lookup`` is off. Their weights are updated by the
+        optimizer step, and a lookup issued outside the forward is not ordered
+        after the side stream. Also falls back when lookups do not run on the
+        main stream after the step and a pipelined module is not exactly a
+        ``ShardedEmbeddingBagCollection`` or ``ShardedEmbeddingCollection``.
+        Other modules may read weights the step updates in their lookups
+        (feature-processed embedding modules read their feature processor
+        weights, embedding towers their interaction), and a subclass may
+        override the lookup. Skips these checks for a model in eval mode, for
+        which the runner enables nothing.
+        """
+        if self._async_runner is None:
+            return
+        if not self._model.training:
+            super()._enable_async_optimizer_step()
+            return
+        # Sharded modules wrap each DATA_PARALLEL lookup in a DDP.
+        if not self._defer_dp_lookup and any(
+            find_ddp_modules(module) for module in self._pipelined_modules
+        ):
+            logger.warning(
+                "enable_async_optimizer_step: DATA_PARALLEL tables need defer_dp_lookup=True. "
+                "Using the regular optimizer step."
+            )
+            return
+        # Lookups of plain sharded embedding collections read only embedding
+        # tables: fused tables are updated in backward, and DATA_PARALLEL lookups
+        # move into the forward with defer_dp_lookup. A subclass may override the
+        # lookup, so the type must match exactly.
+        # TODO: replace with a check of the params each lookup reads against the
+        # params the optimizer steps, minus deferred DATA_PARALLEL lookups.
+        lookups_after_step = (
+            self._emb_lookup_on_current_stream
+            and self._embedding_lookup_phase
+            is not EmbeddingLookupPhase.BEFORE_OPTIMIZER
+        )
+        unverified_modules = sorted(
+            {
+                type(module).__name__
+                for module in self._pipelined_modules
+                if type(module)
+                not in (ShardedEmbeddingBagCollection, ShardedEmbeddingCollection)
+            }
+        )
+        if unverified_modules and not lookups_after_step:
+            logger.warning(
+                f"enable_async_optimizer_step: {', '.join(unverified_modules)} lookups "
+                "may read weights the optimizer step updates (only "
+                "ShardedEmbeddingBagCollection and ShardedEmbeddingCollection "
+                'lookups are known not to), so they need emb_lookup_stream="current" '
+                "without embedding_lookup_before_optimizer. Using the regular "
+                "optimizer step."
+            )
+            return
+        super()._enable_async_optimizer_step()
 
     def fill_pipeline(self, dataloader_iter: Iterator[In]) -> None:
         super().fill_pipeline(dataloader_iter)
@@ -3084,6 +3161,12 @@ class EvalPipelineFusedSparseDist(TrainPipelineFusedSparseDist[In, Out]):
         enable_embedding_lookup_prefetch: bool = False,
         **kwargs: Any,
     ) -> None:
+        if kwargs.get("enable_async_optimizer_step"):
+            raise ValueError(
+                "enable_async_optimizer_step: an eval pipeline does not train, and "
+                "enabling it would switch DDPs the model may share with a training "
+                "pipeline to manual finalization. Turn it off for eval."
+            )
         super().__init__(*args, **kwargs)
         self._enable_embedding_lookup_prefetch = enable_embedding_lookup_prefetch
 
