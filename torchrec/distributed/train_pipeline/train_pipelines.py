@@ -92,7 +92,10 @@ except Exception:
 
 from torchrec.distributed.attributed_logging import attributed_logger
 from torchrec.distributed.model_parallel import DistributedModelParallel, ShardedModule
-from torchrec.distributed.train_pipeline.async_optimizer import _AsyncOptimizerRunner
+from torchrec.distributed.train_pipeline.async_optimizer import (
+    _ASYNC_OPTIMIZER_OFF_HINT,
+    _AsyncOptimizerRunner,
+)
 from torchrec.distributed.train_pipeline.backward_injection import (
     BackwardHookWork,
     InjectionSite,
@@ -779,12 +782,14 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             of backward. Fused optimizers already updated their weights in
             backward, so their ``step()`` does no device work. Every other param
             the optimizer steps must be reduced by a DDP, because the side stream
-            does not wait for the main stream. Raises ``ValueError`` when the
-            optimizer can't step on the side stream: when
-            ``_async_optimizer_unsupported_reason`` gives a reason (for example
-            step hooks, or a param no DDP reduces) when the pipeline enables it, or when
-            step hooks are added later. Falls back to the regular optimizer step
-            on devices without streams, or for a model in eval mode. The first
+            does not wait for the main stream, or belong to an FSDP1 module: with
+            FSDP1 in the model, steps run on the main stream, which keeps them
+            correct but gives up the overlap.
+            Raises ``ValueError`` when the optimizer can't step on the side
+            stream: when ``_async_optimizer_unsupported_reason`` gives a reason
+            (for example step hooks, or a param no DDP or FSDP1 reduces) when the
+            pipeline enables, or when step hooks are added later. Falls back to the
+            regular optimizer step on devices without streams, or for a model in eval mode. The first
             ``async_optimizer_warmup_steps`` steps run on the main stream
             instead, so optimizer state they create lazily (e.g.
             ``torch.optim.Adam``'s) lands in the main stream's memory pool rather
@@ -2076,8 +2081,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
                 "enable_async_optimizer_step: DATA_PARALLEL tables need defer_dp_lookup=True, "
                 "because their lookups otherwise start on another stream before "
                 "the side-stream optimizer step updates them. Set "
-                "defer_dp_lookup=True, or turn off enable_async_optimizer_step to use the "
-                "regular optimizer step."
+                f"defer_dp_lookup=True, or {_ASYNC_OPTIMIZER_OFF_HINT}."
             )
         # Lookups of plain sharded embedding collections read only embedding
         # tables: fused tables are updated in backward, and DATA_PARALLEL lookups
