@@ -67,6 +67,14 @@ def _kjt_split_whole_fast_path() -> bool:
     return _KJT_SPLIT_WHOLE_FAST_PATH
 
 
+@torch.jit.unused
+def _vbe_dist_init_fewer_host_syncs() -> bool:
+    # Opt-in per job with TORCHREC_VBE_DIST_INIT_FEWER_HOST_SYNCS=1 (default off).
+    # TorchScript cannot read the environment, so callers check
+    # `not torch.jit.is_scripting()` first and keep the old path otherwise.
+    return os.environ.get("TORCHREC_VBE_DIST_INIT_FEWER_HOST_SYNCS") == "1"
+
+
 def _pin_and_move(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
     """
     moving a tensor from cpu to cuda using pinned memory (non_blocking) is generally faster
@@ -3555,10 +3563,6 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
 
         if variable_stride_per_key:
             assert stride_per_rank_per_key is not None
-            stride_per_key_per_rank: torch.Tensor = stride_per_rank_per_key.view(
-                num_workers, len(keys)
-            ).T.cpu()
-
             # Kept on `stride_per_rank_per_key`'s device: it is only ever used to index
             # `cumsum_lengths`, which lives there too. Moving it to CPU costs a
             # device-to-host sync, and `index` then has to copy it straight back.
@@ -3578,26 +3582,70 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
                     - cumsum_lengths[strides_cumsum[:-1]]
                 )
 
+            fewer_host_syncs = False
+            if not torch.jit.is_scripting():
+                # Under PT2 the old path's sync() is skipped; the new `tolist` would
+                # add a data-dependent op to the traced graph.
+                fewer_host_syncs = (
+                    not is_pt2_compiling() and _vbe_dist_init_fewer_host_syncs()
+                )
+
+            length_per_key: Optional[List[int]] = None
+            lengths_out_size: Optional[int] = None
+            values_out_size: Optional[int] = None
+            if fewer_host_syncs:
+                # One D2H for the strides and the per-key lengths, which would otherwise
+                # each sync (the strides here, `length_per_key()` in `sync()`). Per-key
+                # totals sum over ranks, so the recat and stagger reorders keep them.
+                num_strides = num_workers * len(keys)
+                host_meta = _safe_tolist(
+                    torch.cat(
+                        [
+                            stride_per_rank_per_key,
+                            length_per_key_tensor.view(num_workers, len(keys))
+                            .sum(0)
+                            .to(stride_per_rank_per_key.dtype),
+                        ]
+                    )
+                )
+                stride_per_key_per_rank: torch.Tensor = (
+                    torch.tensor(host_meta[:num_strides], dtype=torch.int64)
+                    .view(num_workers, len(keys))
+                    .T
+                )
+                length_per_key = host_meta[num_strides:]
+                # `recat` permutes whole segments, so the output totals equal the
+                # input totals; passing them skips one device-to-host sync each.
+                lengths_out_size = lengths.numel()
+                values_out_size = values.numel()
+            else:
+                stride_per_key_per_rank = stride_per_rank_per_key.view(
+                    num_workers, len(keys)
+                ).T.cpu()
+                use_known_output_size = lengths.device.type == "tpu"
+                if not torch.jit.is_scripting():
+                    use_known_output_size = _use_known_kjt_output_size(
+                        lengths.device.type
+                    )
+                if use_known_output_size:
+                    lengths_out_size = lengths.numel()
+                    values_out_size = values.numel()
+
             with record_function("## dist_init:recat_values vb ##"):
                 if recat is not None:
-                    use_known_output_size = lengths.device.type == "tpu"
-                    if not torch.jit.is_scripting():
-                        use_known_output_size = _use_known_kjt_output_size(
-                            lengths.device.type
-                        )
                     lengths, _ = _permute_tensor_by_segments(
                         lengths,
                         stride_per_rank_per_key,
                         torch.jit._unwrap_optional(recat),
                         None,
-                        lengths.numel() if use_known_output_size else None,
+                        lengths_out_size,
                     )
                     values, weights = _permute_tensor_by_segments(
                         values,
                         length_per_key_tensor,
                         torch.jit._unwrap_optional(recat),
                         weights,
-                        values.numel() if use_known_output_size else None,
+                        values_out_size,
                     )
 
             if stride_per_key_per_rank.numel() == 0:
@@ -3616,6 +3664,7 @@ class KeyedJaggedTensor(Pipelineable, metaclass=JaggedTensorMeta):
                 lengths=lengths,
                 # pyrefly: ignore[bad-argument-type]
                 stride_per_key_per_rank=stride_per_key_per_rank,
+                length_per_key=length_per_key,
             )
             return kjt.sync()
         else:
