@@ -10,10 +10,10 @@
 
 #include <c10/core/Allocator.h>
 #include <c10/cuda/CUDAStream.h>
-#include <torch/library.h>
 
-#include <chrono>
+#include <cstdlib>
 #include <mutex>
+#include <string_view>
 
 namespace torchrec::memory_plan {
 
@@ -414,78 +414,12 @@ ForwardingAllocator* installedForwardingAllocator() {
   return installedSlot().load();
 }
 
-namespace {
-int64_t installOp(bool allow_after_init) {
-  return static_cast<int64_t>(installForwardingAllocator(allow_after_init));
-}
-
-bool isInstalledOp() {
-  auto* wrapper = installedForwardingAllocator();
-  return wrapper != nullptr && cca::allocator.load() == wrapper;
-}
-
-bool registryIsWrapperOp() {
-  auto* wrapper = installedForwardingAllocator();
-  return wrapper != nullptr &&
-      c10::GetAllocator(c10::DeviceType::CUDA) == wrapper;
-}
-
-std::vector<int64_t> countersOp() {
-  auto* wrapper = installedForwardingAllocator();
-  if (wrapper == nullptr) {
-    return {};
+InstallResult installFromEnv() {
+  const char* backend = std::getenv(kBackendEnv);
+  if (backend == nullptr || std::string_view(backend) != "planned") {
+    return InstallResult::kNotRequested;
   }
-  const auto& c = wrapper->counters();
-  return {
-      c.allocate.load(kRelaxed),
-      c.raw_alloc.load(kRelaxed),
-      c.raw_delete.load(kRelaxed),
-      c.record_stream.load(kRelaxed),
-      c.empty_cache.load(kRelaxed),
-      c.begin_allocate_to_pool.load(kRelaxed),
-  };
-}
-} // namespace
-
-namespace {
-// Mean nanoseconds per alloc+free through the current CUDA allocator, on the
-// current stream, so native and wrapped runs measure the same call path.
-double benchAllocFreeOp(int64_t nbytes, int64_t iters, bool use_data_ptr) {
-  TORCH_CHECK(
-      nbytes > 0 && iters > 0,
-      "bench_alloc_free needs positive nbytes and iters, got ",
-      nbytes,
-      " and ",
-      iters);
-  auto* alloc = cca::get();
-  const auto size = static_cast<size_t>(nbytes);
-  const auto stream = c10::cuda::getCurrentCUDAStream();
-  // Warm the cache so the loop measures cached reuse, not first-time mapping.
-  alloc->raw_delete(alloc->raw_alloc_with_stream(size, stream));
-  const auto start = std::chrono::steady_clock::now();
-  for (int64_t i = 0; i < iters; ++i) {
-    if (use_data_ptr) {
-      auto ptr = alloc->allocate(size);
-    } else {
-      alloc->raw_delete(alloc->raw_alloc_with_stream(size, stream));
-    }
-  }
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  return static_cast<double>(
-             std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
-                 .count()) /
-      static_cast<double>(iters);
-}
-} // namespace
-
-TORCH_LIBRARY(torchrec_memory_plan_fwd, m) {
-  m.def("install(bool allow_after_init=False) -> int", &installOp);
-  m.def("is_installed() -> bool", &isInstalledOp);
-  m.def("registry_is_wrapper() -> bool", &registryIsWrapperOp);
-  m.def("counters() -> int[]", &countersOp);
-  m.def(
-      "bench_alloc_free(int nbytes, int iters, bool use_data_ptr) -> float",
-      &benchAllocFreeOp);
+  return installForwardingAllocator(/*allow_after_init=*/true);
 }
 
 } // namespace torchrec::memory_plan
