@@ -26,6 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from torch._dynamo import is_dynamo_supported
+from torch.distributed.fsdp import FSDPModule, fully_shard, share_comm_ctx
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim.optimizer import (
     register_optimizer_step_post_hook,
@@ -82,7 +83,11 @@ from torchrec.distributed.train_pipeline.types import (
 from torchrec.distributed.train_pipeline.utils import (
     _async_optimizer_unsupported_reason,
     _ddp_managed_param_ids,
+    _find_fsdp2_roots,
     _find_modules_of_type,
+    _fsdp2_can_finalize_async,
+    _fsdp2_managed_param_ids,
+    _fsdp2_syncs_gradients,
     _is_data_loading_retriable,
     _rewrite_model,
     _start_embedding_lookup,
@@ -1440,6 +1445,68 @@ class FindModulesOfTypeTest(unittest.TestCase):
         )
 
         self.assertCountEqual(found, [child, hidden])
+
+
+class _Fsdp2TestModel(torch.nn.Module):
+    def __init__(self, device: torch.device) -> None:
+        super().__init__()
+        self.inner = torch.nn.Linear(2, 2, device=device)
+        self.outer = torch.nn.Linear(2, 2, device=device)
+        self.ignored = torch.nn.Parameter(torch.zeros(2, device=device))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.outer(self.inner(x)) + self.ignored
+
+
+@unittest.skipIf(
+    not torch.cuda.is_available(),
+    "Not enough GPUs, this test requires at least one GPU",
+)
+class Fsdp2UtilsTest(TrainPipelineSparseDistTestBase):
+    def _sharded_model(self) -> _Fsdp2TestModel:
+        # inner is a unit nested inside the model's unit, which ignores one param.
+        model = _Fsdp2TestModel(self.device)
+        fully_shard(model.inner)
+        fully_shard(model, ignored_params={model.ignored})
+        return model
+
+    def test_roots_skip_nested_units(self) -> None:
+        model = self._sharded_model()
+
+        self.assertEqual(_find_fsdp2_roots(torch.nn.Sequential(model)), [model])
+
+    def test_managed_params_skip_ignored_params(self) -> None:
+        model = self._sharded_model()
+
+        self.assertEqual(
+            _fsdp2_managed_param_ids([cast(FSDPModule, model)]),
+            {
+                id(param)
+                for name, param in model.named_parameters()
+                if name != "ignored"
+            },
+        )
+
+    def test_roots_sharing_a_comm_context_cannot_finalize_async(self) -> None:
+        roots = [
+            cast(FSDPModule, self._sharded_model()),
+            cast(FSDPModule, self._sharded_model()),
+        ]
+        self.assertTrue(_fsdp2_can_finalize_async(roots))
+
+        share_comm_ctx(roots)
+
+        self.assertFalse(_fsdp2_can_finalize_async(roots))
+
+    def test_syncs_gradients_until_a_unit_turns_sync_off(self) -> None:
+        model = self._sharded_model()
+        # The forward runs FSDP2's lazy init, which collects the root's units.
+        model(torch.ones(1, 2, device=self.device))
+        self.assertTrue(_fsdp2_syncs_gradients([cast(FSDPModule, model)]))
+
+        cast(FSDPModule, model.inner).set_requires_gradient_sync(False)
+
+        self.assertFalse(_fsdp2_syncs_gradients([cast(FSDPModule, model)]))
 
 
 class DDPManagedParamIdsTest(TrainPipelineSparseDistTestBase):
