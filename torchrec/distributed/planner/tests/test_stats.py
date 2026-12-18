@@ -7,8 +7,10 @@
 
 
 import math
+import pickle
 import unittest
 from typing import cast, List
+from unittest.mock import patch
 
 import hypothesis.strategies as st
 import torch
@@ -21,6 +23,7 @@ from torchrec.distributed.planner.stats import (
     _calc_max_chi_sq_divergence,
     _calc_max_kl_divergence,
     _chi_sq_divergence,
+    _compute_effective_reserved_hbm_percent,
     _compute_storage,
     _kl_divergence,
     _normalize_float,
@@ -31,10 +34,11 @@ from torchrec.distributed.planner.stats import (
     NoopEmbeddingStats,
 )
 from torchrec.distributed.planner.storage_reservations import (
+    FixedPercentageStorageReservation,
     HeuristicalStorageReservation,
     SKUAwareStorageReservation,
 )
-from torchrec.distributed.planner.types import StorageReservation, Topology
+from torchrec.distributed.planner.types import Storage, StorageReservation, Topology
 from torchrec.distributed.test_utils.test_model import TestSparseNN
 from torchrec.distributed.types import ModuleSharder, ShardingType
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
@@ -294,3 +298,108 @@ class TestComputeStorage(unittest.TestCase):
         self.assertAlmostEqual(heuristical_percent, sku_aware_percent, places=6)
         self.assertEqual(heuristical_dense.hbm, sku_aware_dense.hbm)
         self.assertEqual(heuristical_kjt.hbm, sku_aware_kjt.hbm)
+
+    def test_effective_reservation_subtracts_hbm_credit(self) -> None:
+        credit = 1024 * 1024 * 1024
+
+        def policies(credit: int) -> List[StorageReservation]:
+            return [
+                FixedPercentageStorageReservation(0.5, hbm_credit_bytes=credit),
+                HeuristicalStorageReservation(0.25, hbm_credit_bytes=credit),
+                SKUAwareStorageReservation(
+                    margin_bytes=self.hbm_cap // 4, hbm_credit_bytes=credit
+                ),
+            ]
+
+        for reservation, uncredited in zip(policies(credit), policies(0)):
+            with self.subTest(policy=type(reservation).__name__):
+                for policy, expected_credit in ((uncredited, 0), (reservation, credit)):
+                    topology = self._reserve(policy)
+                    configured, dense_storage, kjt_storage = _compute_storage(
+                        policy, topology
+                    )
+                    effective, _ = _compute_effective_reserved_hbm_percent(
+                        policy, topology, configured, dense_storage, kjt_storage
+                    )
+                    # A credited FixedPercentage budget also counts its kjt headroom.
+                    if expected_credit and isinstance(
+                        policy, FixedPercentageStorageReservation
+                    ):
+                        expected_credit += kjt_storage.hbm
+                    for rank_percent in effective:
+                        self.assertAlmostEqual(
+                            rank_percent * self.hbm_cap,
+                            configured * self.hbm_cap - expected_credit,
+                            delta=1,
+                        )
+
+    def test_effective_reservation_credit_beyond_static(self) -> None:
+        gib = 1024**3
+        reservation = HeuristicalStorageReservation(
+            0.5, dense_tensor_estimate=gib, hbm_credit_bytes=6 * gib
+        )
+        with patch(
+            "torchrec.distributed.planner.storage_reservations._get_kjt_storage",
+            return_value=Storage(hbm=2 * gib, ddr=0),
+        ):
+            topology = self._reserve(reservation)
+        configured, dense_storage, kjt_storage = _compute_storage(reservation, topology)
+        effective, credited = _compute_effective_reserved_hbm_percent(
+            reservation, topology, configured, dense_storage, kjt_storage
+        )
+        # 8 GiB - 4 (percentage) - 1 (dense) - 2 (kjt) + 6 (credit, capped at 8 - kjt)
+        # leaves 6 GiB for embeddings; the credit returned all 4 GiB of percentage
+        # and 1 GiB of dense, so only the kjt is still charged.
+        for rank_percent, rank_credited in zip(effective, credited):
+            self.assertAlmostEqual(rank_percent, 0.0)
+            self.assertEqual(rank_credited, gib)
+
+    def test_effective_reservation_fixed_percentage_counts_kjt_headroom(self) -> None:
+        gib = 1024**3
+        reservation = FixedPercentageStorageReservation(0.5, hbm_credit_bytes=6 * gib)
+        with patch(
+            "torchrec.distributed.planner.storage_reservations._get_kjt_storage",
+            return_value=Storage(hbm=gib, ddr=0),
+        ):
+            topology = self._reserve(reservation)
+        configured, dense_storage, kjt_storage = _compute_storage(reservation, topology)
+        effective, credited = _compute_effective_reserved_hbm_percent(
+            reservation, topology, configured, dense_storage, kjt_storage
+        )
+        # The credit stops at 8 - 1 GiB of kjt, so 7 GiB of sparse placements plus the
+        # 1 GiB kjt stats counts as used fill exactly the 8 GiB budget.
+        for rank_percent, rank_credited in zip(effective, credited):
+            self.assertAlmostEqual(rank_percent, 0.0)
+            self.assertEqual(rank_credited, 0)
+
+    def test_effective_reservation_fixed_percentage_below_kjt_is_uncredited(
+        self,
+    ) -> None:
+        gib = 1024**3
+        reservation = FixedPercentageStorageReservation(0.1, hbm_credit_bytes=gib)
+        with patch(
+            "torchrec.distributed.planner.storage_reservations._get_kjt_storage",
+            return_value=Storage(hbm=2 * gib, ddr=0),
+        ):
+            topology = self._reserve(reservation)
+        configured, dense_storage, kjt_storage = _compute_storage(reservation, topology)
+        effective, credited = _compute_effective_reserved_hbm_percent(
+            reservation, topology, configured, dense_storage, kjt_storage
+        )
+        # A 0.8 GiB reservation cannot hold the 2 GiB kjt, so nothing is credited.
+        self.assertEqual(effective, [configured] * topology.world_size)
+        self.assertEqual(credited, [0] * topology.world_size)
+
+    def test_effective_reservation_restored_without_credit(self) -> None:
+        # A reservation pickled before the credit existed has no credit attribute.
+        reservation = FixedPercentageStorageReservation(0.5)
+        del reservation.__dict__["_hbm_credit_bytes"]
+        restored = pickle.loads(pickle.dumps(reservation))
+        topology = self._reserve(restored)
+        configured, dense_storage, kjt_storage = _compute_storage(restored, topology)
+        effective, credited = _compute_effective_reserved_hbm_percent(
+            restored, topology, configured, dense_storage, kjt_storage
+        )
+        self.assertEqual(effective, [configured] * topology.world_size)
+        self.assertEqual(credited, [0] * topology.world_size)
+        self.assertIsNone(restored.request_hash_extension())
