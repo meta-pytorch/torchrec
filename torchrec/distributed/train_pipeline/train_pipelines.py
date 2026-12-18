@@ -777,19 +777,21 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             every consumer of batch tensors to be ordered before the default or
             data_dist stream, and the batch copy to run on the thread that frees
             batches. Ignored when ``enable_inplace_copy_batch`` is set.
-        enable_async_optimizer_step (bool): run DDP gradient finalization
+        enable_async_optimizer_step (bool): run DDP and FSDP2 gradient finalization
             and the whole optimizer step on a side stream so they overlap the rest
             of backward. Fused optimizers already updated their weights in
             backward, so their ``step()`` does no device work. Every other param
-            the optimizer steps must be reduced by a DDP, because the side stream
-            does not wait for the main stream, or belong to an FSDP1 module: with
-            FSDP1 in the model, steps run on the main stream, which keeps them
-            correct but gives up the overlap.
-            Raises ``ValueError`` when the optimizer can't step on the side
-            stream: when ``_async_optimizer_unsupported_reason`` gives a reason
-            (for example step hooks, or a param no DDP or FSDP1 reduces) when the
-            pipeline enables, or when step hooks are added later. Falls back to the
-            regular optimizer step on devices without streams, or for a model in eval mode. The first
+            the optimizer steps must be reduced by a DDP or FSDP2, because the
+            side stream does not wait for the main stream, or belong to an FSDP1
+            module: with FSDP1 in the model (or FSDP2 roots that can't finalize
+            backward asynchronously), steps run on the main stream, which keeps
+            them correct but gives up the overlap. Raises ``ValueError`` when
+            the optimizer can't step on the side stream: when
+            ``_async_optimizer_unsupported_reason`` gives a
+            reason (for example step hooks, or a param no DDP or FSDP reduces)
+            when the pipeline enables it, or when step hooks are added later. Falls back
+            to the regular optimizer step on devices without streams, or for a
+            model in eval mode. The first
             ``async_optimizer_warmup_steps`` steps run on the main stream
             instead, so optimizer state they create lazily (e.g.
             ``torch.optim.Adam``'s) lands in the main stream's memory pool rather
