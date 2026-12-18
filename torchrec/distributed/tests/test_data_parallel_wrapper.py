@@ -8,6 +8,7 @@
 
 import unittest
 from typing import Any, List, Optional
+from unittest.mock import MagicMock
 
 import torch
 import torch.distributed as dist
@@ -28,6 +29,7 @@ from torchrec.distributed.test_utils.multi_process import (
     MultiProcessContext,
     MultiProcessTestBase,
 )
+from torchrec.distributed.types import ModuleSharder
 
 # Every rank seeds with this, so the models and the base input agree across
 # ranks and across both hooks under test.
@@ -221,3 +223,28 @@ class CommHookSelectionTest(unittest.TestCase):
         # never sees a backward costs no stream.
         state = StreamCompressState(process_group=self.pg)
         self.assertIsNone(state.stream)
+
+
+class ForwardOnlyBucketEstimateTest(unittest.TestCase):
+    def test_counts_only_replicated_bucket_payload(self) -> None:
+        """Frozen, shared, sparse, ignored and shardable weights cannot inflate the estimate."""
+        model = nn.Module()
+        dense = nn.Linear(4, 2, device="meta")
+        model.add_module("dense", dense)
+        model.add_module("alias", dense)
+        model.add_module("frozen", nn.Linear(4, 4, device="meta").requires_grad_(False))
+        model.add_module("sparse", nn.Embedding(100, 4, sparse=True, device="meta"))
+        model.add_module("shardable", nn.EmbeddingBag(100, 4, device="meta"))
+        model.register_buffer("buffer", torch.empty(100, device="meta"))
+        sharder = MagicMock(spec=ModuleSharder)
+        sharder.module_type = nn.EmbeddingBag
+        wrapper = DefaultDataParallelWrapper(params_to_ignore=["dense.bias"])
+        self.assertEqual(
+            wrapper.estimate_forward_only_ddp_bucket_bytes(model, [sharder]), 32
+        )
+        self.assertEqual(
+            DefaultDataParallelWrapper(
+                ddp_kwargs={"lazy_bucket_allocation": True}
+            ).estimate_forward_only_ddp_bucket_bytes(model, [sharder]),
+            0,
+        )

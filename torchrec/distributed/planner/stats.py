@@ -214,6 +214,15 @@ class EmbeddingStats(Stats):
             storage_reservation=storage_reservation,
             topology=topology,
         )
+        effective_reserved_hbm_percent, credited_module_hbm = (
+            _compute_effective_reserved_hbm_percent(
+                storage_reservation,
+                topology,
+                reserved_hbm_percent,
+                dense_storage,
+                kjt_storage,
+            )
+        )
 
         for sharding_option in best_plan:
             fqn = sharding_option.fqn
@@ -281,12 +290,12 @@ class EmbeddingStats(Stats):
 
         formatted_table = self._log_rank_mem_usage_and_perf(
             topology=topology,
-            used_hbm=used_hbm,
+            used_hbm=[hbm - c for hbm, c in zip(used_hbm, credited_module_hbm)],
             used_ddr=used_ddr,
             perf=perf,
             stats=stats,
             used_sharding_types=used_sharding_types,
-            reserved_hbm_percent=reserved_hbm_percent,
+            reserved_hbm_percent=effective_reserved_hbm_percent,
         )
 
         if debug:
@@ -391,6 +400,7 @@ class EmbeddingStats(Stats):
                 storage_reservation,
                 topology,
                 reserved_hbm_percent,
+                effective_reserved_hbm_percent[0],
                 dense_storage,
                 kjt_storage,
             )
@@ -660,27 +670,37 @@ class EmbeddingStats(Stats):
         storage_reservation: StorageReservation,
         topology: Topology,
         reserved_hbm_percent: float,
+        effective_reserved_hbm_percent: float,
         dense_storage: Storage,
         kjt_storage: Storage,
     ) -> None:
         device_storage = topology.devices[0].storage
         usable_hbm = round(
-            bytes_to_gb(int((1 - reserved_hbm_percent) * device_storage.hbm)), 3
+            bytes_to_gb(int((1 - effective_reserved_hbm_percent) * device_storage.hbm)),
+            3,
         )
         reserved_hbm = round(
-            bytes_to_gb(int(reserved_hbm_percent * device_storage.hbm)), 3
+            bytes_to_gb(int(effective_reserved_hbm_percent * device_storage.hbm)), 3
         )
         reserved_memory = f"HBM: {reserved_hbm} GB"
-        reserved_hbm_percentage = f"Percent of Total HBM: {reserved_hbm_percent:.0%}"
+        reserved_hbm_percentage = (
+            f"Percent of Total HBM: {effective_reserved_hbm_percent:.0%}"
+        )
         usable_ddr = round(bytes_to_gb(int(device_storage.ddr)), 3)
         usable_memory = f"HBM: {usable_hbm} GB, DDR: {usable_ddr} GB"
         usable_hbm_percentage = (
-            f"Percent of Total HBM: {(1 - reserved_hbm_percent):.0%}"
+            f"Percent of Total HBM: {(1 - effective_reserved_hbm_percent):.0%}"
         )
         self._stats_table.append(f"#{'' : ^{self._width-2}}#")
         self._stats_table.append(f"# {'Reserved Memory:' : <{self._width-3}}#")
         self._stats_table.append(f"#    {reserved_memory : <{self._width-6}}#")
         self._stats_table.append(f"#    {reserved_hbm_percentage : <{self._width-6}}#")
+        if effective_reserved_hbm_percent != reserved_hbm_percent:
+            configured = (
+                f"Configured: {reserved_hbm_percent:.0%} of Total HBM, "
+                "less HBM credit"
+            )
+            self._stats_table.append(f"#    {configured : <{self._width-6}}#")
         self._stats_table.append(f"# {'Planning Memory:' : <{self._width-3}}#")
         self._stats_table.append(f"#    {usable_memory : <{self._width-6}}#")
         self._stats_table.append(f"#    {usable_hbm_percentage : <{self._width-6}}#")
@@ -787,7 +807,7 @@ class EmbeddingStats(Stats):
         perf: List[Perf],
         stats: Dict[int, Dict[str, Any]],
         used_sharding_types: Set[str],
-        reserved_hbm_percent: float,
+        reserved_hbm_percent: List[float],
     ) -> List[str]:
         table: List[List[Union[str, int]]] = [
             [
@@ -812,13 +832,14 @@ class EmbeddingStats(Stats):
 
         for rank, device in enumerate(topology.devices):
             used_hbm_gb = bytes_to_gb(used_hbm[rank])
+            planning_hbm = (1 - reserved_hbm_percent[rank]) * device.storage.hbm
             used_hbm_ratio = (
-                used_hbm[rank] / ((1 - reserved_hbm_percent) * device.storage.hbm)
+                used_hbm[rank] / planning_hbm
                 if (
                     topology.compute_device == "cuda"
                     or topology.compute_device == "mtia"
                 )
-                and ((1 - reserved_hbm_percent) * device.storage.hbm) != 0
+                and planning_hbm != 0
                 else 0
             )
             used_ddr_gb = bytes_to_gb(used_ddr[rank])
@@ -1134,6 +1155,75 @@ def _compute_storage(
     )
     assert kjt_storage
     return reserved_hbm_percent, dense_storage, kjt_storage
+
+
+def _compute_effective_reserved_hbm_percent(
+    storage_reservation: StorageReservation,
+    topology: Topology,
+    reserved_hbm_percent: float,
+    dense_storage: Storage,
+    kjt_storage: Storage,
+) -> Tuple[List[float], List[int]]:
+    """Per-rank reserved HBM fraction the planner actually used, and the module
+    bytes per rank the HBM credit returned.
+
+    An HBM credit returns part of the configured reservation, so read the budget
+    from the reserved topology, adding back the module terms it still charges
+    (stats counts them as used HBM). A credit larger than the static reservation
+    also returns dense bytes; those are neither in the budget nor used HBM.
+    """
+    effective = [reserved_hbm_percent] * topology.world_size
+    credited_module_hbm = [0] * topology.world_size
+    if (
+        not isinstance(
+            storage_reservation,
+            (
+                FixedPercentageStorageReservation,
+                HeuristicalStorageReservation,
+                SKUAwareStorageReservation,
+            ),
+        )
+        or not storage_reservation._hbm_credit_bytes
+    ):
+        return effective, credited_module_hbm
+    reserved_topology = storage_reservation.last_reserved_topology
+    if reserved_topology is None:
+        return effective, credited_module_hbm
+    # Bytes stats counts as used HBM that the reserved topology already excludes.
+    # FixedPercentage keeps the kjt headroom inside its reservation.
+    module_terms = (
+        dense_storage.hbm + kjt_storage.hbm
+        if isinstance(storage_reservation, HeuristicalStorageReservation)
+        or (
+            isinstance(storage_reservation, SKUAwareStorageReservation)
+            and storage_reservation._reserve_module_terms
+        )
+        else (
+            kjt_storage.hbm
+            if isinstance(storage_reservation, FixedPercentageStorageReservation)
+            else 0
+        )
+    )
+    for rank, (device, reserved_device) in enumerate(
+        zip(topology.devices, reserved_topology.devices)
+    ):
+        if isinstance(
+            storage_reservation, FixedPercentageStorageReservation
+        ) and reserved_device.storage.hbm <= int(
+            (1 - storage_reservation._percentage) * device.storage.hbm
+        ):
+            # The kjt cap left nothing to credit; the plan is the uncredited one.
+            continue
+        if device.storage.hbm > 0:
+            charged = min(
+                module_terms,
+                max(0, device.storage.hbm - reserved_device.storage.hbm),
+            )
+            credited_module_hbm[rank] = module_terms - charged
+            effective[rank] = (
+                1 - (reserved_device.storage.hbm + charged) / device.storage.hbm
+            )
+    return effective, credited_module_hbm
 
 
 def _compute_mem_usage_and_perf(
