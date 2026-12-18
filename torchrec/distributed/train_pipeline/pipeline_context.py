@@ -6,6 +6,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, TypeVar, Union
 
@@ -63,6 +64,9 @@ class TrainPipelineContext:
         delayed_backward_tensors: Output-dist tensors whose upstream backward is
             delayed until a later pipeline stage.
         delay_backward: Whether output-dist backward is delayed for this batch.
+        dist_ready_events: Per dist stream, the event that
+            `DistEventReusePipelinedForward` recorded first for this batch and the
+            input dist requests still pending at that record.
     """
 
     input_dist_splits_requests: Dict[str, Awaitable[Any]] = field(default_factory=dict)
@@ -80,6 +84,9 @@ class TrainPipelineContext:
     postproc_ready_events: Dict[str, torch.Event] = field(
         default_factory=dict, init=False
     )
+    dist_ready_events: Dict[
+        torch.Stream, Tuple[torch.Event, "weakref.WeakSet[Awaitable[Any]]"]
+    ] = field(default_factory=dict, init=False)
     index: Optional[int] = None
     version: int = (
         0  # 1 is current version, 0 is deprecated but supported for backward compatibility
