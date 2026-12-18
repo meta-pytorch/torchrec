@@ -16,11 +16,18 @@ from torch.nn.parallel import DistributedDataParallel
 from torchrec.distributed.train_pipeline.utils import (
     _async_optimizer_unsupported_reason,
     _ddp_managed_param_ids,
+    _find_fsdp1_modules,
+    _fsdp1_subtree_param_ids,
     _has_step_hooks,
     find_ddp_modules,
 )
 
 logger: logging.Logger = logging.getLogger(__name__)
+
+# Ends every error enable_async_optimizer_step raises.
+_ASYNC_OPTIMIZER_OFF_HINT = (
+    "turn off enable_async_optimizer_step to use the regular optimizer step"
+)
 
 
 class _AsyncOptimizerRunner:
@@ -50,8 +57,8 @@ class _AsyncOptimizerRunner:
         self.enabled: bool = False
         self._ddp_modules: List[DistributedDataParallel] = []
         # Set when some modules finish their gradients in automatic finalization,
-        # at the end of backward on the main stream: the DDPs a disable that
-        # stopped partway returned to automatic finalization.
+        # at the end of backward on the main stream: FSDP1 modules, or the DDPs a
+        # disable that stopped partway returned to automatic finalization.
         self._has_automatic_finalization: bool = False
         self._warmup_steps_left: int = warmup_steps
 
@@ -59,11 +66,11 @@ class _AsyncOptimizerRunner:
         """
         Checks that the optimizer can step on the side stream, raising
         ``ValueError`` if it can't, and makes every DDP in the model wait for an
-        explicit ``finalize_backward()``, which ``step()`` issues on the side
-        stream. With no DDP and only fused optimizers, nothing is enabled and the
-        regular step runs, which does the same work. Enables nothing for a model in
-        eval mode, so an eval pipeline leaves DDPs it shares with a training
-        pipeline alone.
+        explicit ``finalize_backward()``, which ``step()`` issues. With FSDP1 in
+        the model, steps run on the main stream. With no DDP or FSDP1 and only
+        fused optimizers, nothing is enabled and the regular step runs, which does
+        the same work. Enables nothing for a model in eval mode, so an eval pipeline
+        leaves DDPs it shares with a training pipeline alone.
         """
         if self.enabled:
             return
@@ -76,16 +83,18 @@ class _AsyncOptimizerRunner:
             return
 
         ddp_modules = find_ddp_modules(model)
+        fsdp1_modules = _find_fsdp1_modules(model)
         # Check before enabling any DDP, so raising leaves DDP in automatic mode.
         reason = _async_optimizer_unsupported_reason(
-            self._optimizer, _ddp_managed_param_ids(ddp_modules)
+            self._optimizer,
+            _ddp_managed_param_ids(ddp_modules)
+            | _fsdp1_subtree_param_ids(fsdp1_modules),
         )
         if reason is not None:
             raise ValueError(
-                f"enable_async_optimizer_step: {reason}. Turn off enable_async_optimizer_step to use the "
-                "regular optimizer step."
+                f"enable_async_optimizer_step: {reason}; {_ASYNC_OPTIMIZER_OFF_HINT}."
             )
-        if not ddp_modules:
+        if not ddp_modules and not fsdp1_modules:
             return
         for ddp in ddp_modules:
             try:
@@ -95,8 +104,13 @@ class _AsyncOptimizerRunner:
                 self.disable()
                 raise
             self._ddp_modules.append(ddp)
+        self._has_automatic_finalization = bool(fsdp1_modules)
         self.enabled = True
-        logger.info(f"Enabled manual finalize on {len(ddp_modules)} DDP instance(s)")
+        logger.info(
+            f"enable_async_optimizer_step: enabled manual finalize on {len(ddp_modules)} DDP "
+            f"instance(s); {len(fsdp1_modules)} FSDP1 module(s)"
+            + (", so optimizer steps run on the main stream" if fsdp1_modules else "")
+        )
 
     def disable(self) -> None:
         """
@@ -125,8 +139,7 @@ class _AsyncOptimizerRunner:
             raise ValueError(
                 "enable_async_optimizer_step: step hooks were added to the optimizer after "
                 "the pipeline was enabled, and they may touch tensors the side stream "
-                "does not wait for. Remove them, or turn off enable_async_optimizer_step to "
-                "use the regular optimizer step."
+                f"does not wait for. Remove them, or {_ASYNC_OPTIMIZER_OFF_HINT}."
             )
         # On the main stream, optimizer state that step() creates lazily is
         # allocated from the main stream's memory pool. When some gradients are
@@ -143,8 +156,8 @@ class _AsyncOptimizerRunner:
     def _gradients_finish_on_caller_stream(self) -> bool:
         """
         Whether some gradients are finished on the caller stream rather than by
-        a reduction the side stream can wait for: after a partial disable, or
-        under DDP's ``no_sync()``, which does not all-reduce.
+        a reduction the side stream can wait for: with FSDP1, after a partial
+        disable, or under DDP's ``no_sync()``, which does not all-reduce.
         """
         return self._has_automatic_finalization or any(
             not ddp.require_backward_grad_sync for ddp in self._ddp_modules

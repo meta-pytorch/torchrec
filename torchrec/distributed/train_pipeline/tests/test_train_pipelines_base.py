@@ -18,7 +18,10 @@ from torch import nn, optim
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.optim import Optimizer
 from torchrec.distributed import DistributedModelParallel
-from torchrec.distributed.model_parallel import DataParallelWrapper
+from torchrec.distributed.model_parallel import (
+    DataParallelWrapper,
+    DefaultDataParallelWrapper,
+)
 from torchrec.distributed.test_utils.emb_sharder import (
     TestEBCSharder,
     TestEBCSharderMCH,
@@ -39,6 +42,44 @@ def _runner_of(pipeline: TrainPipelineSparseDist) -> _AsyncOptimizerRunner:
     runner = pipeline._async_runner
     assert runner is not None
     return runner
+
+
+class _FsdpThenDdpWrapper(DataParallelWrapper):
+    """
+    Replaces the named children of the model with ``wrap_fn(child)`` (an FSDP
+    wrapping), then, with ``ddp``, wraps the model in a DDP that ignores the
+    FSDP-managed params, as a model that combines FSDP and DDP does.
+    """
+
+    def __init__(
+        self,
+        fsdp_children: List[str],
+        wrap_fn: Callable[[nn.Module], nn.Module],
+        ddp: bool = True,
+    ) -> None:
+        self._fsdp_children = fsdp_children
+        self._wrap_fn = wrap_fn
+        self._ddp = ddp
+
+    def wrap(
+        self,
+        dmp: DistributedModelParallel,
+        env: ShardingEnv,
+        device: torch.device,
+    ) -> None:
+        module = dmp._dmp_wrapped_module
+        for name in self._fsdp_children:
+            setattr(module, name, self._wrap_fn(getattr(module, name)))
+        if not self._ddp:
+            return
+        fsdp_param_names = [
+            name
+            for name, _ in module.named_parameters()
+            if any(name.startswith(f"{child}.") for child in self._fsdp_children)
+        ]
+        DefaultDataParallelWrapper(params_to_ignore=fsdp_param_names).wrap(
+            dmp, env, device
+        )
 
 
 class TrainPipelineSparseDistTestBase(unittest.TestCase):
@@ -197,6 +238,22 @@ class TrainPipelineSparseDistTestBase(unittest.TestCase):
         )
         return sharded_model, optimizer
 
+    def _shard_model(
+        self,
+        model: nn.Module,
+        sharding_type: str,
+        kernel_type: str,
+        data_parallel_wrapper: Optional[DataParallelWrapper] = None,
+    ) -> DistributedModelParallel:
+        """Shards ``model`` without initializing data parallelism yet."""
+        sharded_model, _ = self._generate_sharded_model_and_optimizer(
+            model,
+            sharding_type,
+            kernel_type,
+            data_parallel_wrapper=data_parallel_wrapper,
+        )
+        return cast(DistributedModelParallel, sharded_model)
+
     def _setup_ddp_model_and_optimizer(
         self,
         model: nn.Module,
@@ -209,11 +266,21 @@ class TrainPipelineSparseDistTestBase(unittest.TestCase):
         the remaining (dense) parameters. With ``combined_optimizer``, the Adam
         optimizer is combined with the model's fused optimizer.
         """
-        sharded_model, _ = self._generate_sharded_model_and_optimizer(
-            model, sharding_type, kernel_type
+        return self._init_data_parallel_and_optimizer(
+            self._shard_model(model, sharding_type, kernel_type), combined_optimizer
         )
-        sharded_model = cast(DistributedModelParallel, sharded_model)
-        # The helper above skips DDP, and enable_async_optimizer_step falls back without it.
+
+    def _init_data_parallel_and_optimizer(
+        self, sharded_model: DistributedModelParallel, combined_optimizer: bool = True
+    ) -> Tuple[DistributedModelParallel, Optimizer]:
+        """
+        Initializes the model's data parallelism (DDP unless its
+        ``data_parallel_wrapper`` does otherwise) and returns it with an Adam
+        optimizer over the dense parameters, combined with the fused optimizer
+        when ``combined_optimizer``.
+        """
+        # _shard_model skips data parallelism, and enable_async_optimizer_step refuses dense
+        # params that nothing reduces.
         sharded_model.init_data_parallel()
         dense_params = dict(
             in_backward_optimizer_filter(sharded_model.named_parameters())
@@ -238,29 +305,39 @@ class TrainPipelineSparseDistTestBase(unittest.TestCase):
         num_batches: int = 10,
         combined_optimizer: bool = True,
         optimizer_factory: Optional[Callable[[CombinedOptimizer], Optimizer]] = None,
+        data_parallel_wrapper: Optional[DataParallelWrapper] = None,
         **pipeline_kwargs: Any,
     ) -> Tuple[TrainPipelineSparseDist, TrainPipelineSparseDist]:
         """
         Trains the same model with and without ``enable_async_optimizer_step`` and checks
         that every step's output and the final parameters match, and that the
         async pipeline was enabled. With ``optimizer_factory``, both pipelines get the
-        optimizer it builds from the combined optimizer. Returns the sync and
+        optimizer it builds from the combined optimizer. ``data_parallel_wrapper``
+        replaces the default DDP wrapping of both models. Returns the sync and
         async pipelines.
         """
         model = self._setup_model()
         data = self._generate_data(num_batches=num_batches, batch_size=32)
-        sync_model, sync_optimizer = self._setup_ddp_model_and_optimizer(
-            model, sharding_type, kernel_type, combined_optimizer
+        sync_model = self._shard_model(
+            model, sharding_type, kernel_type, data_parallel_wrapper
         )
-        async_model, async_optimizer = self._setup_ddp_model_and_optimizer(
-            model, sharding_type, kernel_type, combined_optimizer
+        async_model = self._shard_model(
+            model, sharding_type, kernel_type, data_parallel_wrapper
+        )
+        # Copy before data parallelism wraps the models: an FSDP's state dict does
+        # not write back to its parameters.
+        copy_state_dict(async_model.state_dict(), sync_model.state_dict())
+        sync_model, sync_optimizer = self._init_data_parallel_and_optimizer(
+            sync_model, combined_optimizer
+        )
+        async_model, async_optimizer = self._init_data_parallel_and_optimizer(
+            async_model, combined_optimizer
         )
         if optimizer_factory is not None:
             sync_optimizer = optimizer_factory(cast(CombinedOptimizer, sync_optimizer))
             async_optimizer = optimizer_factory(
                 cast(CombinedOptimizer, async_optimizer)
             )
-        copy_state_dict(async_model.state_dict(), sync_model.state_dict())
 
         sync_pipeline = pipeline_class(
             model=sync_model,
@@ -281,7 +358,7 @@ class TrainPipelineSparseDistTestBase(unittest.TestCase):
                 async_pipeline.progress(async_iter), sync_pipeline.progress(sync_iter)
             )
 
-        self.assertGreater(len(_runner_of(async_pipeline)._ddp_modules), 0)
+        self.assertTrue(_runner_of(async_pipeline).enabled)
         self.assertIsNone(sync_pipeline._async_runner)
         async_params = dict(async_model.named_parameters())
         for name, param in sync_model.named_parameters():

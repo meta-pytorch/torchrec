@@ -35,6 +35,8 @@ from torch import nn, optim
 from torch._dynamo.testing import reduce_to_scalar_loss
 from torch._dynamo.utils import counters
 from torch.autograd import DeviceType
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel import DistributedDataParallel
 from torch.profiler import ProfilerActivity
 from torchrec.distributed import DistributedModelParallel
@@ -104,6 +106,7 @@ from torchrec.distributed.train_pipeline.runtime_forwards import (
     PipelinedForward,
 )
 from torchrec.distributed.train_pipeline.tests.test_train_pipelines_base import (
+    _FsdpThenDdpWrapper,
     _runner_of,
     TrainPipelineSparseDistTestBase,
 )
@@ -2264,7 +2267,10 @@ def async_optimizer_parity_test_runner(
     data: List[Tuple[ModelInput, List[ModelInput]]],
     backend: str = "nccl",
     local_size: Optional[int] = None,
+    fsdp1_children: Optional[List[str]] = None,
+    fsdp1_use_orig_params: bool = False,
 ) -> None:
+    """With ``fsdp1_children``, those children of the model are FSDP1 units."""
     with MultiProcessContext(rank, world_size, backend, local_size) as ctx:
         pg = ctx.pg
         assert pg is not None
@@ -2290,8 +2296,20 @@ def async_optimizer_parity_test_runner(
                 env=ShardingEnv.from_process_group(pg),
                 device=ctx.device,
                 sharders=[sharder],
+                init_data_parallel=False,
+                data_parallel_wrapper=(
+                    _FsdpThenDdpWrapper(
+                        fsdp1_children,
+                        _fsdp1_orig_params if fsdp1_use_orig_params else _fsdp1,
+                    )
+                    if fsdp1_children
+                    else None
+                ),
             )
+            # Copy before data parallelism wraps the model: an FSDP's state dict
+            # does not write back to its parameters.
             copy_state_dict(sharded_model.state_dict(), model.state_dict())
+            sharded_model.init_data_parallel()
             optimizer = optim.Adam(
                 dict(
                     in_backward_optimizer_filter(sharded_model.named_parameters())
@@ -2316,6 +2334,9 @@ def async_optimizer_parity_test_runner(
             )
 
         assert len(_runner_of(async_pipeline)._ddp_modules) > 0
+        assert _runner_of(async_pipeline)._has_automatic_finalization == bool(
+            fsdp1_children
+        )
         async_params = dict(async_pipeline._model.named_parameters())
         for name, param in sync_pipeline._model.named_parameters():
             torch.testing.assert_close(async_params[name], param)
@@ -2397,6 +2418,25 @@ class TrainPipelineGPUTest(MultiProcessTestBase):
             weighted_tables=self.weighted_tables,
             data=self._generate_data(num_batches=10, batch_size=32),
         )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 2,
+        "Not enough GPUs, this test requires at least two GPUs",
+    )
+    def test_async_optimizer_fsdp1_matches_sync_two_ranks(self) -> None:
+        # With two ranks, FSDP1 actually reduce-scatters the dense arch's
+        # gradients and reshards its params.
+        for use_orig_params in [False, True]:
+            with self.subTest(use_orig_params=use_orig_params):
+                self._run_multi_process_test(
+                    callable=async_optimizer_parity_test_runner,
+                    world_size=2,
+                    tables=self.tables,
+                    weighted_tables=self.weighted_tables,
+                    data=self._generate_data(num_batches=10, batch_size=32),
+                    fsdp1_children=["dense"],
+                    fsdp1_use_orig_params=use_orig_params,
+                )
 
 
 def fp_ebc_jk_disabled_pipelined_test_runner(
@@ -5533,6 +5573,21 @@ def _allocator_stream(tensor: torch.Tensor) -> int:
     raise AssertionError(f"No allocator segment holds address {ptr:#x}")
 
 
+def _fsdp1(module: nn.Module) -> nn.Module:
+    return FSDP(module, use_orig_params=False)
+
+
+def _fsdp1_orig_params(module: nn.Module) -> nn.Module:
+    return FSDP(module, use_orig_params=True)
+
+
+def _nested_fsdp1(module: nn.Module) -> nn.Module:
+    # Each nn.Linear becomes its own FSDP unit inside the outer one.
+    return FSDP(
+        module, auto_wrap_policy=ModuleWrapPolicy({nn.Linear}), use_orig_params=False
+    )
+
+
 @unittest.skipIf(
     not torch.cuda.is_available(),
     "Not enough GPUs, this test requires at least one GPU",
@@ -5549,14 +5604,32 @@ class TrainPipelineAsyncOptimizerTest(TrainPipelineSparseDistTestBase):
             EmbeddingComputeKernel.FUSED.value,
         )
         assert isinstance(optimizer, CombinedOptimizer)
-        pipeline = TrainPipelineSparseDist(
+        pipeline = self._async_pipeline(
+            model, optimizer_class([*optimizer.optimizers]), **pipeline_kwargs
+        )
+        return model, pipeline
+
+    def _async_pipeline(
+        self, model: nn.Module, optimizer: optim.Optimizer, **pipeline_kwargs: Any
+    ) -> TrainPipelineSparseDist:
+        return TrainPipelineSparseDist(
             model=model,
-            optimizer=optimizer_class([*optimizer.optimizers]),
+            optimizer=optimizer,
             device=self.device,
             enable_async_optimizer_step=True,
             **pipeline_kwargs,
         )
-        return model, pipeline
+
+    def _progress_once(self, pipeline: TrainPipelineSparseDist) -> None:
+        pipeline.progress(iter(self._generate_data(num_batches=2, batch_size=32)))
+
+    def _assert_no_ddp_enabled(
+        self, pipeline: TrainPipelineSparseDist, *models: nn.Module
+    ) -> None:
+        self.assertEqual(_runner_of(pipeline)._ddp_modules, [])
+        for model in models:
+            for ddp in find_ddp_modules(model):
+                self.assertFalse(ddp.require_manual_backward_finalization)
 
     def _train_twice_then_eval(
         self, grad_enabled: bool
@@ -5629,16 +5702,9 @@ class TrainPipelineAsyncOptimizerTest(TrainPipelineSparseDistTestBase):
         pipeline._optimizer.register_step_pre_hook(lambda *_: None)
 
         with self.assertRaisesRegex(ValueError, "step hooks"):
-            pipeline.progress(iter(self._generate_data(num_batches=2, batch_size=32)))
+            self._progress_once(pipeline)
 
-        self._assert_no_ddp_enabled(model, pipeline)
-
-    def _assert_no_ddp_enabled(
-        self, model: nn.Module, pipeline: TrainPipelineSparseDist
-    ) -> None:
-        self.assertEqual(_runner_of(pipeline)._ddp_modules, [])
-        for ddp in find_ddp_modules(model):
-            self.assertFalse(ddp.require_manual_backward_finalization)
+        self._assert_no_ddp_enabled(pipeline, model)
 
     def _no_ddp_pipeline(self, with_hook: bool) -> TrainPipelineSparseDist:
         # Skips init_data_parallel(), so no DDP reduces the dense params, like a
@@ -5650,24 +5716,19 @@ class TrainPipelineAsyncOptimizerTest(TrainPipelineSparseDistTestBase):
         )
         if with_hook:
             optimizer.register_step_pre_hook(lambda *_: None)
-        return TrainPipelineSparseDist(
-            model=model,
-            optimizer=optimizer,
-            device=self.device,
-            enable_async_optimizer_step=True,
-        )
+        return self._async_pipeline(model, optimizer)
 
     def test_step_hooks_without_ddp_raise(self) -> None:
         pipeline = self._no_ddp_pipeline(with_hook=True)
 
         with self.assertRaisesRegex(ValueError, "step hooks"):
-            pipeline.progress(iter(self._generate_data(num_batches=2, batch_size=32)))
+            self._progress_once(pipeline)
 
     def test_dense_params_without_ddp_raise(self) -> None:
         pipeline = self._no_ddp_pipeline(with_hook=False)
 
         with self.assertRaisesRegex(ValueError, "not reduced by a DDP"):
-            pipeline.progress(iter(self._generate_data(num_batches=2, batch_size=32)))
+            self._progress_once(pipeline)
 
     def test_only_fused_optimizer_runs_async(self) -> None:
         # The side stream finalizes DDP and steps only the fused optimizer, whose
@@ -5768,17 +5829,14 @@ class TrainPipelineAsyncOptimizerTest(TrainPipelineSparseDistTestBase):
             ShardingType.TABLE_WISE.value,
             EmbeddingComputeKernel.FUSED.value,
         )
-        pipeline = TrainPipelineSparseDist(
-            model=model,
-            optimizer=_add_param_outside_ddp(cast(CombinedOptimizer, optimizer)),
-            device=self.device,
-            enable_async_optimizer_step=True,
+        pipeline = self._async_pipeline(
+            model, _add_param_outside_ddp(cast(CombinedOptimizer, optimizer))
         )
 
         with self.assertRaisesRegex(ValueError, "outside is not reduced by a DDP"):
-            pipeline.progress(iter(self._generate_data(num_batches=2, batch_size=32)))
+            self._progress_once(pipeline)
 
-        self._assert_no_ddp_enabled(model, pipeline)
+        self._assert_no_ddp_enabled(pipeline, model)
 
     def test_eval_mode_model_is_not_enabled(self) -> None:
         model, pipeline = self._setup_async_pipeline()
@@ -5901,13 +5959,10 @@ class TrainPipelineAsyncOptimizerTest(TrainPipelineSparseDistTestBase):
         with self.assertRaisesRegex(ValueError, "not reduced by a DDP"):
             pipeline.attach(new_model)
 
-        for ddp in find_ddp_modules(old_model):
-            self.assertFalse(ddp.require_manual_backward_finalization)
-        self._assert_no_ddp_enabled(new_model, pipeline)
+        self._assert_no_ddp_enabled(pipeline, old_model, new_model)
 
     def test_ddp_refusing_manual_finalization_leaves_none_enabled(self) -> None:
         model, pipeline = self._setup_async_pipeline()
-        ddp_modules = find_ddp_modules(model)
         refusing_ddp = DistributedDataParallel(
             nn.Linear(2, 2, device=self.device), process_group=self.pg
         )
@@ -5917,11 +5972,82 @@ class TrainPipelineAsyncOptimizerTest(TrainPipelineSparseDistTestBase):
         model.module.add_module("refusing_ddp", refusing_ddp)
 
         with self.assertRaisesRegex(RuntimeError, "DDP refused"):
-            pipeline.progress(iter(self._generate_data(num_batches=2, batch_size=32)))
+            self._progress_once(pipeline)
 
-        for ddp in ddp_modules:
-            self.assertFalse(ddp.require_manual_backward_finalization)
+        self._assert_no_ddp_enabled(pipeline, model)
+
+    def _run_fsdp1_parity(
+        self, wrapper: _FsdpThenDdpWrapper, num_batches: int = 10
+    ) -> TrainPipelineSparseDist:
+        _, async_pipeline = self._run_async_optimizer_parity(
+            TrainPipelineSparseDist,
+            ShardingType.TABLE_WISE.value,
+            EmbeddingComputeKernel.FUSED.value,
+            num_batches=num_batches,
+            data_parallel_wrapper=wrapper,
+        )
+        self.assertTrue(_runner_of(async_pipeline)._has_automatic_finalization)
+        return async_pipeline
+
+    def test_fsdp1_matches_sync(self) -> None:
+        pipeline = self._run_fsdp1_parity(_FsdpThenDdpWrapper(["dense"], _fsdp1))
+        self.assertGreater(len(_runner_of(pipeline)._ddp_modules), 0)
+
+    def test_nested_fsdp1_matches_sync(self) -> None:
+        pipeline = self._run_fsdp1_parity(_FsdpThenDdpWrapper(["over"], _nested_fsdp1))
+        self.assertGreater(len(_runner_of(pipeline)._ddp_modules), 0)
+
+    def test_fsdp1_without_ddp_enables(self) -> None:
+        pipeline = self._run_fsdp1_parity(
+            _FsdpThenDdpWrapper(["dense", "over"], _fsdp1, ddp=False)
+        )
         self.assertEqual(_runner_of(pipeline)._ddp_modules, [])
+
+    def test_fsdp1_steps_on_main_stream(self) -> None:
+        for name, wrapper in [
+            ("fsdp1", _FsdpThenDdpWrapper(["dense"], _fsdp1)),
+            ("ddp", None),
+        ]:
+            with self.subTest(name):
+                with patch.object(
+                    _AsyncOptimizerRunner,
+                    "_side_stream_step",
+                    autospec=True,
+                    side_effect=_AsyncOptimizerRunner._side_stream_step,
+                ) as async_optimizer_step:
+                    self._run_async_optimizer_parity(
+                        TrainPipelineSparseDist,
+                        ShardingType.TABLE_WISE.value,
+                        EmbeddingComputeKernel.FUSED.value,
+                        num_batches=3,
+                        data_parallel_wrapper=wrapper,
+                    )
+
+                # The first of the three steps runs on the main stream either way.
+                self.assertEqual(async_optimizer_step.call_count, 0 if wrapper else 2)
+
+    def test_detach_clears_automatic_finalization_and_attach_reenables(self) -> None:
+        model, optimizer = self._init_data_parallel_and_optimizer(
+            self._shard_model(
+                self._setup_model(),
+                ShardingType.TABLE_WISE.value,
+                EmbeddingComputeKernel.FUSED.value,
+                _FsdpThenDdpWrapper(["dense"], _fsdp1),
+            )
+        )
+        pipeline = self._async_pipeline(model, optimizer)
+        data_iter = iter(self._generate_data(num_batches=4, batch_size=32))
+        pipeline.progress(data_iter)
+        self.assertTrue(_runner_of(pipeline)._has_automatic_finalization)
+
+        pipeline.detach()
+
+        self.assertFalse(_runner_of(pipeline).enabled)
+        self.assertFalse(_runner_of(pipeline)._has_automatic_finalization)
+        pipeline.attach(model)
+        self.assertTrue(_runner_of(pipeline).enabled)
+        self.assertTrue(_runner_of(pipeline)._has_automatic_finalization)
+        pipeline.progress(data_iter)
 
 
 class TrainPipelineAsyncOptimizerEnableTest(unittest.TestCase):
