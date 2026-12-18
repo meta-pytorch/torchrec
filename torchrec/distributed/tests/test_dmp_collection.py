@@ -617,6 +617,14 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
         dmp._restore_stashed_sync_tensors.assert_not_called()
         dmp._allreduce_tensors.assert_not_called()
 
+    def test_gradient_sync_rejects_conventional_weight_state_sync(self) -> None:
+        dmp = self._dmp_shell(MockModule())
+        dmp._replica_gradient_sync_enabled = True
+        dmp._ctxs = []
+
+        with self.assertRaisesRegex(RuntimeError, "cannot run"):
+            dmp.sync()
+
     def test_sync_keeps_default_allreduce_for_non_triton_module(self) -> None:
         dmp = self._dmp_shell(MockModule())
         dmp._custom_all_reduce = None
@@ -1194,6 +1202,7 @@ class TestDMPCollectionSyncExclusion(unittest.TestCase):
 
         stub = MagicMock()
         stub._ctxs = ctxs
+        stub._replica_gradient_sync_enabled = False
         synced: "list[DMPCollectionContext]" = []
         stub._sync = lambda ctx, include_optimizer_state=True: synced.append(ctx)
         stub._sync_mcc_modules = MagicMock()

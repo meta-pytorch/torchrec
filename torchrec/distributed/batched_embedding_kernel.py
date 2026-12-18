@@ -2314,10 +2314,14 @@ class EmbeddingFusedOptimizer(FusedOptimizer):
         super().__init__(params, state, [param_group])
 
     def zero_grad(self, set_to_none: bool = False) -> None:
+        if self._emb_module.optimizer == OptimType.NONE:
+            return
         # pyrefly: ignore [bad-index]
         self._emb_module.set_learning_rate(self.param_groups[0]["lr"])
 
     def step(self, closure: Any = None) -> None:
+        if self._emb_module.optimizer == OptimType.NONE:
+            return
         # pyrefly: ignore [bad-index]
         self._emb_module.set_learning_rate(self.param_groups[0]["lr"])
 
