@@ -88,6 +88,7 @@ except Exception:
 
 from torchrec.distributed.attributed_logging import attributed_logger
 from torchrec.distributed.model_parallel import DistributedModelParallel, ShardedModule
+from torchrec.distributed.train_pipeline.async_optimizer import _AsyncOptimizerRunner
 from torchrec.distributed.train_pipeline.backward_injection import (
     BackwardHookWork,
     InjectionSite,
@@ -768,6 +769,14 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             every consumer of batch tensors to be ordered before the default or
             data_dist stream, and the batch copy to run on the thread that frees
             batches. Ignored when ``enable_inplace_copy_batch`` is set.
+        enable_async_optimizer_step (bool): run DDP gradient finalization
+            and the whole optimizer step on a side stream so they overlap the rest
+            of backward. Fused optimizers already updated their weights in
+            backward, so their ``step()`` does no device work. Every other param
+            the optimizer steps must be reduced by a DDP, because the side stream
+            does not wait for the main stream. Falls back to the regular optimizer
+            step on devices without streams, if the model has no DDP or is in eval
+            mode, or if ``_async_optimizer_unsupported_reason`` gives a reason.
     """
 
     @property
@@ -776,6 +785,9 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
 
     # The PipelinedForward class that is used in _rewrite_model
     _pipelined_forward_type = PipelinedForward
+    # A class default, for callers that build a pipeline with __new__ alone,
+    # skipping __init__, to call _optimizer_step().
+    _async_runner: Optional[_AsyncOptimizerRunner] = None
 
     @_torchrec_method_logger()
     def __init__(
@@ -797,6 +809,7 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         async_inplace_copy: bool = False,
         async_next_batch: bool = False,
         skip_batch_record_stream: bool = False,
+        enable_async_optimizer_step: bool = False,
     ) -> None:
         self._model = model
         self._optimizer = optimizer
@@ -810,6 +823,13 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             and not enable_inplace_copy_batch
             and device.type in ["cuda", "mtia"]
         )
+        has_device_streams = device.type in ["cuda", "mtia"]
+        async_optimizer = enable_async_optimizer_step and has_device_streams
+        if enable_async_optimizer_step and not has_device_streams:
+            logger.warning(
+                f"enable_async_optimizer_step: no device streams on {device.type}, "
+                "using the regular optimizer step"
+            )
         self._free_features_storage_early = free_features_storage_early
         self._batch_count = 0
         self._inplace_copy_batch_size_logged = False
@@ -822,7 +842,8 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             f"async_inplace_copy: {async_inplace_copy} "
             f"async_next_batch: {async_next_batch} "
             f"free_features_storage_early: {free_features_storage_early} "
-            f"skip_batch_record_stream: {self._skip_batch_record_stream}"
+            f"skip_batch_record_stream: {self._skip_batch_record_stream} "
+            f"enable_async_optimizer_step: {async_optimizer}"
         )
 
         if device.type == "cuda":
@@ -848,6 +869,10 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             (torch.get_device_module(device).Stream(priority=-1))
             if device.type in ["cuda", "mtia"]
             else None
+        )
+
+        self._async_runner: Optional[_AsyncOptimizerRunner] = (
+            _AsyncOptimizerRunner(optimizer, device) if async_optimizer else None
         )
 
         self._original_forwards: List[Callable[..., Any]] = []
@@ -933,8 +958,13 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         needs to be called.
         Inflight batches are kept so pipeline.progress(data_iter) can be resumed normally.
 
+        With ``enable_async_optimizer_step``, raises if called between a forward with grad enabled
+        and its backward, because DDP cannot leave manual finalization then. The
+        pipeline stays attached.
+
         Returns the original model.
         """
+        self._disable_async_optimizer_step()
         if self._pipelined_modules:
             _pipeline_detach_model(
                 model=self._model,
@@ -955,6 +985,9 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         when user want to switch the train pipeline. for more please see:
         https://github.com/meta-pytorch/torchrec/pull/2076
         """
+        # Without a detach(), the previous model's DDPs are still enabled; the model
+        # rewrite below re-enables the model being attached.
+        self._disable_async_optimizer_step()
         if model:
             self._model = model
 
@@ -1203,6 +1236,9 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
 
     @attributed_logger("optimizer", owner=lambda self: self._get_optimizer_context())
     def _optimizer_step(self) -> None:
+        if self._async_runner is not None and self._async_runner.enabled:
+            self._async_runner.step(self.contexts[0].index)
+            return
         self._optimizer.step()
 
     def _create_context(self) -> TrainPipelineContext:
@@ -1247,6 +1283,21 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         self._original_kjt_dist_forwards = _override_input_dist_forwards(
             self._pipelined_modules
         )
+        self._enable_async_optimizer_step()
+
+    def _enable_async_optimizer_step(self) -> None:
+        """
+        Enables ``enable_async_optimizer_step`` for the current model (see
+        `_AsyncOptimizerRunner.enable`). Runs after each model rewrite, so
+        ``attach()`` re-enables it.
+        """
+        if self._async_runner is not None:
+            self._async_runner.enable(self._model)
+
+    def _disable_async_optimizer_step(self) -> None:
+        """Returns the model to automatic gradient finalization."""
+        if self._async_runner is not None:
+            self._async_runner.disable()
 
     def reset(self) -> None:
         self.contexts.clear()
