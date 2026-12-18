@@ -779,9 +779,12 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             of backward. Fused optimizers already updated their weights in
             backward, so their ``step()`` does no device work. Every other param
             the optimizer steps must be reduced by a DDP, because the side stream
-            does not wait for the main stream. Falls back to the regular optimizer
-            step on devices without streams, if the model has no DDP or is in eval
-            mode, or if ``_async_optimizer_unsupported_reason`` gives a reason. The first
+            does not wait for the main stream. Raises ``ValueError`` when the
+            optimizer can't step on the side stream: when
+            ``_async_optimizer_unsupported_reason`` gives a reason (for example
+            step hooks, or a param no DDP reduces) when the pipeline enables it, or when
+            step hooks are added later. Falls back to the regular optimizer step
+            on devices without streams, or for a model in eval mode. The first
             ``async_optimizer_warmup_steps`` steps run on the main stream
             instead, so optimizer state they create lazily (e.g.
             ``torch.optim.Adam``'s) lands in the main stream's memory pool rather
@@ -1940,7 +1943,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         enable_async_optimizer_step (bool): see `TrainPipelineSparseDist`. With
             DATA_PARALLEL tables, use ``defer_dp_lookup=True`` so their lookups
             run in the forward, after the optimizer step; without it, the
-            pipeline uses the regular optimizer step. It also does when
+            pipeline raises ``ValueError``. It also does when
             a pipelined module is not exactly a ``ShardedEmbeddingBagCollection``
             or ``ShardedEmbeddingCollection`` (feature-processed embedding modules
             and embedding towers, for example, read weights the step updates in
@@ -2048,11 +2051,11 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
 
     def _enable_async_optimizer_step(self) -> None:
         """
-        Falls back to the regular optimizer step when the model has DATA_PARALLEL
-        tables and ``defer_dp_lookup`` is off. Their weights are updated by the
-        optimizer step, and a lookup issued outside the forward is not ordered
-        after the side stream. Also falls back when lookups do not run on the
-        main stream after the step and a pipelined module is not exactly a
+        Raises ``ValueError`` when the model has DATA_PARALLEL tables and
+        ``defer_dp_lookup`` is off. Their weights are updated by the optimizer
+        step, and a lookup issued outside the forward is not ordered after the
+        side stream. Also raises when lookups do not run on the main stream after
+        the step and a pipelined module is not exactly a
         ``ShardedEmbeddingBagCollection`` or ``ShardedEmbeddingCollection``.
         Other modules may read weights the step updates in their lookups
         (feature-processed embedding modules read their feature processor
@@ -2069,11 +2072,13 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         if not self._defer_dp_lookup and any(
             find_ddp_modules(module) for module in self._pipelined_modules
         ):
-            logger.warning(
-                "enable_async_optimizer_step: DATA_PARALLEL tables need defer_dp_lookup=True. "
-                "Using the regular optimizer step."
+            raise ValueError(
+                "enable_async_optimizer_step: DATA_PARALLEL tables need defer_dp_lookup=True, "
+                "because their lookups otherwise start on another stream before "
+                "the side-stream optimizer step updates them. Set "
+                "defer_dp_lookup=True, or turn off enable_async_optimizer_step to use the "
+                "regular optimizer step."
             )
-            return
         # Lookups of plain sharded embedding collections read only embedding
         # tables: fused tables are updated in backward, and DATA_PARALLEL lookups
         # move into the forward with defer_dp_lookup. A subclass may override the
@@ -2094,15 +2099,15 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             }
         )
         if unverified_modules and not lookups_after_step:
-            logger.warning(
+            raise ValueError(
                 f"enable_async_optimizer_step: {', '.join(unverified_modules)} lookups "
                 "may read weights the optimizer step updates (only "
                 "ShardedEmbeddingBagCollection and ShardedEmbeddingCollection "
                 'lookups are known not to), so they need emb_lookup_stream="current" '
-                "without embedding_lookup_before_optimizer. Using the regular "
-                "optimizer step."
+                "without embedding_lookup_before_optimizer to run after the "
+                "side-stream step. Change the lookup placement, or turn off "
+                "enable_async_optimizer_step to use the regular optimizer step."
             )
-            return
         super()._enable_async_optimizer_step()
 
     def fill_pipeline(self, dataloader_iter: Iterator[In]) -> None:

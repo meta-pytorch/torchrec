@@ -102,12 +102,13 @@ class _EmbeddingBagCollectionSubclass(ShardedEmbeddingBagCollection):
 class AsyncOptimizerLookupGuardTest(unittest.TestCase):
     """Only lookups known to read nothing the step updates may run before it."""
 
-    def _enables(
+    def _enable(
         self,
         module_type: type,
         emb_lookup_on_current_stream: bool,
         phase: EmbeddingLookupPhase,
-    ) -> bool:
+    ) -> MagicMock:
+        """Enables the pipeline and returns the mock of the base class's enabling."""
         pipeline = TrainPipelineFusedSparseDist.__new__(TrainPipelineFusedSparseDist)
         pipeline._async_runner = MagicMock()
         pipeline._model = MagicMock(training=True)
@@ -119,9 +120,9 @@ class AsyncOptimizerLookupGuardTest(unittest.TestCase):
             TrainPipelineSparseDist, "_enable_async_optimizer_step"
         ) as base_enable:
             pipeline._enable_async_optimizer_step()
-        return base_enable.called
+        return base_enable
 
-    def test_lookups_before_the_step_fall_back(self) -> None:
+    def test_lookups_before_the_step_raise(self) -> None:
         for module_type in [
             ShardedFeatureProcessedEmbeddingBagCollection,
             ShardedEmbeddingTower,
@@ -133,7 +134,8 @@ class AsyncOptimizerLookupGuardTest(unittest.TestCase):
                 (True, EmbeddingLookupPhase.BEFORE_OPTIMIZER),
             ]:
                 with self.subTest(module=module_type.__name__, current=current):
-                    self.assertFalse(self._enables(module_type, current, phase))
+                    with self.assertRaisesRegex(ValueError, "emb_lookup_stream"):
+                        self._enable(module_type, current, phase)
 
     def test_plain_embedding_collections_look_up_before_the_step(self) -> None:
         for module_type in [ShardedEmbeddingBagCollection, ShardedEmbeddingCollection]:
@@ -142,7 +144,7 @@ class AsyncOptimizerLookupGuardTest(unittest.TestCase):
                 (True, EmbeddingLookupPhase.BEFORE_OPTIMIZER),
             ]:
                 with self.subTest(module=module_type.__name__, current=current):
-                    self.assertTrue(self._enables(module_type, current, phase))
+                    self._enable(module_type, current, phase).assert_called_once_with()
 
     def test_lookups_on_the_main_stream_after_the_step_enable(self) -> None:
         for phase in [
@@ -150,11 +152,9 @@ class AsyncOptimizerLookupGuardTest(unittest.TestCase):
             EmbeddingLookupPhase.AFTER_DATA_DIST,
         ]:
             with self.subTest(phase=phase):
-                self.assertTrue(
-                    self._enables(
-                        ShardedFeatureProcessedEmbeddingBagCollection, True, phase
-                    )
-                )
+                self._enable(
+                    ShardedFeatureProcessedEmbeddingBagCollection, True, phase
+                ).assert_called_once_with()
 
     def test_eval_mode_model_skips_the_checks(self) -> None:
         # The runner enables nothing for a model in eval mode, so no lookup can
@@ -293,13 +293,13 @@ class TrainPipelineFusedSparseDistTest(TrainPipelineSparseDistTestBase):
         not torch.cuda.is_available(),
         "Not enough GPUs, this test requires at least one GPU",
     )
-    def test_async_optimizer_falls_back_without_defer_dp_lookup(self) -> None:
-        self._run_async_optimizer_parity(
-            TrainPipelineFusedSparseDist,
-            ShardingType.DATA_PARALLEL.value,
-            EmbeddingComputeKernel.DENSE.value,
-            expect_async=False,
-        )
+    def test_async_optimizer_without_defer_dp_lookup_raises(self) -> None:
+        with self.assertRaisesRegex(ValueError, "defer_dp_lookup=True"):
+            self._run_async_optimizer_parity(
+                TrainPipelineFusedSparseDist,
+                ShardingType.DATA_PARALLEL.value,
+                EmbeddingComputeKernel.DENSE.value,
+            )
 
     def _create_dp_sharded_ec(self) -> ShardedEmbeddingCollection:
         module = EmbeddingCollection(

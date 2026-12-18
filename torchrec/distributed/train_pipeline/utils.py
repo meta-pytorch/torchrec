@@ -258,7 +258,8 @@ def _async_optimizer_unsupported_reason(
     ran in backward, and their ``step()`` only sets a CPU learning rate.
     ``CombinedOptimizer`` children and the optimizer inside an ``OptimizerWrapper``
     are checked recursively. Step hooks, global or on any optimizer in the tree,
-    are refused, since they may touch tensors the side stream does not wait for.
+    are refused, since they may touch tensors the side stream does not wait for. An optimizer
+    with only fused children is supported: its side-stream step does no device work.
     Any optimizer in the tree can also refuse through its own
     ``async_optimizer_unsupported_reason()`` method, which returns a reason or
     ``None``.
@@ -275,14 +276,9 @@ def _async_optimizer_unsupported_reason(
         check = getattr(opt, "async_optimizer_unsupported_reason", None)
         if callable(check) and (reason := check()) is not None:
             return str(reason)
-    named_params = [
-        (name, param)
-        for name, param in _params_stepped_from_grads(optimizer)
-        if param.requires_grad
-    ]
-    if not named_params:
-        return "there is nothing to step outside fused optimizers"
-    for name, param in named_params:
+    for name, param in _params_stepped_from_grads(optimizer):
+        if not param.requires_grad:
+            continue
         # A per-table view of a batched embedding weight gets its .grad from that
         # weight, which is what DDP reduces.
         grad_source = (

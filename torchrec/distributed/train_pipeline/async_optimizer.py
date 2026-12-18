@@ -57,11 +57,13 @@ class _AsyncOptimizerRunner:
 
     def enable(self, model: torch.nn.Module) -> None:
         """
-        Checks that the optimizer can step on the side stream and makes every DDP
-        in the model wait for an explicit ``finalize_backward()``, which
-        ``step()`` issues on the side stream. Checks again after falling back.
-        Enables nothing for a model in eval mode, so an eval pipeline leaves DDPs it
-        shares with a training pipeline alone.
+        Checks that the optimizer can step on the side stream, raising
+        ``ValueError`` if it can't, and makes every DDP in the model wait for an
+        explicit ``finalize_backward()``, which ``step()`` issues on the side
+        stream. With no DDP and only fused optimizers, nothing is enabled and the
+        regular step runs, which does the same work. Enables nothing for a model in
+        eval mode, so an eval pipeline leaves DDPs it shares with a training
+        pipeline alone.
         """
         if self.enabled:
             return
@@ -74,20 +76,16 @@ class _AsyncOptimizerRunner:
             return
 
         ddp_modules = find_ddp_modules(model)
-        if not ddp_modules:
-            logger.warning(
-                "enable_async_optimizer_step: no DDP found, using the regular optimizer step"
-            )
-            return
-
-        # Check before enabling any DDP, so falling back leaves DDP in automatic mode.
+        # Check before enabling any DDP, so raising leaves DDP in automatic mode.
         reason = _async_optimizer_unsupported_reason(
             self._optimizer, _ddp_managed_param_ids(ddp_modules)
         )
         if reason is not None:
-            logger.warning(
-                f"enable_async_optimizer_step: {reason}. Using the regular optimizer step."
+            raise ValueError(
+                f"enable_async_optimizer_step: {reason}. Turn off enable_async_optimizer_step to use the "
+                "regular optimizer step."
             )
+        if not ddp_modules:
             return
         for ddp in ddp_modules:
             try:
@@ -122,24 +120,25 @@ class _AsyncOptimizerRunner:
 
     def step(self, index: Optional[int]) -> None:
         """Finalizes the enabled DDPs' gradients and steps the optimizer."""
-        # Step hooks added after the runner was enabled were never checked, so a step
-        # that has them runs on the main stream. When some gradients are finished
-        # on the main stream, a side-stream step would wait for the main stream,
-        # and the main stream for it right after, so it would overlap nothing.
-        if (
-            self._warmup_steps_left == 0
-            and not _has_step_hooks(self._optimizer)
-            and not self._gradients_finish_on_caller_stream()
-        ):
-            self._side_stream_step(index)
-        else:
-            # On the main stream, optimizer state that step() creates lazily
-            # is allocated from the main stream's memory pool.
+        # The runner refused step hooks when it was enabled; refuse ones added since.
+        if _has_step_hooks(self._optimizer):
+            raise ValueError(
+                "enable_async_optimizer_step: step hooks were added to the optimizer after "
+                "the pipeline was enabled, and they may touch tensors the side stream "
+                "does not wait for. Remove them, or turn off enable_async_optimizer_step to "
+                "use the regular optimizer step."
+            )
+        # On the main stream, optimizer state that step() creates lazily is
+        # allocated from the main stream's memory pool. When some gradients are
+        # finished on the main stream, a side-stream step would wait for the main
+        # stream, and the main stream for it right after, so it would overlap
+        # nothing.
+        if self._warmup_steps_left > 0 or self._gradients_finish_on_caller_stream():
             self._finalize_backward_and_step(f"main-stream optimizer {index}")
-            # Every main-stream step counts, including forced ones, so the first
-            # N steps always run on the main stream.
             if self._warmup_steps_left > 0:
                 self._warmup_steps_left -= 1
+        else:
+            self._side_stream_step(index)
 
     def _gradients_finish_on_caller_stream(self) -> bool:
         """
