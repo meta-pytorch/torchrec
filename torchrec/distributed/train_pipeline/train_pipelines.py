@@ -781,7 +781,16 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             the optimizer steps must be reduced by a DDP, because the side stream
             does not wait for the main stream. Falls back to the regular optimizer
             step on devices without streams, if the model has no DDP or is in eval
-            mode, or if ``_async_optimizer_unsupported_reason`` gives a reason.
+            mode, or if ``_async_optimizer_unsupported_reason`` gives a reason. The first
+            ``async_optimizer_warmup_steps`` steps run on the main stream
+            instead, so optimizer state they create lazily (e.g.
+            ``torch.optim.Adam``'s) lands in the main stream's memory pool rather
+            than the side stream's.
+        async_optimizer_warmup_steps (int): with ``enable_async_optimizer_step``, how
+            many optimizer steps run on the main stream before the rest move to
+            the side stream. The default of 1 covers optimizers that create their
+            state in their first step. Raise it for an optimizer that creates
+            state in a later step; 0 runs every step on the side stream.
     """
 
     @property
@@ -815,7 +824,13 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         async_next_batch: bool = False,
         skip_batch_record_stream: bool = False,
         enable_async_optimizer_step: bool = False,
+        async_optimizer_warmup_steps: int = 1,
     ) -> None:
+        if async_optimizer_warmup_steps < 0:
+            raise ValueError(
+                "async_optimizer_warmup_steps must be >= 0, got "
+                f"{async_optimizer_warmup_steps}"
+            )
         self._model = model
         self._optimizer = optimizer
         self._device = device
@@ -848,7 +863,9 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
             f"async_next_batch: {async_next_batch} "
             f"free_features_storage_early: {free_features_storage_early} "
             f"skip_batch_record_stream: {self._skip_batch_record_stream} "
-            f"enable_async_optimizer_step: {async_optimizer}"
+            f"enable_async_optimizer_step: {async_optimizer} "
+            "async_optimizer_warmup_steps: "
+            f"{async_optimizer_warmup_steps}"
         )
 
         if device.type == "cuda":
@@ -877,7 +894,9 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         )
 
         self._async_runner: Optional[_AsyncOptimizerRunner] = (
-            _AsyncOptimizerRunner(optimizer, device) if async_optimizer else None
+            _AsyncOptimizerRunner(optimizer, device, async_optimizer_warmup_steps)
+            if async_optimizer
+            else None
         )
 
         self._original_forwards: List[Callable[..., Any]] = []
@@ -1928,6 +1947,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             their lookups), unless ``emb_lookup_stream="current"`` and
             ``embedding_lookup_before_optimizer`` is off, so lookups run on the
             main stream after the step.
+        async_optimizer_warmup_steps (int): see `TrainPipelineSparseDist`.
     """
 
     # The PipelinedForward class that is used in _rewrite_model
@@ -1960,6 +1980,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
         defer_dp_lookup: bool = False,
         defer_pipeline_stream_fences: bool = False,
         enable_async_optimizer_step: bool = False,
+        async_optimizer_warmup_steps: int = 1,
     ) -> None:
         super().__init__(
             model=model,
@@ -1975,6 +1996,7 @@ class TrainPipelineFusedSparseDist(TrainPipelineSparseDist[In, Out]):
             free_features_storage_early=free_features_storage_early,
             clear_data_dist_inputs=clear_data_dist_inputs,
             enable_async_optimizer_step=enable_async_optimizer_step,
+            async_optimizer_warmup_steps=async_optimizer_warmup_steps,
         )
 
         self._embedding_lookup_phase = _resolve_embedding_lookup_phase(

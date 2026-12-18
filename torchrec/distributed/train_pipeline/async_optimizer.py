@@ -16,6 +16,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torchrec.distributed.train_pipeline.utils import (
     _async_optimizer_unsupported_reason,
     _ddp_managed_param_ids,
+    _has_step_hooks,
     find_ddp_modules,
 )
 
@@ -31,9 +32,15 @@ class _AsyncOptimizerRunner:
     Args:
         optimizer (torch.optim.Optimizer): the pipeline's optimizer.
         device (torch.device): a device with streams.
+        warmup_steps (int): how many steps run on the main stream first.
     """
 
-    def __init__(self, optimizer: torch.optim.Optimizer, device: torch.device) -> None:
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        device: torch.device,
+        warmup_steps: int,
+    ) -> None:
         self._optimizer = optimizer
         self._device = device
         self._optimizer_stream: torch.Stream = torch.get_device_module(device).Stream(
@@ -46,6 +53,7 @@ class _AsyncOptimizerRunner:
         # at the end of backward on the main stream: the DDPs a disable that
         # stopped partway returned to automatic finalization.
         self._has_automatic_finalization: bool = False
+        self._warmup_steps_left: int = warmup_steps
 
     def enable(self, model: torch.nn.Module) -> None:
         """
@@ -114,13 +122,24 @@ class _AsyncOptimizerRunner:
 
     def step(self, index: Optional[int]) -> None:
         """Finalizes the enabled DDPs' gradients and steps the optimizer."""
-        # When some gradients are finished on the main stream, a side-stream step
-        # would wait for the main stream, and the main stream for it right after,
-        # so it would overlap nothing.
-        if self._gradients_finish_on_caller_stream():
-            self._finalize_backward_and_step(f"main-stream optimizer {index}")
-        else:
+        # Step hooks added after the runner was enabled were never checked, so a step
+        # that has them runs on the main stream. When some gradients are finished
+        # on the main stream, a side-stream step would wait for the main stream,
+        # and the main stream for it right after, so it would overlap nothing.
+        if (
+            self._warmup_steps_left == 0
+            and not _has_step_hooks(self._optimizer)
+            and not self._gradients_finish_on_caller_stream()
+        ):
             self._side_stream_step(index)
+        else:
+            # On the main stream, optimizer state that step() creates lazily
+            # is allocated from the main stream's memory pool.
+            self._finalize_backward_and_step(f"main-stream optimizer {index}")
+            # Every main-stream step counts, including forced ones, so the first
+            # N steps always run on the main stream.
+            if self._warmup_steps_left > 0:
+                self._warmup_steps_left -= 1
 
     def _gradients_finish_on_caller_stream(self) -> bool:
         """
