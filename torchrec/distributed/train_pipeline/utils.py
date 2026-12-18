@@ -30,10 +30,12 @@ from typing import (
     Tuple,
     Type,
     TypeGuard,
+    TypeVar,
     Union,
 )
 
 import torch
+from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim.optimizer import (
     _global_optimizer_post_hooks,
@@ -150,17 +152,25 @@ def is_deferred_dp_supported(
     )
 
 
+_ModuleT = TypeVar("_ModuleT", bound=torch.nn.Module)
+
+
 # Keep this implementation self-contained: model re-packaging can combine current
 # train-pipeline code with an archived model_parallel module that lacks this symbol.
-def find_ddp_modules(module: torch.nn.Module) -> List[DistributedDataParallel]:
-    """Returns all DDP instances in a module tree, including hidden lookups."""
-    ddp_modules: List[DistributedDataParallel] = []
+def _find_modules_of_type(
+    module: torch.nn.Module, module_type: Type[_ModuleT]
+) -> List[_ModuleT]:
+    """
+    Returns every ``module_type`` instance in a module tree, including hidden
+    lookups.
+    """
+    found: List[_ModuleT] = []
     seen: Set[int] = set()
 
     def collect(candidate: torch.nn.Module) -> None:
-        if isinstance(candidate, DistributedDataParallel) and id(candidate) not in seen:
+        if isinstance(candidate, module_type) and id(candidate) not in seen:
             seen.add(id(candidate))
-            ddp_modules.append(candidate)
+            found.append(candidate)
 
     for submodule in get_module(module).modules():
         collect(submodule)
@@ -170,7 +180,34 @@ def find_ddp_modules(module: torch.nn.Module) -> List[DistributedDataParallel]:
         for lookup in getattr(submodule, "_lookups", ()):
             collect(lookup)
 
-    return ddp_modules
+    return found
+
+
+def find_ddp_modules(module: torch.nn.Module) -> List[DistributedDataParallel]:
+    """Returns all DDP instances in a module tree, including hidden lookups."""
+    return _find_modules_of_type(module, DistributedDataParallel)
+
+
+def _find_fsdp1_modules(module: torch.nn.Module) -> List[FullyShardedDataParallel]:
+    """Returns all FSDP1 instances in a module tree, including hidden lookups."""
+    return _find_modules_of_type(module, FullyShardedDataParallel)
+
+
+def _fsdp1_subtree_param_ids(
+    fsdp_modules: Iterable[FullyShardedDataParallel],
+) -> Set[int]:
+    """
+    Returns the ids of every param in the subtrees of ``fsdp_modules``, nested
+    FSDP units' included. Unlike ``_ddp_managed_param_ids``, it also counts params
+    FSDP ignores, which is safe only because the async optimizer step waits for
+    the main stream whenever FSDP1 is present.
+    """
+    return {
+        id(param)
+        for fsdp in fsdp_modules
+        for param in fsdp.parameters()
+        if param.requires_grad
+    }
 
 
 def _ddp_managed_param_ids(ddp_modules: Iterable[DistributedDataParallel]) -> Set[int]:
@@ -246,16 +283,18 @@ def _has_step_hooks(optimizer: torch.optim.Optimizer) -> bool:
 
 
 def _async_optimizer_unsupported_reason(
-    optimizer: object, ddp_param_ids: Set[int]
+    optimizer: object, reduced_param_ids: Set[int]
 ) -> Optional[str]:
     """
     Returns why ``optimizer`` can't step on the async optimizer's side stream,
     or ``None`` if it can.
 
-    The side stream waits only for the DDP all-reduces (through
-    ``finalize_backward()``), so every param stepped from a gradient must be in
-    ``ddp_param_ids``. ``FusedOptimizer`` children are skipped: their update already
-    ran in backward, and their ``step()`` only sets a CPU learning rate.
+    ``reduced_param_ids`` holds the params whose gradients the side stream waits
+    for: those DDP reduces (through ``finalize_backward()``) and those of FSDP1
+    modules (the side stream then waits for the main stream). Every param stepped
+    from a gradient must be in it. ``FusedOptimizer`` children are skipped: their
+    update already ran in backward, and their ``step()`` only sets a CPU learning
+    rate.
     ``CombinedOptimizer`` children and the optimizer inside an ``OptimizerWrapper``
     are checked recursively. Step hooks, global or on any optimizer in the tree,
     are refused, since they may touch tensors the side stream does not wait for. An optimizer
@@ -286,10 +325,10 @@ def _async_optimizer_unsupported_reason(
             if isinstance(param, TableBatchedEmbeddingSlice)
             else param
         )
-        if id(grad_source) not in ddp_param_ids:
+        if id(grad_source) not in reduced_param_ids:
             return (
-                f"{name} is not reduced by a DDP, so the side stream would not wait "
-                "for its gradient"
+                f"{name} is not reduced by a DDP or FSDP1, so the side stream would "
+                "not wait for its gradient"
             )
     return None
 
