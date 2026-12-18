@@ -26,8 +26,6 @@ class RowWiseAdagrad(Optimizer):
     embedding row. Since we only need to store state for an embedding row, rather than every single
     parameter, we can have drastic memory savings (factor of embedding_dim).
 
-    Note that this implementation does not currently support sparse gradients.
-
     Args:
         params (iterable): iterable of parameters to optimize or dicts defining
             parameter groups
@@ -212,11 +210,23 @@ def _single_tensor_adagrad(
         )
 
     for param, grad, state_sum, step_t in zip(params, grads, state_sums, state_steps):
-        if grad.is_sparse:
-            raise RuntimeError("RowWise adagrad cannot be used with sparse gradients")
         # update step
         step_t += 1
         step = step_t.item()
+        if grad.is_sparse:
+            # Citrine C2: sparse gradients require indexed row updates, not foreach.
+            _sparse_rowwise_adagrad(
+                param=param,
+                grad=grad,
+                state_sum=state_sum,
+                lr=lr,
+                weight_decay=weight_decay,
+                lr_decay=lr_decay,
+                eps=eps,
+                maximize=maximize,
+                step=step,
+            )
+            continue
         grad = grad if not maximize else -grad
 
         if weight_decay != 0:
@@ -229,3 +239,37 @@ def _single_tensor_adagrad(
         clr = lr / (1 + (step - 1) * lr_decay)
 
         param.addcdiv_(grad, std, value=-clr)
+
+
+def _sparse_rowwise_adagrad(
+    param: Tensor,
+    grad: Tensor,
+    state_sum: Tensor,
+    *,
+    lr: float,
+    weight_decay: float,
+    lr_decay: float,
+    eps: float,
+    maximize: bool,
+    step: float,
+) -> None:
+    """Apply one row-wise Adagrad update from a row-sparse COO gradient."""
+    grad = grad.coalesce()
+    if grad.sparse_dim() != 1 or grad.dense_dim() != 1 or param.dim() != 2:
+        raise RuntimeError(
+            "Sparse RowWiseAdagrad requires a 2-D parameter and a COO gradient "
+            "with one sparse row dimension and one dense embedding dimension"
+        )
+    rows = grad.indices()[0]
+    values = grad.values()
+    if rows.numel() == 0:
+        return
+    values = values if not maximize else -values
+    if weight_decay != 0:
+        values = values.add(param.index_select(0, rows), alpha=weight_decay)
+
+    row_squares = values.square().mean(dim=1, keepdim=True)
+    state_sum.index_add_(0, rows, row_squares)
+    std = state_sum.index_select(0, rows).sqrt().add_(eps)
+    clr = lr / (1 + (step - 1) * lr_decay)
+    param.index_add_(0, rows, values / std, alpha=-clr)
