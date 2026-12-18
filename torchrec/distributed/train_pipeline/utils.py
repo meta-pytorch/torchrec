@@ -22,6 +22,7 @@ from typing import (
     Dict,
     Generator,
     Generic,
+    Iterable,
     Iterator,
     List,
     Optional,
@@ -34,6 +35,10 @@ from typing import (
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
+from torch.optim.optimizer import (
+    _global_optimizer_post_hooks,
+    _global_optimizer_pre_hooks,
+)
 from torch.profiler import record_function
 from torch.utils._pytree import tree_flatten
 from torchrec.distributed.attributed_logging import attributed_logger
@@ -79,6 +84,9 @@ except Exception:
     )
 
     one_time_rank0_logger = logging.getLogger(__name__)
+from torchrec.distributed.composable.table_batched_embedding_slice import (
+    TableBatchedEmbeddingSlice,
+)
 from torchrec.distributed.model_parallel import (
     DistributedModelParallel,
     get_module,
@@ -119,6 +127,13 @@ from torchrec.distributed.train_pipeline.types import (  # noqa
     PipeliningDiagnosticReason,
 )
 from torchrec.distributed.types import Awaitable
+from torchrec.optim.fused import FusedOptimizer
+from torchrec.optim.keyed import (
+    CombinedOptimizer,
+    KeyedOptimizer,
+    KeyedOptimizerWrapper,
+    OptimizerWrapper,
+)
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor
 from torchrec.streamable import Multistreamable, Pipelineable
 
@@ -156,6 +171,131 @@ def find_ddp_modules(module: torch.nn.Module) -> List[DistributedDataParallel]:
             collect(lookup)
 
     return ddp_modules
+
+
+def _ddp_managed_param_ids(ddp_modules: Iterable[DistributedDataParallel]) -> Set[int]:
+    """
+    Returns the ids of the params whose gradients ``ddp_modules`` all-reduce:
+    each DDP's ``_module_parameters`` (which leave out ``parameters_to_ignore``,
+    including ``delay_all_reduce_named_params``) that require grad.
+    """
+    return {
+        id(param)
+        for ddp in ddp_modules
+        for param in ddp._module_parameters
+        if param.requires_grad
+    }
+
+
+def _walk_optimizers(
+    optimizer: torch.optim.Optimizer, prefix: str = ""
+) -> Iterator[Tuple[str, torch.optim.Optimizer]]:
+    """
+    Yields ``(prefix, optimizer)`` for ``optimizer`` and every optimizer its
+    ``step()`` steps: ``CombinedOptimizer`` children, prefixed with their key,
+    and the optimizer inside an ``OptimizerWrapper`` or ``KeyedOptimizerWrapper``.
+    """
+    yield prefix, optimizer
+    if isinstance(optimizer, CombinedOptimizer):
+        for key, child in optimizer.optimizers:
+            yield from _walk_optimizers(child, f"{prefix}{key}." if key else prefix)
+    elif isinstance(optimizer, (OptimizerWrapper, KeyedOptimizerWrapper)):
+        yield from _walk_optimizers(optimizer._optimizer, prefix)
+
+
+def _params_stepped_from_grads(
+    optimizer: torch.optim.Optimizer,
+) -> Iterator[Tuple[str, torch.Tensor]]:
+    """Yields ``(name, param)`` for every param of a non-fused optimizer in ``optimizer``."""
+    # A KeyedOptimizerWrapper names the params of the optimizer it wraps.
+    named_by_wrapper: Set[int] = set()
+    for prefix, opt in _walk_optimizers(optimizer):
+        if id(opt) in named_by_wrapper or isinstance(
+            opt, (FusedOptimizer, CombinedOptimizer, OptimizerWrapper)
+        ):
+            continue
+        if isinstance(opt, KeyedOptimizerWrapper):
+            named_by_wrapper.add(id(opt._optimizer))
+        # A KeyedOptimizer's params only name what step() updates: they can also
+        # hold params it never steps, such as WarmupOptimizer's placeholder.
+        names = (
+            {id(param): name for name, param in opt.params.items()}
+            if isinstance(opt, KeyedOptimizer)
+            else {}
+        )
+        for i, group in enumerate(opt.param_groups):
+            for j, param in enumerate(group["params"]):
+                yield prefix + names.get(id(param), f"param_groups[{i}][{j}]"), param
+
+
+def _has_step_hooks(optimizer: torch.optim.Optimizer) -> bool:
+    """
+    Whether a step hook runs in ``optimizer.step()``: a global one (from
+    ``torch.optim.optimizer.register_optimizer_step_pre_hook`` or
+    ``register_optimizer_step_post_hook``), or one on ``optimizer`` or any
+    optimizer its ``step()`` steps. ``OptimizerWrapper`` never creates the hook
+    dicts, so it has none of its own.
+    """
+    if _global_optimizer_pre_hooks or _global_optimizer_post_hooks:
+        return True
+    return any(
+        getattr(opt, "_optimizer_step_pre_hooks", None)
+        or getattr(opt, "_optimizer_step_post_hooks", None)
+        for _, opt in _walk_optimizers(optimizer)
+    )
+
+
+def _async_optimizer_unsupported_reason(
+    optimizer: object, ddp_param_ids: Set[int]
+) -> Optional[str]:
+    """
+    Returns why ``optimizer`` can't step on the async optimizer's side stream,
+    or ``None`` if it can.
+
+    The side stream waits only for the DDP all-reduces (through
+    ``finalize_backward()``), so every param stepped from a gradient must be in
+    ``ddp_param_ids``. ``FusedOptimizer`` children are skipped: their update already
+    ran in backward, and their ``step()`` only sets a CPU learning rate.
+    ``CombinedOptimizer`` children and the optimizer inside an ``OptimizerWrapper``
+    are checked recursively. Step hooks, global or on any optimizer in the tree,
+    are refused, since they may touch tensors the side stream does not wait for.
+    Any optimizer in the tree can also refuse through its own
+    ``async_optimizer_unsupported_reason()`` method, which returns a reason or
+    ``None``.
+    """
+    if not isinstance(optimizer, torch.optim.Optimizer):
+        return f"{type(optimizer).__name__} is not a torch.optim.Optimizer"
+    if _has_step_hooks(optimizer):
+        return (
+            "the optimizer has step hooks (global ones, or on the optimizer or an "
+            "optimizer it steps), which may touch tensors the side stream does not "
+            "wait for"
+        )
+    for _, opt in _walk_optimizers(optimizer):
+        check = getattr(opt, "async_optimizer_unsupported_reason", None)
+        if callable(check) and (reason := check()) is not None:
+            return str(reason)
+    named_params = [
+        (name, param)
+        for name, param in _params_stepped_from_grads(optimizer)
+        if param.requires_grad
+    ]
+    if not named_params:
+        return "there is nothing to step outside fused optimizers"
+    for name, param in named_params:
+        # A per-table view of a batched embedding weight gets its .grad from that
+        # weight, which is what DDP reduces.
+        grad_source = (
+            param._original_tensor
+            if isinstance(param, TableBatchedEmbeddingSlice)
+            else param
+        )
+        if id(grad_source) not in ddp_param_ids:
+            return (
+                f"{name} is not reduced by a DDP, so the side stream would not wait "
+                "for its gradient"
+            )
+    return None
 
 
 def _batch_tensor_size(batch: Any) -> int:
