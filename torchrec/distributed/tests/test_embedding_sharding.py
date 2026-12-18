@@ -5,6 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import itertools
 import random
 import unittest
 from typing import Any, Dict, List, Optional
@@ -218,6 +219,183 @@ def _get_table_names_by_groups(
 
 
 class TestGroupTablesPerRank(unittest.TestCase):
+    def test_mixed_quant_dtypes_keep_one_inference_group(self) -> None:
+        for kernel in (
+            EmbeddingComputeKernel.QUANT,
+            EmbeddingComputeKernel.QUANT_UVM,
+        ):
+            with self.subTest(kernel=kernel):
+                tables = [
+                    ShardedEmbeddingTable(
+                        name=f"table_{i}",
+                        feature_names=[f"feature_{i}"],
+                        embedding_names=[f"feature_{i}"],
+                        data_type=data_type,
+                        pooling=PoolingType.SUM,
+                        compute_kernel=compute_kernel,
+                        embedding_dim=64,
+                        local_cols=64,
+                        num_embeddings=64,
+                    )
+                    for i, (data_type, compute_kernel) in enumerate(
+                        (
+                            (DataType.INT8, EmbeddingComputeKernel.QUANT),
+                            (DataType.INT4, kernel),
+                        )
+                    )
+                ]
+
+                groups = group_tables([tables], include_quant_uvm=True)[0]
+
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(groups[0].table_names(), ["table_0", "table_1"])
+                self.assertEqual(
+                    [table.data_type for table in groups[0].embedding_tables],
+                    [DataType.INT8, DataType.INT4],
+                )
+                self.assertEqual(
+                    [table.compute_kernel for table in groups[0].embedding_tables],
+                    [EmbeddingComputeKernel.QUANT, kernel],
+                )
+
+    def test_quant_uvm_grouping_killswitch(self) -> None:
+        for kernel, enabled, include_quant_uvm in itertools.product(
+            (EmbeddingComputeKernel.QUANT, EmbeddingComputeKernel.QUANT_UVM),
+            (False, True),
+            (False, True),
+        ):
+            with self.subTest(
+                kernel=kernel, enabled=enabled, include_quant_uvm=include_quant_uvm
+            ), patch(
+                "torch._utils_internal.justknobs_check", return_value=enabled
+            ) as knob:
+                tables = [
+                    ShardedEmbeddingTable(
+                        name=f"table_{i}",
+                        data_type=data_type,
+                        pooling=PoolingType.SUM,
+                        compute_kernel=compute_kernel,
+                        embedding_dim=64,
+                        local_cols=64,
+                        num_embeddings=64,
+                    )
+                    for i, (data_type, compute_kernel) in enumerate(
+                        (
+                            (DataType.INT8, EmbeddingComputeKernel.QUANT),
+                            (DataType.INT4, kernel),
+                        )
+                    )
+                ]
+
+                groups = group_tables([tables], include_quant_uvm=include_quant_uvm)[0]
+
+                self.assertEqual(
+                    [group.table_names() for group in groups],
+                    (
+                        [["table_0", "table_1"]]
+                        if (enabled and include_quant_uvm)
+                        or kernel == EmbeddingComputeKernel.QUANT
+                        else [["table_0"], ["table_1"]]
+                    ),
+                )
+                if kernel == EmbeddingComputeKernel.QUANT_UVM and include_quant_uvm:
+                    knob.assert_called_once_with(
+                        "pytorch/torchrec:enable_quant_uvm_inference_grouping"
+                    )
+                else:
+                    knob.assert_not_called()
+
+    def test_quant_uvm_default_preserves_feature_order(self) -> None:
+        tables = [
+            ShardedEmbeddingTable(
+                name=f"table_{i}",
+                feature_names=[f"feature_{i}"],
+                embedding_names=[f"feature_{i}"],
+                data_type=data_type,
+                pooling=PoolingType.SUM,
+                compute_kernel=EmbeddingComputeKernel.QUANT_UVM,
+                embedding_dim=32,
+                local_cols=32,
+                num_embeddings=16,
+            )
+            for i, data_type in enumerate((DataType.INT8, DataType.INT4, DataType.INT8))
+        ]
+        with patch("torch._utils_internal.justknobs_check", return_value=True) as knob:
+            groups = group_tables([tables])[0]
+
+        self.assertEqual(
+            [group.table_names() for group in groups],
+            [["table_0", "table_2"], ["table_1"]],
+        )
+        self.assertEqual(
+            [name for group in groups for name in group.embedding_names()],
+            ["feature_0", "feature_2", "feature_1"],
+        )
+        knob.assert_not_called()
+
+    def test_quant_uvm_caching_dtypes_remain_separate(self) -> None:
+        for first_kernel, prefetch_pipeline in itertools.product(
+            (
+                EmbeddingComputeKernel.QUANT,
+                EmbeddingComputeKernel.QUANT_UVM,
+                EmbeddingComputeKernel.QUANT_UVM_CACHING,
+            ),
+            (False, True),
+        ):
+            with self.subTest(
+                first_kernel=first_kernel, prefetch_pipeline=prefetch_pipeline
+            ):
+                tables = [
+                    ShardedEmbeddingTable(
+                        name=f"table_{i}",
+                        data_type=data_type,
+                        pooling=PoolingType.SUM,
+                        compute_kernel=kernel,
+                        fused_params={"prefetch_pipeline": prefetch_pipeline},
+                        embedding_dim=64,
+                        local_cols=64,
+                        num_embeddings=64,
+                    )
+                    for i, (data_type, kernel) in enumerate(
+                        (
+                            (DataType.INT8, first_kernel),
+                            (DataType.INT4, EmbeddingComputeKernel.QUANT_UVM_CACHING),
+                        )
+                    )
+                ]
+
+                groups = group_tables([tables], include_quant_uvm=True)[0]
+
+                self.assertEqual(
+                    [group.table_names() for group in groups],
+                    [["table_0"], ["table_1"]],
+                )
+                self.assertEqual(
+                    [group.data_type for group in groups],
+                    [DataType.INT8, DataType.INT4],
+                )
+
+    def test_training_dtypes_remain_separate(self) -> None:
+        tables = [
+            ShardedEmbeddingTable(
+                name=f"table_{i}",
+                data_type=data_type,
+                pooling=PoolingType.SUM,
+                compute_kernel=kernel,
+                embedding_dim=64,
+                local_cols=64,
+                num_embeddings=64,
+            )
+            for i, (data_type, kernel) in enumerate(
+                (
+                    (DataType.FP16, EmbeddingComputeKernel.FUSED),
+                    (DataType.FP32, EmbeddingComputeKernel.FUSED_UVM),
+                )
+            )
+        ]
+
+        self.assertEqual(_get_table_names_by_groups(tables), [["table_0"], ["table_1"]])
+
     def test_triton_uvm_only_fused_params_are_removed_from_other_groups(self) -> None:
         fused_params = {
             "learning_rate": 0.1,
@@ -556,11 +734,11 @@ class TestGroupTablesPerRank(unittest.TestCase):
             )
             return
 
-        # If both kernels are quantized, we assume this is inference which we no longer split by data_type
-        # So if other attributes are the same between the two tables (regardless of data type), we combine them
         if (
-            tables[0].compute_kernel == EmbeddingComputeKernel.QUANT
-            and tables[1].compute_kernel == EmbeddingComputeKernel.QUANT
+            all(
+                table.compute_kernel == EmbeddingComputeKernel.QUANT for table in tables
+            )
+            and not any(_prefetch_and_cached(table) for table in tables)
             and tables[0].pooling == tables[1].pooling
             and tables[0].has_feature_processor == tables[1].has_feature_processor
         ):
