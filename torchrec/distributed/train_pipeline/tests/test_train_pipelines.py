@@ -8,6 +8,7 @@
 # pyre-strict
 
 import copy
+import itertools
 import os
 import unittest
 from concurrent.futures import Future
@@ -98,6 +99,7 @@ from torchrec.distributed.train_pipeline.pipeline_stage import (
 )
 from torchrec.distributed.train_pipeline.postproc import PipelinedPostproc
 from torchrec.distributed.train_pipeline.runtime_forwards import (
+    DistEventReusePipelinedForward,
     EmbeddingPipelinedForward,
     InSyncPrefetchEmbeddingPipelinedForward,
     PipelinedForward,
@@ -1811,6 +1813,56 @@ class TrainPipelineSparseDistTest(TrainPipelineSparseDistTestBase):
 
         with patch.dict(os.environ, pipelined_env):
             self.assertRaises(StopIteration, pipeline.progress, dataloader)
+
+    @unittest.skipIf(
+        not torch.cuda.is_available(),
+        "Not enough GPUs, this test requires at least one GPU",
+    )
+    def test_dist_event_reuse_equal_to_non_pipelined(self) -> None:
+        for sharding_type, async_length_per_key in itertools.product(
+            [ShardingType.TABLE_WISE.value, ShardingType.COLUMN_WISE.value],
+            ["0", "1"],
+        ):
+            data = self._generate_data(num_batches=6, batch_size=32)
+            dataloader = iter(data)
+            model = self._setup_model()
+            sharded_model, optim = self._generate_sharded_model_and_optimizer(
+                model, sharding_type, EmbeddingComputeKernel.FUSED.value, {}
+            )
+            (
+                sharded_model_pipelined,
+                optim_pipelined,
+            ) = self._generate_sharded_model_and_optimizer(
+                model, sharding_type, EmbeddingComputeKernel.FUSED.value, {}
+            )
+            copy_state_dict(
+                sharded_model.state_dict(), sharded_model_pipelined.state_dict()
+            )
+            pipeline = self.pipeline_class(
+                model=sharded_model_pipelined,
+                optimizer=optim_pipelined,
+                device=self.device,
+            )
+            pipeline._pipelined_forward_type = DistEventReusePipelinedForward
+            with patch.dict(
+                os.environ,
+                {"TORCHREC_KJT_ASYNC_LENGTH_PER_KEY": async_length_per_key},
+            ):
+                for batch in data:
+                    batch = batch.to(self.device)
+                    optim.zero_grad()
+                    loss, pred = sharded_model(batch)
+                    loss.backward()
+                    optim.step()
+
+                    pred_pipeline = pipeline.progress(dataloader)
+                    torch.testing.assert_close(pred, pred_pipeline)
+            self.assertTrue(
+                all(
+                    isinstance(module.forward, DistEventReusePipelinedForward)
+                    for module in pipeline._pipelined_modules
+                )
+            )
 
     @unittest.skipIf(
         not torch.cuda.is_available(),
@@ -5410,6 +5462,12 @@ class TrainPipelineSparseDistCompAutogradTest(TrainPipelineSparseDistTest):
     )
     def test_equal_to_non_pipelined_pinned_list_copy(self) -> None:
         super().test_equal_to_non_pipelined_pinned_list_copy()
+
+    @unittest.skip(
+        "DistEventReusePipelinedForward is tested with the base TrainPipelineSparseDist; this test builds several pipelines, which breaks the compiled-autograd capture count checked in tearDown"
+    )
+    def test_dist_event_reuse_equal_to_non_pipelined(self) -> None:
+        super().test_dist_event_reuse_equal_to_non_pipelined()
 
     @unittest.skip(
         "async_inplace_copy is a base TrainPipelineSparseDist feature; the compiled-autograd variant uses a different pipeline class and hits the same hypothesis multi-executor HealthCheck as test_equal_to_non_pipelined. Threading x compiled autograd is validated separately."
