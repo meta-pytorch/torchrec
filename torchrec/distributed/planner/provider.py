@@ -217,9 +217,12 @@ class DefaultPlannerProvider(PlannerProvider):
                     else _DEFAULT_PARAMETER_MULTIPLIER
                 ),
                 dense_tensor_estimate=cfg.dense_tensor_estimate,
+                hbm_credit_bytes=cfg.hbm_reservation_credit_bytes,
             )
         if policy == StorageReservationPolicy.FIXED_PERCENTAGE:
-            return FixedPercentageStorageReservation(percentage=percentage)
+            return FixedPercentageStorageReservation(
+                percentage=percentage, hbm_credit_bytes=cfg.hbm_reservation_credit_bytes
+            )
         if policy == StorageReservationPolicy.INFERENCE:
             # Forwarded for the same reason the heuristical branch above forwards
             # it: this reservation assumes dense modules are GPU-resident and
