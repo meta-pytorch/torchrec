@@ -11,7 +11,7 @@ import copy
 import os
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING, Union
 
 import torch
 from torch import Tensor
@@ -19,6 +19,9 @@ from torch.profiler import record_function
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
 from torchrec.streamable import Multistreamable
 from torchrec.types import CacheMixin
+
+if TYPE_CHECKING:
+    from torchrec.modules.sorted_index_select import SortedSegPlan
 
 torch.fx.wrap("len")
 
@@ -318,12 +321,26 @@ def construct_jagged_tensors(
     use_lean_gather_backward: bool = False,
     sorted_select_direct_rows: bool = False,
     sorted_select_batch_segment_rows: bool = False,
+    use_row_direct_sorted_backward: bool = False,
+    seg_plan: Optional["SortedSegPlan"] = None,
 ) -> Dict[str, JaggedTensor]:
     """Construct feature tensors, optionally expanding deduplicated embeddings.
 
     When both selection flags are enabled, gather handles index counts up to
     twice the input row count; larger expansions use sorted selection.
+    ``use_row_direct_sorted_backward`` gives the sorted selection its row-direct
+    backward (``sorted_index_select(..., row_direct_backward=True)``), and
+    ``seg_plan`` (from ``build_sorted_plan`` on ``reverse_indices``) its index-only
+    part; it cannot be combined with ``sorted_select_direct_rows`` or
+    ``sorted_select_batch_segment_rows``.
     """
+    if use_row_direct_sorted_backward and (
+        sorted_select_direct_rows or sorted_select_batch_segment_rows
+    ):
+        raise ValueError(
+            "use_row_direct_sorted_backward cannot be combined with "
+            "sorted_select_direct_rows or sorted_select_batch_segment_rows"
+        )
     with record_function("## construct_jagged_tensors ##"):
         if original_features is not None:
             features = original_features
@@ -338,18 +355,26 @@ def construct_jagged_tensors(
                 # The EmbeddingCollection config opts into the sorted path.
                 from torchrec.modules.sorted_index_select import sorted_index_select
 
-                direct_rows = (
-                    sorted_select_direct_rows
-                    and torch.version.hip is not None
-                    and reverse_indices.numel() > 2 * embeddings.size(0)
-                )
-                embeddings = sorted_index_select(
-                    embeddings,
-                    reverse_indices,
-                    direct_rows=direct_rows,
-                    atomic_free=direct_rows,
-                    batch_segment_rows=sorted_select_batch_segment_rows,
-                )
+                if use_row_direct_sorted_backward:
+                    embeddings = sorted_index_select(
+                        embeddings,
+                        reverse_indices,
+                        row_direct_backward=True,
+                        seg_plan=seg_plan,
+                    )
+                else:
+                    direct_rows = (
+                        sorted_select_direct_rows
+                        and torch.version.hip is not None
+                        and reverse_indices.numel() > 2 * embeddings.size(0)
+                    )
+                    embeddings = sorted_index_select(
+                        embeddings,
+                        reverse_indices,
+                        direct_rows=direct_rows,
+                        atomic_free=direct_rows,
+                        batch_segment_rows=sorted_select_batch_segment_rows,
+                    )
             elif use_gather_select:
                 # gather has better backward performance than index_select in many cases
                 expanded_indices = reverse_indices.unsqueeze(1).expand(
