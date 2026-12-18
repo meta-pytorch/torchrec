@@ -39,6 +39,7 @@ from torchrec.distributed.batched_embedding_kernel import (
 from torchrec.distributed.embedding import (
     EmbeddingCollectionAwaitable,
     EmbeddingCollectionContext,
+    EmbeddingCollectionSharder,
 )
 from torchrec.distributed.embedding_lookup import (
     EmbeddingComputeKernel,
@@ -1049,6 +1050,43 @@ class EmbeddingCollectionAwaitableUseGatherSelectTest(unittest.TestCase):
         awaitable._wait_impl()
 
         self.assertTrue(mock_construct.call_args.kwargs["use_lean_gather_backward"])
+
+    @patch("torchrec.distributed.embedding.construct_jagged_tensors")
+    def test_row_direct_sorted_backward_is_forwarded(
+        self, mock_construct: MagicMock
+    ) -> None:
+        mock_construct.return_value = {}
+        for enabled in [False, True]:
+            w = MagicMock()
+            w.wait.return_value = torch.empty(0)
+            awaitable = EmbeddingCollectionAwaitable(
+                awaitables_per_sharding=[w],
+                features_per_sharding=[MagicMock()],
+                embedding_names_per_sharding=[[]],
+                ctx=EmbeddingCollectionContext(),
+                sharding_types=["row_wise"],
+                use_sorted_select=True,
+                use_row_direct_sorted_backward=enabled,
+            )
+
+            awaitable._wait_impl()
+
+            self.assertEqual(
+                mock_construct.call_args.kwargs["use_row_direct_sorted_backward"],
+                enabled,
+            )
+
+    @patch("torchrec.distributed.embedding.ShardedEmbeddingCollection")
+    def test_sharder_forwards_row_direct_sorted_backward(
+        self, mock_sharded: MagicMock
+    ) -> None:
+        option = "use_row_direct_sorted_backward"
+        EmbeddingCollectionSharder().shard(MagicMock(), {}, MagicMock())
+        self.assertFalse(mock_sharded.call_args.kwargs[option])
+        EmbeddingCollectionSharder(use_row_direct_sorted_backward=True).shard(
+            MagicMock(), {}, MagicMock()
+        )
+        self.assertTrue(mock_sharded.call_args.kwargs[option])
 
     @patch("torchrec.distributed.embedding.construct_jagged_tensors")
     def test_no_per_sharding_uses_default(self, mock_construct: MagicMock) -> None:
