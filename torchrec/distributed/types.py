@@ -1204,6 +1204,16 @@ class DMPCollectionContext(DMPCollectionConfig):
         self.hash_zch_modules: List[Tuple[nn.Module, str]] = (
             hash_zch_modules if hash_zch_modules is not None else []
         )
+        # Weights and optimizer states, by dtype, of the kernels that
+        # DMPCollection.set_sync_groups() moved into named groups; only
+        # DMPCollection.sync(group=name) syncs them.
+        self.sync_group_tensors: Dict[
+            str,
+            Tuple[
+                Dict["torch.dtype", List["torch.Tensor"]],
+                Dict["torch.dtype", List["torch.Tensor"]],
+            ],
+        ] = {}
 
 
 class ShardingEnv2D(ShardingEnv):
