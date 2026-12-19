@@ -169,7 +169,12 @@ enum class InstallResult : int64_t {
   kAlreadyInstalled = 1,
   kRefusedInitialized = 2,
   kRefusedBackend = 3,
+  kNotRequested = 4,
 };
+
+// The setting that selects the planned allocator, shaped like
+// PYTORCH_CUDA_ALLOC_CONF's backend:<name>: "planned" installs it.
+constexpr const char* kBackendEnv = "TORCHREC_CUDA_ALLOC_BACKEND";
 
 // Installs the forwarding allocator as the process CUDA allocator. It wraps
 // only the native caching allocator: any other selected backend is refused
@@ -183,5 +188,8 @@ enum class InstallResult : int64_t {
 // pre-init swap through it replaces both entry points.
 InstallResult installForwardingAllocator(bool allow_after_init);
 ForwardingAllocator* installedForwardingAllocator();
+// Installs it (after initialization too, without the registry write) if
+// kBackendEnv is "planned"; otherwise kNotRequested.
+InstallResult installFromEnv();
 
 } // namespace torchrec::memory_plan
