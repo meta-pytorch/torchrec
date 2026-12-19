@@ -2581,10 +2581,11 @@ class TestFreshRegionSplit(unittest.TestCase):
         output_segments: Optional[list[int]] = None,
         disable_fallback: bool = True,
         opt_in_prob: int = -1,
+        device: str = "cpu",
     ) -> HashZchManagedCollisionModule:
         return HashZchManagedCollisionModule(
             zch_size=zch_size,
-            device=torch.device("cpu"),
+            device=torch.device(device),
             total_num_buckets=total_num_buckets,
             percent_fresh_region=percent_fresh_region,
             output_segments=output_segments,
@@ -2646,3 +2647,80 @@ class TestFreshRegionSplit(unittest.TestCase):
     def test_rejects_opt_in(self) -> None:
         with self.assertRaises(AssertionError):
             self._build(1000, 2, 20.0, opt_in_prob=0)
+
+    def test_region_window_main(self) -> None:
+        # Main: modulo -> main_size (400); base unchanged.
+        m = self._build(1000, 2, 20.0)
+        local_sizes, offsets = torch.tensor([500, 500]), torch.tensor([0, 500])
+        region_sizes, region_offsets = m._region_window(
+            local_sizes, offsets, is_fresh=False
+        )
+        self.assertTrue(torch.equal(region_sizes, torch.tensor([400, 400])))
+        self.assertTrue(torch.equal(region_offsets, torch.tensor([0, 500])))
+
+    def test_region_window_fresh(self) -> None:
+        # Fresh: modulo -> fresh_size (100); base += main_size (400).
+        m = self._build(1000, 2, 20.0)
+        local_sizes, offsets = torch.tensor([500, 500]), torch.tensor([0, 500])
+        region_sizes, region_offsets = m._region_window(
+            local_sizes, offsets, is_fresh=True
+        )
+        self.assertTrue(torch.equal(region_sizes, torch.tensor([100, 100])))
+        self.assertTrue(torch.equal(region_offsets, torch.tensor([400, 900])))
+
+    def test_region_window_asserts_without_region(self) -> None:
+        # Precondition: caller must gate on a configured region; without one the
+        # helper asserts rather than silently no-op'ing.
+        m = self._build(1000, 2, 0)  # no split configured
+        local_sizes, offsets = torch.tensor([500, 500]), torch.tensor([0, 500])
+        with self.assertRaises(AssertionError):
+            m._region_window(local_sizes, offsets, is_fresh=False)
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 1,
+        "This test requires at least one GPU",
+    )
+    def test_remap_insert_targets_main_region(self) -> None:
+        # End-to-end insert through remap (input_mapper -> _region_window -> kernel):
+        # every assigned slot must land in the Main region's within-bucket window.
+        zch_size, total_num_buckets, percent = 100, 2, 20.0
+        bucket_size = zch_size // total_num_buckets  # 50
+        main_size = 40  # bucket_size * (1 - percent/100)
+        # ids alternate buckets (x % num_buckets), so 8 ids -> 4 per bucket,
+        # comfortably under the Main capacity (40/bucket) -> no misses.
+        num_ids = 8
+        m = self._build(
+            zch_size,
+            total_num_buckets,
+            percent,
+            device="cuda",
+        )
+        values = torch.arange(0, num_ids, dtype=torch.int64, device="cuda")
+        feature = JaggedTensor(values=values, lengths=torch.ones_like(values))
+        out = m({"f": feature})["f"].values()
+        self.assertEqual(out.numel(), num_ids)
+        torch.testing.assert_close(out // bucket_size, values % total_num_buckets)
+        self.assertTrue(bool(torch.all(out % bucket_size < main_size)), f"{out=}")
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 1,
+        "This test requires at least one GPU",
+    )
+    def test_full_main_region_does_not_spill_into_fresh(self) -> None:
+        # Ten distinct IDs per bucket fill every available slot. Placement order
+        # can vary, but a split must leave the last two slots of each bucket free.
+        values = torch.arange(20, dtype=torch.int64, device="cuda")
+        feature = JaggedTensor(values=values, lengths=torch.ones_like(values))
+        unsplit = self._build(20, 2, 0.0, device="cuda")
+        full = unsplit({"f": feature})["f"].values()
+        self.assertCountEqual(full.tolist(), range(20))
+
+        split = self._build(20, 2, 20.0, device="cuda")
+        result = split({"f": feature})["f"]
+        out = result.values()
+        self.assertCountEqual(out.tolist(), [*range(8), *range(10, 18)])
+        self.assertEqual(result.lengths().sum().item(), 16)
+        self.assertTrue(
+            bool(torch.all(split._hash_zch_identities.view(2, 10)[:, 8:] == -1)),
+            f"{out=}",
+        )
