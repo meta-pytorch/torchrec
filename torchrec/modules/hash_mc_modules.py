@@ -8,6 +8,7 @@
 # pyre-strict
 import logging
 import math
+import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import fbgemm_gpu  # @manual = "//deeplearning/fbgemm/fbgemm_gpu:fbgemm_gpu"
@@ -219,6 +220,52 @@ def _get_device(hash_zch_identities: torch.Tensor) -> torch.device:
     return hash_zch_identities.device
 
 
+@torch.fx.wrap
+def _wall_clock_minute(values: torch.Tensor) -> torch.Tensor:
+    """Read the epoch minute on the input device at each FX graph execution."""
+    # Citrine C3: create the scalar on the device that consumes the scores.
+    return torch.full(
+        (), int(time.time()) // 60, dtype=torch.int64, device=values.device
+    )
+
+
+@torch.fx.wrap
+def _fresh_region_scores(
+    identities: torch.Tensor,
+    fresh_metadata: torch.Tensor,
+    main_size: int,
+    fresh_size: int,
+    write_minute: torch.Tensor,
+) -> torch.Tensor:
+    """Returns ``fresh_metadata``, the last write minute of each slot, sized
+    to the identity table on first use.
+
+    The kernel never evicts an occupied slot without a score (-1), so on first
+    use every occupied Fresh slot, e.g. restored from a checkpoint, is scored
+    ``write_minute - 2``: older than any write in the current minute. Later
+    writes score their own slots. Fresh identities changed by anything other
+    than ``fresh_region_write`` after first use keep their slots' scores; to
+    rescore, empty ``fresh_metadata``.
+    """
+    if fresh_metadata.size(0) != identities.size(0):
+        bucket_size = main_size + fresh_size
+        scores = torch.full(
+            (identities.size(0), 1),
+            -1,
+            dtype=torch.int32,
+            device=fresh_metadata.device,
+        )
+        scores.view(-1, bucket_size)[:, main_size:].masked_fill_(
+            identities.view(-1, bucket_size)[:, main_size:] != -1,
+            (write_minute - 2).to(torch.int32),
+        )
+        # Rebind the existing buffer: storage loaded from TorchScript is not
+        # resizable. ATen accepts a source tensor even when the Python stub
+        # for Tensor.set_ only exposes the storage overload.
+        torch.ops.aten.set_(fresh_metadata, scores)
+    return fresh_metadata
+
+
 class HashZchManagedCollisionModule(ManagedCollisionModule):
     """
     Module to manage multi-probe ZCH (MPZCH), including lookup (remapping), eviction, metrics collection, and required auxiliary tensors.
@@ -246,6 +293,8 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         long_dtype: The dtype of the identites/metadata. If true, then dtype is int64, else int32. Default True.
         deduplicate_input_ids: when True, remap each unique ID once per mutating
             LRU call and expand the result back to every original occurrence.
+        fresh_eviction_policy_name: By default, a full Fresh probe rejects new
+            IDs. LRU_EVICTION lets writes replace older Fresh rows only.
 
     Example::
         module = HashZchManagedCollisionModule(...)
@@ -287,6 +336,7 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         long_dtype: bool = True,
         deduplicate_input_ids: bool = False,
         percent_fresh_region: float = 0,
+        fresh_eviction_policy_name: Optional[HashZchEvictionPolicyName] = None,
     ) -> None:
         if output_segments is None:
             assert (
@@ -454,6 +504,38 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         if self._percent_fresh_region != 0:
             self._main_size, self._fresh_size = self._compute_region_split(
                 size_per_rank
+            )
+        assert fresh_eviction_policy_name in (
+            None,
+            HashZchEvictionPolicyName.LRU_EVICTION,
+        ), f"fresh_eviction_policy_name must be None or LRU_EVICTION, got {fresh_eviction_policy_name}"
+        assert (
+            fresh_eviction_policy_name is None or self._percent_fresh_region > 0
+        ), "fresh_eviction_policy_name needs a Region Split (percent_fresh_region > 0)"
+        # Kept by inference mode, which clears _eviction_policy_name. The
+        # kernel flag is what fresh_region_write passes to the kernel.
+        self._fresh_eviction_policy_name: Optional[HashZchEvictionPolicyName] = (
+            fresh_eviction_policy_name
+        )
+        self._fresh_eviction_policy: int = get_kernel_from_policy(
+            fresh_eviction_policy_name
+        )
+        # Fresh LRU score of each slot, sized on first use (see _fresh_region_scores).
+        # Kept off meta: a published model has no weight to load a meta buffer from.
+        self.register_buffer(
+            "_hash_zch_fresh_metadata",
+            torch.empty(
+                (0, 1),
+                dtype=torch.int32,
+                device=(
+                    self._device if self._device.type != "meta" else torch.device("cpu")
+                ),
+            ),
+            persistent=False,
+        )
+        if fresh_eviction_policy_name is not None:
+            self._register_load_state_dict_pre_hook(
+                self._reset_fresh_scores_load_state_dict_pre_hook, with_module=True
             )
 
         logger.info(
@@ -658,26 +740,51 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         main_ids = self._region_read(values, local_sizes, offsets, is_fresh=False)
         return torch.where(fresh_ids == -1, main_ids, fresh_ids)
 
+    def _current_minute(self, values: torch.Tensor) -> torch.Tensor:
+        """The clock of Fresh LRU eviction: the current epoch minute, a 0-dim
+        int64 tensor. The default reads ``time.time()``, which eager mode and
+        FX graphs run but TorchScript cannot compile; to script the module,
+        override this with a scriptable clock wrapped by ``torch.fx.wrap`` that
+        takes ``values``."""
+        return _wall_clock_minute(values)
+
     def fresh_region_write(
         self, values: torch.Tensor
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Insert ``values`` into the Fresh region of their buckets, in training
         or inference mode.
 
-        This is the only way to write the Fresh region. Main-region inserts go
-        through ``remap`` in training mode, which confines them to Main.
+        This is the only way to write the Fresh region, and it never writes or
+        evicts Main. Main-region inserts go through ``remap`` in training mode,
+        which confines them to Main.
 
-        A value already in Fresh keeps its slot. Nothing is evicted: a value
-        whose Fresh region has no free slot within ``max_probe`` gets -1.
+        A value already in Fresh keeps its slot; otherwise it takes a free Fresh
+        slot within ``max_probe`` of its hash. When there is none:
+
+        - without ``fresh_eviction_policy_name``, the value gets -1;
+        - with ``LRU_EVICTION``, it evicts the slot in that window written in
+          the earliest minute, per ``_current_minute``. Slots written in the
+          current minute are not evicted, so a value whose window holds only
+          those gets -1. Callers must handle -1.
+
+        Recency is per minute and counts writes only; lookups do not refresh
+        it. If the clock goes back, slots written at the later time are not
+        evicted until it catches up. Callers must not run writes concurrently.
+        A concurrent lookup may read a reused slot's old row until the caller
+        rewrites it.
+
+        Args:
+            values: Ids to insert.
 
         Returns:
             The identity-table slot of each value (-1 for a value that found
-            no slot), and the evicted slots, which are empty while nothing is
-            evicted.
+            no slot), and the distinct evicted slots.
         """
         assert (
             self._percent_fresh_region > 0
         ), "fresh_region_write needs a Region Split (percent_fresh_region > 0)"
+        fresh_size = self._fresh_size
+        assert fresh_size is not None
         output_offset = self._output_global_offset_tensor
         if output_offset is not None:
             output_offset, _ = _tensor_may_to_device(output_offset, self.device)
@@ -689,28 +796,72 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         fresh_sizes, fresh_offsets = self._region_window(
             local_sizes, offsets, is_fresh=True
         )
+        fresh_metadata: Optional[torch.Tensor] = None
+        input_metadata: Optional[torch.Tensor] = None
+        eviction_threshold = -1
         with torch.no_grad():
-            return self._zero_collision_hash(
+            if self._fresh_eviction_policy == 1:
+                write_minute = self._current_minute(values)
+                main_size = self._main_size
+                assert main_size is not None
+                fresh_metadata = _fresh_region_scores(
+                    self._hash_zch_identities,
+                    self._hash_zch_fresh_metadata,
+                    main_size,
+                    fresh_size,
+                    write_minute,
+                )
+                input_metadata = torch.zeros_like(values, dtype=torch.int32) + (
+                    write_minute - 1
+                )
+                eviction_threshold = 2**31 - 1
+            slots, evictions = self._zero_collision_hash(
                 input=values,
                 identities=self._hash_zch_identities,
                 max_probe=self._max_probe,
                 circular_probe=True,
                 exp_hours=-1,  # deprecated, always -1
+                # In inference mode the identity table is normally readonly:
+                # remap only looks ids up and never inserts. Fresh is the
+                # exception: it lets a deployed model take in new ids between
+                # checkpoint loads, so this call writes in both training and
+                # inference mode.
                 readonly=False,
                 local_sizes=fresh_sizes,
                 offsets=fresh_offsets,
-                metadata=None,
+                metadata=fresh_metadata,
                 output_on_uvm=False,
                 disable_fallback=True,  # Never write a new row to a colliding slot.
                 _modulo_identity_DPRECATED=False,  # deprecated, always False
-                input_metadata=None,
-                eviction_threshold=-1,
-                eviction_policy=0,
+                input_metadata=input_metadata,
+                eviction_threshold=eviction_threshold,
+                eviction_policy=self._fresh_eviction_policy,
                 opt_in_prob=-1,
                 num_reserved_slots=self.get_reserved_slots_per_bucket(),
                 opt_in_rands=None,
                 runtime_meta=None,
             )
+            # As in remap: custom runtime metadata follows its identity, so a
+            # reused slot starts with none.
+            runtime_meta = self._hash_zch_runtime_meta
+            if (
+                self._write_runtime_meta_dim > 0
+                and runtime_meta is not None
+                and evictions is not None
+            ):
+                runtime_meta.data.index_fill_(0, evictions, 0)
+            return slots, evictions
+
+    @staticmethod
+    def _reset_fresh_scores_load_state_dict_pre_hook(
+        module: "HashZchManagedCollisionModule",
+        state_dict: Dict[str, Any],
+        prefix: str,
+        *args: Any,
+    ) -> None:
+        # The loaded identities may differ from those the scores belong to.
+        metadata = module._hash_zch_fresh_metadata
+        torch.ops.aten.set_(metadata, metadata.new_empty((0, 1)))
 
     # TODO: This is hacky as we are using parameters to go through publishing.
     # Can remove once working out buffer solution.
@@ -1144,6 +1295,7 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
             deduplicate_input_ids=self._deduplicate_input_ids,
             long_dtype=self._long_dtype,
             percent_fresh_region=self._percent_fresh_region,
+            fresh_eviction_policy_name=self._fresh_eviction_policy_name,
         )
         if self._is_intrainer_bulk_eval:
             rebuilt_module._restore_eviction_metadata_buffer()

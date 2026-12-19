@@ -28,6 +28,7 @@ from torchrec.modules.hash_mc_evictions import (
 )
 from torchrec.modules.hash_mc_modules import (
     _compute_lengths_from_hits,
+    _fresh_region_scores,
     HashZchManagedCollisionModule,
 )
 from torchrec.modules.mc_embedding_modules import ManagedCollisionEmbeddingBagCollection
@@ -2597,6 +2598,35 @@ class TestFreshRegionSplit(unittest.TestCase):
         m = self._build(1000, 2, 0)
         self.assertIsNone(m._main_size)
         self.assertIsNone(m._fresh_size)
+
+    def test_scripted_fresh_scores_rebind_nonresizable_storage(self) -> None:
+        # Like a deserialized buffer, frombuffer storage cannot grow in place.
+        metadata = torch.frombuffer(bytearray(4), dtype=torch.int32).view(1, 1)[:0]
+        identities = torch.tensor([[10], [11], [12], [-1]])
+        scores = torch.jit.script(_fresh_region_scores)
+        scores(identities, metadata, 2, 2, torch.tensor(100))
+        self.assertEqual(metadata.tolist(), [[-1], [-1], [98], [-1]])
+
+        metadata[2] = 99
+        scores(identities, metadata, 2, 2, torch.tensor(110))
+        self.assertEqual(metadata[2].item(), 99)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    def test_fresh_clock_uses_the_input_device(self) -> None:
+        module = self._build(10, 1, 20.0, device="cuda")
+        values = torch.tensor([2], device="cuda")
+        minute = module._current_minute(values)
+        self.assertEqual(minute.device, values.device)
+        self.assertEqual(minute.dtype, torch.int64)
+        self.assertEqual(minute.dim(), 0)
+
+    def test_fresh_metadata_not_on_meta(self) -> None:
+        for percent_fresh_region in (0, 20.0):
+            m = self._build(1000, 2, percent_fresh_region, device="meta")
+            self.assertEqual(m._hash_zch_fresh_metadata.device.type, "cpu")
+            self.assertEqual(m._hash_zch_fresh_metadata.shape, (0, 1))
+            m = m.rebuild_with_output_id_range((500, 1000))
+            self.assertEqual(m._hash_zch_fresh_metadata.device.type, "cpu")
 
     def test_no_fresh_region_skips_validation(self) -> None:
         # percent=0 skips the split, so an otherwise-rejected config (non-uniform
