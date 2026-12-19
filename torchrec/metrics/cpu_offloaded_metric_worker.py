@@ -89,7 +89,7 @@ class WorkerArgs:
     num_threads: int
     profile_window: Optional[tuple[int, int]] = None
     trace_uploader: Optional[TraceUploader] = None
-    health_interval_sec: float = 60.0
+    health_interval_sec: float = 300.0
 
 
 # Returns the (target, args) the spawned worker process runs.
