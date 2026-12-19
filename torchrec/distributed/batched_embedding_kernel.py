@@ -2314,10 +2314,14 @@ class EmbeddingFusedOptimizer(FusedOptimizer):
         super().__init__(params, state, [param_group])
 
     def zero_grad(self, set_to_none: bool = False) -> None:
+        if self._emb_module.optimizer == OptimType.NONE:
+            return
         # pyrefly: ignore [bad-index]
         self._emb_module.set_learning_rate(self.param_groups[0]["lr"])
 
     def step(self, closure: Any = None) -> None:
+        if self._emb_module.optimizer == OptimType.NONE:
+            return
         # pyrefly: ignore [bad-index]
         self._emb_module.set_learning_rate(self.param_groups[0]["lr"])
 
@@ -2390,12 +2394,19 @@ def _gen_named_parameters_by_table_fused(
         else:
             # pyrefly: ignore [bad-assignment]
             weights = emb_module.weights_uvm
+        if weights.dim() == 2:
+            # `OptimType.NONE` keeps `weights_dev` as (rows, max_D), so slice rows.
+            start_offset = offset // weights.size(1)
+            end_offset = start_offset + table_rows
+        else:
+            start_offset = offset
+            end_offset = offset + table_rows * dim
         weight = TableBatchedEmbeddingSlice(
             data=weights,
             # pyrefly: ignore [bad-argument-type]
-            start_offset=offset,
+            start_offset=start_offset,
             # pyrefly: ignore [bad-argument-type]
-            end_offset=offset + table_rows * dim,
+            end_offset=end_offset,
             num_embeddings=-1,
             embedding_dim=dim,
         )

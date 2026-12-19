@@ -15,6 +15,7 @@ from typing import Any, Callable, cast, Dict, Iterator, List, Optional, Set, Tup
 
 import torch
 import torch.distributed as dist
+from fbgemm_gpu.split_embedding_configs import EmbOptimType
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     SplitTableBatchedEmbeddingBagsCodegen,
 )
@@ -82,6 +83,11 @@ from torchrec.distributed.utils import (
 from torchrec.modules.embedding_modules import mark_data_parallel_skip_grad_sync
 from torchrec.optim.fused import FusedOptimizerModule
 from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizer
+from torchrec.optim.replica_aware_rowwise_adagrad import (
+    ReplicaAwareTBEOptimizer,
+    ReplicaGradientReduction,
+    SparseRowExchange,
+)
 
 try:
     torch.ops.load_library("//deeplearning/fbgemm/fbgemm_gpu:sparse_ops")
@@ -1282,6 +1288,40 @@ class HybridEvalDMP(DistributedModelParallel):
                 )
 
 
+def _sparse_row_exchange(
+    kernel: SplitTableBatchedEmbeddingBagsCodegen,
+    replica_pg: dist.ProcessGroup,
+    kernel_index: int,
+    exchange_groups: Dict[
+        Tuple[Tuple[int, ...], int], Tuple[dist.ProcessGroup, dist.ProcessGroup]
+    ],
+    *,
+    early_launch: bool,
+    apply_before_next_lookup: bool,
+    use_all_gather: bool,
+    use_backward_lr: bool,
+) -> SparseRowExchange:
+    """Enable a TBE's deferred unique-row count and describe its row exchange."""
+    replica_ranks = tuple(dist.get_process_group_ranks(replica_pg))
+    if len(replica_ranks) != 2:
+        raise ValueError("sparse row exchange requires exactly two replicas")
+    dynamic_kernel = cast(Any, kernel)
+    dynamic_kernel.enable_none_deferred_unique_count()
+    nccl_group, gloo_group = exchange_groups[(replica_ranks, kernel_index)]
+    return SparseRowExchange(
+        count_source=dynamic_kernel,
+        size_group=gloo_group,
+        process_group=nccl_group,
+        early_launch=early_launch,
+        apply_before_next_lookup=apply_before_next_lookup,
+        use_all_gather=use_all_gather,
+        use_backward_lr=use_backward_lr,
+        peer_rank=next(rank for rank in replica_ranks if rank != dist.get_rank()),
+        num_rows=int(dynamic_kernel.total_hash_size),
+        dim=int(dynamic_kernel.max_D),
+    )
+
+
 class DMPCollection(DistributedModelParallel):
     """
     A wrapper around DistributedModelParallel that allows for multiple DMPs to be created and managed together.
@@ -1415,6 +1455,7 @@ class DMPCollection(DistributedModelParallel):
         self._all_reduce_hook: Optional[
             Callable[[dist.ProcessGroup, List[torch.Tensor]], None]
         ] = None
+        self._replica_gradient_sync_enabled = False
 
         if sharders is None:
             sharders = get_default_sharders()
@@ -1657,6 +1698,10 @@ class DMPCollection(DistributedModelParallel):
         Args:
             include_optimizer_state (bool): Flag to include optimizer state syncing upon call
         """
+        if self._replica_gradient_sync_enabled:
+            raise RuntimeError(
+                "DMPCollection.sync() cannot run with replica gradient sync enabled"
+            )
         # We sync per context to use the right all reduce process group.
         for ctx in self._ctxs:
             # Contexts flagged excluded_from_sync reconcile their replica weights by other
@@ -1669,6 +1714,218 @@ class DMPCollection(DistributedModelParallel):
                 self._sync_mcc_modules(ctx, include_optimizer_state)
 
             self._sync(ctx, include_optimizer_state)
+
+    def _replica_exchange_groups(
+        self,
+        min_ctas: Optional[int] = None,
+    ) -> Dict[Tuple[Tuple[int, ...], int], Tuple[dist.ProcessGroup, dist.ProcessGroup]]:
+        """Create one NCCL and one gloo group per (replica group, TBE index).
+
+        Each TBE exchanges rows on its own communicators, so exchanges launched
+        from backward hooks never depend on the order TBE backwards run in.
+        Every rank creates every group, in the same order, as ``new_group``
+        requires.
+        """
+        local: Dict[Tuple[int, ...], int] = {}
+        for ctx in self._ctxs:
+            if ctx.replica_pg is not None:
+                ranks = tuple(dist.get_process_group_ranks(ctx.replica_pg))
+                local[ranks] = max(local.get(ranks, 0), len(ctx.modules_to_sync))
+        all_local: List[Optional[Dict[Tuple[int, ...], int]]] = [None] * (
+            dist.get_world_size()
+        )
+        dist.all_gather_object(all_local, local)
+        unique_groups = sorted(
+            {ranks for groups in all_local if groups for ranks in groups}
+        )
+        num_tbes = max(
+            (n for groups in all_local if groups for n in groups.values()), default=0
+        )
+        exchange_groups: Dict[
+            Tuple[Tuple[int, ...], int], Tuple[dist.ProcessGroup, dist.ProcessGroup]
+        ] = {}
+        for ranks in unique_groups:
+            for tbe_index in range(num_tbes):
+                pg_options = None
+                if min_ctas is not None:
+                    pg_options = dist.ProcessGroupNCCL.Options()
+                    pg_options.config.min_ctas = min_ctas
+                    pg_options.config.max_ctas = max(min_ctas, 32)
+                nccl_group = dist.new_group(
+                    ranks=list(ranks), backend="nccl", pg_options=pg_options
+                )
+                gloo_group = dist.new_group(ranks=list(ranks), backend="gloo")
+                if ranks in local:
+                    assert isinstance(nccl_group, dist.ProcessGroup)
+                    assert isinstance(gloo_group, dist.ProcessGroup)
+                    exchange_groups[(ranks, tbe_index)] = (nccl_group, gloo_group)
+        return exchange_groups
+
+    def enable_replica_gradient_sync(  # noqa: C901
+        self,
+        *,
+        lr: float,
+        eps: float,
+        reduction: ReplicaGradientReduction | str = ReplicaGradientReduction.SUM,
+        sparse_row_exchange: bool = False,
+        early_exchange: bool = False,
+        apply_before_next_lookup: bool = False,
+        exchange_all_gather: bool = False,
+        exchange_min_ctas: Optional[int] = None,
+        use_backward_lr: bool = False,
+        broadcast_initial_weights: bool = False,
+    ) -> None:
+        """Install pre-update gradient synchronization for FBGEMM TBE shards.
+
+        Every physical TBE must use ``OptimType.NONE`` so backward exposes its
+        sparse flat-buffer gradient without updating weights. One adapter per
+        TBE all-reduces that full physical buffer over the matching replica
+        process group, then applies RowWise Adagrad to table-shaped weight views.
+        TBE weights must be FP32 or FP16. Conventional post-update weight/state
+        synchronization becomes invalid after this method is enabled.
+
+        Args:
+            lr: RowWise Adagrad learning rate.
+            eps: RowWise Adagrad epsilon.
+            reduction: whether replica gradients are summed or averaged.
+            sparse_row_exchange: with exactly two replicas, exchange only the
+                gradient rows each replica's backward touched (using the TBE's
+                deferred unique-row count) and update the union of those rows
+                in one kernel, instead of all-reducing the dense table.
+            early_exchange: start each TBE's row exchange from a hook as soon
+                as backward accumulates its gradient, instead of in ``step()``.
+            apply_before_next_lookup: apply each TBE's update right before its
+                next forward (or ``state_dict``) instead of in ``step()``.
+            exchange_all_gather: exchange rows with an all-gather padded to the
+                larger row count instead of P2P send/recv.
+            exchange_min_ctas: minimum NCCL CTAs for the row-exchange
+                communicators; ``None`` keeps the NCCL default.
+            use_backward_lr: with ``early_exchange``, apply each update with
+                the learning rate that was set when its backward ran (as a
+                fused in-backward TBE optimizer does) instead of the one at
+                ``step()``.
+            broadcast_initial_weights: broadcast every TBE's weights from the
+                lowest rank of its replica group, so replicas start identical.
+        """
+        if self._replica_gradient_sync_enabled:
+            raise RuntimeError("replica gradient sync is already enabled")
+        if not sparse_row_exchange and (
+            early_exchange
+            or apply_before_next_lookup
+            or exchange_all_gather
+            or exchange_min_ctas is not None
+            or use_backward_lr
+        ):
+            raise ValueError(
+                "early_exchange, apply_before_next_lookup, exchange_all_gather, "
+                "exchange_min_ctas and use_backward_lr require sparse_row_exchange"
+            )
+
+        optimizers: List[KeyedOptimizer | Tuple[str, KeyedOptimizer]] = []
+        replica_optimizers: List[ReplicaAwareTBEOptimizer] = []
+        exchange_groups = (
+            self._replica_exchange_groups(exchange_min_ctas)
+            if sparse_row_exchange
+            else {}
+        )
+        for context_index, context in enumerate(self._ctxs):
+            replica_pg = context.replica_pg
+            assert replica_pg is not None, "replica_pg is not initialized"
+            for kernel_index, (kernel, _) in enumerate(context.modules_to_sync):
+                if not isinstance(kernel, SplitTableBatchedEmbeddingBagsCodegen):
+                    raise ValueError(
+                        "replica gradient sync supports only FBGEMM "
+                        "SplitTableBatchedEmbeddingBagsCodegen kernels"
+                    )
+                if kernel.optimizer != EmbOptimType.NONE:
+                    raise ValueError(
+                        "replica gradient sync requires FBGEMM OptimType.NONE, got "
+                        f"{kernel.optimizer} for tables {kernel.table_names}"
+                    )
+                dynamic_kernel = cast(Any, kernel)
+                flat_weight = cast(torch.Tensor, dynamic_kernel.weights_dev)
+                table_weights = cast(
+                    List[torch.Tensor], list(dynamic_kernel.split_embedding_weights())
+                )
+                table_names = cast(Optional[List[str]], dynamic_kernel.table_names)
+                if table_names is None or len(table_weights) != len(table_names):
+                    raise ValueError("TBE table names and weight views must align")
+                weights_physical_offsets = cast(
+                    List[int], dynamic_kernel.weights_physical_offsets
+                )
+
+                params: Dict[str, torch.Tensor] = {}
+                gradient_offsets: Dict[str, int] = {}
+                for table_index, (table_name, table_weight) in enumerate(
+                    zip(table_names, table_weights)
+                ):
+                    if (
+                        table_weight.untyped_storage().data_ptr()
+                        != flat_weight.untyped_storage().data_ptr()
+                    ):
+                        raise ValueError(
+                            "replica gradient sync requires device-resident TBE weights"
+                        )
+                    param_name = f"{table_name}.{table_index}"
+                    params[param_name] = table_weight.detach().requires_grad_(True)
+                    gradient_offsets[param_name] = weights_physical_offsets[table_index]
+
+                row_exchange = (
+                    _sparse_row_exchange(
+                        kernel,
+                        replica_pg,
+                        kernel_index,
+                        exchange_groups,
+                        early_launch=early_exchange,
+                        apply_before_next_lookup=apply_before_next_lookup,
+                        use_all_gather=exchange_all_gather,
+                        use_backward_lr=use_backward_lr,
+                    )
+                    if sparse_row_exchange
+                    else None
+                )
+                replica_optimizer = ReplicaAwareTBEOptimizer(
+                    params=params,
+                    gradient_offsets=gradient_offsets,
+                    flat_weight=flat_weight,
+                    process_group=replica_pg,
+                    gradient_reduction=reduction,
+                    lr=lr,
+                    eps=eps,
+                    row_exchange=row_exchange,
+                )
+                replica_optimizers.append(replica_optimizer)
+                optimizers.append(
+                    (f"context_{context_index}.tbe_{kernel_index}", replica_optimizer)
+                )
+
+        if not optimizers:
+            raise ValueError("DMPCollection has no FBGEMM TBE kernels to optimize")
+        logger.info(
+            "replica gradient sync: %d TBEs, reduction=%s, sparse_row_exchange=%s, "
+            "early_exchange=%s, apply_before_next_lookup=%s, exchange_all_gather=%s, "
+            "exchange_min_ctas=%s, use_backward_lr=%s, broadcast_initial_weights=%s",
+            len(optimizers),
+            ReplicaGradientReduction(reduction).value,
+            sparse_row_exchange,
+            early_exchange,
+            apply_before_next_lookup,
+            exchange_all_gather,
+            exchange_min_ctas,
+            use_backward_lr,
+            broadcast_initial_weights,
+        )
+        if broadcast_initial_weights:
+            for replica_optimizer in replica_optimizers:
+                replica_optimizer.broadcast_weights()
+        replica_gradient_optimizer = CombinedOptimizer(optimizers)
+        self._optim = CombinedOptimizer(
+            [
+                ("fused", self._optim),
+                ("replica_gradient", replica_gradient_optimizer),
+            ]
+        )
+        self._replica_gradient_sync_enabled = True
 
     def _sync_mcc_modules(
         self,
