@@ -65,10 +65,15 @@ static void on_global_id_fetched(
         },
         c10::TensorOptions().dtype(c->scalar_type));
   }
-  void* ptr = reinterpret_cast<void*>(
-      reinterpret_cast<uintptr_t>(tensor.data_ptr()) +
-      optimizer_state * data_len);
-  memcpy(ptr, data, data_len);
+  torch::Tensor row = tensor[optimizer_state];
+  TORCH_CHECK(
+      data_len == row.nbytes(),
+      "fetched value has ",
+      data_len,
+      " bytes, expected ",
+      row.nbytes(),
+      " like the other optimizer states of this id");
+  memcpy(row.data_ptr(), data, data_len);
 }
 
 static void on_all_fetched(void* ctx) {
