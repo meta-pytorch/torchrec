@@ -15,6 +15,30 @@ import torchrec
 
 
 class RowWiseAdagradTest(unittest.TestCase):
+    def test_sparse_gradient_matches_dense_gradient(self) -> None:
+        dense = torch.nn.EmbeddingBag(6, 4, mode="sum", sparse=False)
+        sparse = torch.nn.EmbeddingBag(6, 4, mode="sum", sparse=True)
+        sparse.load_state_dict(dense.state_dict())
+        dense_opt = torchrec.optim.RowWiseAdagrad(dense.parameters(), lr=0.2, eps=1e-8)
+        sparse_opt = torchrec.optim.RowWiseAdagrad(
+            sparse.parameters(), lr=0.2, eps=1e-8
+        )
+
+        for indices in (torch.tensor([0, 0, 2, 5]), torch.tensor([2, 3, 3, 5])):
+            offsets = torch.tensor([0, 2])
+            dense_opt.zero_grad()
+            sparse_opt.zero_grad()
+            dense(indices, offsets).square().sum().backward()
+            sparse(indices, offsets).square().sum().backward()
+            dense_opt.step()
+            sparse_opt.step()
+
+            torch.testing.assert_close(sparse.weight, dense.weight)
+            torch.testing.assert_close(
+                sparse_opt.state[sparse.weight]["sum"],
+                dense_opt.state[dense.weight]["sum"],
+            )
+
     def test_optim(self) -> None:
         embedding_bag = torch.nn.EmbeddingBag(
             num_embeddings=4, embedding_dim=4, mode="sum"
@@ -45,7 +69,8 @@ class RowWiseAdagradTest(unittest.TestCase):
 
         # pyrefly: ignore[implicit-import]
         row_wise_opt = torchrec.optim.RowWiseAdagrad(rowwise_embedding_bag.parameters())
-        opt = torch.optim.Adagrad(embedding_bag.parameters())
+        # Citrine C2: dense Adagrad can use the foreach implementation.
+        opt = torch.optim.Adagrad(embedding_bag.parameters(), foreach=True)
 
         index, offsets = torch.tensor([0, 3]), torch.tensor([0, 1])
 
