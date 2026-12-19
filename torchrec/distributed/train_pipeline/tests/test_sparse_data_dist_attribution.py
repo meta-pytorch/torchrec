@@ -332,6 +332,32 @@ class SparseDataDistAttributionTest(unittest.TestCase):
                 else:
                     self._assert_attribution(error, "input_dist_start", metadata, 73)
 
+    def test_splits_launch_failure_uses_context_metadata(self) -> None:
+        for metadata in (None, object()):
+            with self.subTest(attributed=metadata is not None):
+                context = TrainPipelineContext(
+                    index=73,
+                    version=1,
+                    batch_metadata=metadata,
+                )
+                pipeline, _ = self._make_pipeline(context)
+                error = RuntimeError("splits launch failed")
+
+                with (
+                    patch(
+                        "torchrec.distributed.train_pipeline.utils.FusedKJTListSplitsAwaitable",
+                        side_effect=error,
+                    ),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    pipeline.start_sparse_data_dist(batch=_Batch(), context=context)
+
+                self.assertIs(error, raised.exception)
+                if metadata is None:
+                    self.assertIsNone(get_exception_attribution(error))
+                else:
+                    self._assert_attribution(error, "input_dist_splits", metadata, 73)
+
     def test_wait_failure_uses_supplied_context_metadata(self) -> None:
         for metadata in (None, object()):
             with self.subTest(attributed=metadata is not None):
