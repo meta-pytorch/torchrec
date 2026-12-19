@@ -27,7 +27,7 @@ from torchrec.distributed.types import (
     ShardingEnv,
     ShardingPlan,
 )
-from torchrec.distributed.utils import init_parameters
+from torchrec.distributed.utils import get_device_hbm_cap, init_parameters
 from torchrec.modules.utils import reset_module_states_post_sharding
 
 try:
@@ -264,6 +264,7 @@ def _shard_modules(  # noqa: C901
                     local_world_size=get_local_size(env.world_size),
                     world_size=env.world_size,
                     compute_device=device.type,
+                    hbm_cap=get_device_hbm_cap(device),
                     pod_size=get_topology_domain_multiple(),
                 )
             )

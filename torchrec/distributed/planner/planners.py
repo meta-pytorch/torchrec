@@ -85,7 +85,7 @@ from torchrec.distributed.types import (
     ShardingType,
     ShardMetadata,
 )
-from torchrec.distributed.utils import get_device_type, none_throws
+from torchrec.distributed.utils import get_device_hbm_cap, get_device_type, none_throws
 
 try:
     # This is a safety measure against torch package issues for when
@@ -634,6 +634,7 @@ class EmbeddingPlannerBase(ShardingPlanner):
                 local_world_size=get_local_size(),
                 world_size=dist.get_world_size(),
                 compute_device=compute_device,
+                hbm_cap=get_device_hbm_cap(compute_device),
                 pod_size=get_topology_domain_multiple(),
             )
         self._topology: Topology = topology
