@@ -2389,6 +2389,45 @@ class GetRecatOverflowTest(unittest.TestCase):
         )
 
 
+class VariableStrideDistInitTest(unittest.TestCase):
+    def test_dist_init_variable_stride_matches_reference(self) -> None:
+        # Received rank-major: (rank, key) segments with strides r0=[2, 1], r1=[1, 3].
+        devices = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda", 0))
+        for device, fewer_host_syncs in itertools.product(devices, (True, False)):
+            with self.subTest(
+                device=device, fewer_host_syncs=fewer_host_syncs
+            ), patch.dict(
+                os.environ,
+                {"TORCHREC_VBE_DIST_INIT_FEWER_HOST_SYNCS": str(int(fewer_host_syncs))},
+            ):
+                values = torch.arange(1, 10, dtype=torch.int64, device=device)
+                kjt = KeyedJaggedTensor.dist_init(
+                    keys=["f0", "f1"],
+                    tensors=[
+                        torch.tensor([1, 2, 0, 3, 1, 0, 2], device=device),
+                        values,
+                        torch.tensor([2, 1, 1, 3], device=device),
+                        values.float() / 10,
+                    ],
+                    variable_stride_per_key=True,
+                    num_workers=2,
+                    recat=_get_recat(local_split=2, num_splits=2, device=device),
+                    stride_per_rank=None,
+                )
+
+                self.assertEqual(kjt.lengths().tolist(), [1, 2, 3, 0, 1, 0, 2])
+                self.assertEqual(kjt.values().tolist(), list(range(1, 10)))
+                torch.testing.assert_close(
+                    kjt.weights(), torch.arange(1, 10, device=device).float() / 10
+                )
+                self.assertEqual(kjt.length_per_key(), [6, 3])
+                self.assertEqual(kjt.offset_per_key(), [0, 6, 9])
+                self.assertEqual(kjt.stride_per_key_per_rank(), [[2, 1], [1, 3]])
+                self.assertEqual(kjt.stride_per_key(), [3, 4])
+
+
 class SplitsAllToAllOverflowDebugGatingTest(unittest.TestCase):
     """`_wait_impl` reads the input splits back only when `TORCHREC_OVERFLOW_DEBUG` is on."""
 
