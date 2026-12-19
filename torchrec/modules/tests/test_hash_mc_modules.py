@@ -2724,3 +2724,171 @@ class TestFreshRegionSplit(unittest.TestCase):
             bool(torch.all(split._hash_zch_identities.view(2, 10)[:, 8:] == -1)),
             f"{out=}",
         )
+
+    def test_fresh_wins_read_export_preserves_probe_inputs(self) -> None:
+        class Probe(torch.nn.Module):
+            def __init__(self, module: HashZchManagedCollisionModule) -> None:
+                super().__init__()
+                self.module = module
+
+            def forward(
+                self, values: torch.Tensor, sizes: torch.Tensor, offsets: torch.Tensor
+            ) -> torch.Tensor:
+                return self.module._fresh_wins_read(values, sizes, offsets)
+
+        # Use one slot per region so ID and slot numbers differ without relying
+        # on a particular hash. Both probes must consume IDs, not prior slots.
+        m = self._build(8, 4, 50.0)
+        m._hash_zch_identities.copy_(
+            torch.tensor([[0], [0], [1], [-1], [-1], [2], [-1], [-1]])
+        )
+        m.reset_inference_mode()
+        probe = Probe(m)
+        values = torch.tensor([2, 3, 1, 0, 2])
+        inputs = (values, torch.full_like(values, 2), values * 2)
+        expected = torch.tensor([5, -1, 2, 1, 5])
+        traced = torch.fx.symbolic_trace(probe)
+        exported = torch.export.export(probe, inputs, strict=True).module()
+        for graph in (traced, exported):
+            torch.testing.assert_close(graph(*inputs), expected)
+            misses = torch.full_like(values, 3)
+            torch.testing.assert_close(
+                graph(misses, inputs[1], misses * 2), torch.full_like(values, -1)
+            )
+
+    def test_fresh_wins_read_prefers_fresh_over_main(self) -> None:
+        # One Main and one Fresh slot per bucket: both, Main only, Fresh only,
+        # neither. Seed the table because the public CPU kernel is read-only.
+        m = self._build(8, 4, 50.0)
+        identities = torch.tensor([[0], [0], [1], [-1], [-1], [2], [-1], [-1]])
+        m._hash_zch_identities.copy_(identities)
+        values = torch.tensor([2, 3, 1, 0, 2])
+        feature = JaggedTensor(values=values, lengths=torch.ones_like(values))
+        suffix = m.remap({"f_readonly": feature})["f_readonly"]
+        m.reset_inference_mode()
+        scripted = torch.jit.script(m)
+        for result in (suffix, m({"f": feature})["f"], scripted({"f": feature})["f"]):
+            self.assertEqual(result.values().tolist(), [5, 2, 1, 5])
+            self.assertEqual(result.lengths().tolist(), [1, 0, 1, 1, 1])
+        torch.testing.assert_close(m._hash_zch_identities, identities)
+
+    def _assert_remap_dispatch(
+        self, feature_name: str, expect_fresh_wins: bool
+    ) -> None:
+        # Read-only region enabled requests routes remap() to _fresh_wins_read;
+        # any other feature uses the insert kernel. Both are
+        # mocked so the test asserts which branch ran, not its result.
+        m = self._build(20, 2, 20.0)
+        values = torch.tensor([1, 2], dtype=torch.int64)
+        lengths = torch.tensor([1, 1], dtype=torch.int64)
+        remapped = torch.tensor([0, 1], dtype=torch.int64)
+        with patch.object(m, "_fresh_wins_read", return_value=remapped) as fresh_wins:
+            with patch.object(
+                m, "_zero_collision_hash", return_value=(remapped, None)
+            ) as kernel:
+                m.remap({feature_name: JaggedTensor(values=values, lengths=lengths)})
+        if expect_fresh_wins:
+            fresh_wins.assert_called_once()
+            kernel.assert_not_called()
+        else:
+            fresh_wins.assert_not_called()
+            kernel.assert_called_once()
+
+    def test_remap_read_dispatches_to_fresh_wins(self) -> None:
+        self._assert_remap_dispatch("f_readonly", expect_fresh_wins=True)
+
+    def test_remap_write_does_not_use_fresh_wins(self) -> None:
+        self._assert_remap_dispatch("f", expect_fresh_wins=False)
+
+    def _write_fresh_region(
+        self, m: HashZchManagedCollisionModule, values: torch.Tensor
+    ) -> None:
+        # Inserts only target Main, so write Fresh by running the kernel on each
+        # bucket's Fresh window, as streaming writers do.
+        mapped, local_sizes, offsets = m.input_mapper(values=values, output_offset=None)
+        fresh_sizes, fresh_offsets = m._region_window(
+            local_sizes, offsets, is_fresh=True
+        )
+        m._zero_collision_hash(
+            input=mapped,
+            identities=m._hash_zch_identities,
+            max_probe=m._max_probe,
+            circular_probe=True,
+            exp_hours=-1,
+            readonly=False,
+            local_sizes=fresh_sizes,
+            offsets=fresh_offsets,
+            metadata=None,
+            output_on_uvm=False,
+            disable_fallback=True,
+            _modulo_identity_DPRECATED=False,
+            input_metadata=None,
+            eviction_threshold=-1,
+            eviction_policy=0,
+            opt_in_prob=-1,
+            num_reserved_slots=m.get_reserved_slots_per_bucket(),
+            opt_in_rands=None,
+            runtime_meta=None,
+        )
+
+    def _assert_readonly_region(
+        self,
+        values: torch.Tensor,
+        write_main: bool,
+        write_fresh: bool,
+        expect_fresh: bool,
+    ) -> None:
+        # E2E via the real kernel: populate the region(s), then assert each id
+        # resolves into its expected window (Fresh slots >= main_size, else Main).
+        zch_size, total_num_buckets, percent = 100, 2, 20.0
+        bucket_size = zch_size // total_num_buckets
+        main_size = 40
+        m = self._build(zch_size, total_num_buckets, percent, device="cuda")
+        feature = JaggedTensor(values=values, lengths=torch.ones_like(values))
+        if write_fresh:
+            self._write_fresh_region(m, values)
+        if write_main:
+            # A publish-time lookup/insert must own a Main slot even if the ID
+            # already exists in Fresh. Only readers prefer the streaming copy.
+            main = m.remap({"f": feature})["f"].values()
+            self.assertEqual(main.numel(), values.numel())
+            self.assertTrue(bool(torch.all(main % bucket_size < main_size)))
+        out = m.remap({"f_readonly": feature})["f_readonly"].values()
+        self.assertEqual(int(out.numel()), int(values.numel()), f"{out=}")
+        slot_in_bucket = out % bucket_size
+        if expect_fresh:
+            self.assertTrue(
+                bool(torch.all(slot_in_bucket >= main_size)),
+                f"expected Fresh slots: {out=}",
+            )
+        else:
+            self.assertTrue(
+                bool(torch.all(slot_in_bucket < main_size)),
+                f"expected Main slots: {out=}",
+            )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 1,
+        "This test requires at least one GPU",
+    )
+    def test_fresh_wins_read_returns_fresh_slot(self) -> None:
+        # An id written to BOTH regions resolves to its Fresh slot.
+        self._assert_readonly_region(
+            torch.tensor([0, 1], dtype=torch.int64, device="cuda"),
+            write_main=True,
+            write_fresh=True,
+            expect_fresh=True,
+        )
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 1,
+        "This test requires at least one GPU",
+    )
+    def test_fresh_wins_read_falls_back_to_main_on_fresh_miss(self) -> None:
+        # With Fresh empty the result must match a Main-only read.
+        self._assert_readonly_region(
+            torch.tensor([0, 1], dtype=torch.int64, device="cuda"),
+            write_main=True,
+            write_fresh=False,
+            expect_fresh=False,
+        )

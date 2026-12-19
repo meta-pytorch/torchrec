@@ -605,6 +605,59 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         region_offsets = offsets + main_size if is_fresh else offsets
         return torch.full_like(local_sizes, region_size), region_offsets
 
+    def _region_read(
+        self,
+        values: torch.Tensor,
+        local_sizes: torch.Tensor,
+        offsets: torch.Tensor,
+        is_fresh: bool,
+    ) -> torch.Tensor:
+        # Read-only probe confined to one (Main or Fresh) region window via
+        # local_sizes/offsets; write-side kernel args are unused, passed as
+        # neutral values.
+        region_sizes, region_offsets = self._region_window(
+            local_sizes, offsets, is_fresh=is_fresh
+        )
+        # The hash meta kernel returns its input object as the slot tensor.
+        # Give each probe a distinct view so export cannot substitute its slots
+        # for the original IDs or conflate the two outputs. No data is copied.
+        remapped_ids, _ = self._zero_collision_hash(
+            input=values.view_as(values),
+            identities=self._hash_zch_identities,
+            max_probe=self._max_probe,
+            circular_probe=True,
+            exp_hours=-1,  # deprecated, always -1
+            readonly=True,
+            local_sizes=region_sizes,
+            offsets=region_offsets,
+            metadata=None,
+            output_on_uvm=False,
+            disable_fallback=True,  # A miss must return -1, not a fallback slot.
+            _modulo_identity_DPRECATED=False,  # deprecated, always False
+            input_metadata=None,
+            eviction_threshold=-1,
+            eviction_policy=0,
+            opt_in_prob=-1,
+            num_reserved_slots=-1,
+            opt_in_rands=None,
+            runtime_meta=None,
+        )
+        return remapped_ids
+
+    def _fresh_wins_read(
+        self,
+        values: torch.Tensor,
+        local_sizes: Optional[torch.Tensor],
+        offsets: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        # With Fresh empty every id misses, so this reduces to a Main-only read.
+        assert local_sizes is not None and offsets is not None
+        fresh_ids = self._region_read(values, local_sizes, offsets, is_fresh=True)
+        # Keep the probe shapes independent of the hit pattern. Boolean indexing
+        # would compact the misses and synchronize with the host on CUDA.
+        main_ids = self._region_read(values, local_sizes, offsets, is_fresh=False)
+        return torch.where(fresh_ids == -1, main_ids, fresh_ids)
+
     # TODO: This is hacky as we are using parameters to go through publishing.
     # Can remove once working out buffer solution.
     def named_buffers(
@@ -851,44 +904,46 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
                     else None
                 )
 
-                # Main reads and inserts must start at the same hash modulo,
-                # even when max_probe is smaller than the bucket.
-                if self._percent_fresh_region > 0:
-                    local_sizes, offsets = self._region_window(
-                        local_sizes, offsets, is_fresh=False
-                    )
-
                 num_reserved_slots: int = self.get_reserved_slots_per_bucket()
-                remapped_ids, evictions = self._zero_collision_hash(
-                    input=values,
-                    identities=self._hash_zch_identities,
-                    max_probe=self._max_probe,
-                    circular_probe=True,
-                    exp_hours=-1,  # deprecated, always -1
-                    readonly=overwrite_readonly,
-                    local_sizes=local_sizes,
-                    offsets=offsets,
-                    metadata=overwrite_metadata,
-                    # Use self._is_inference to turn on writing to pinned
-                    # CPU memory directly. But may not have perf benefit.
-                    output_on_uvm=False,  # self._is_inference,
-                    disable_fallback=self._disable_fallback,
-                    _modulo_identity_DPRECATED=False,  # deprecated, always False
-                    input_metadata=input_metadata,
-                    eviction_threshold=eviction_threshold,
-                    eviction_policy=self.eviction_flag,
-                    opt_in_prob=self._opt_in_prob,
-                    num_reserved_slots=num_reserved_slots,
-                    opt_in_rands=opt_in_rands,
-                    # When we use _hash_zch_runtime_meta to save custom metadata, don't pass _hash_zch_runtime_meta to the kernel.
-                    # runtime_meta is managed externally via update_runtime_meta()
-                    # and should not be incremented by the kernel.
-                    runtime_meta=(
-                        None
-                        if self._write_runtime_meta_dim > 0
-                        else self._hash_zch_runtime_meta
-                    ),
-                )
+                if overwrite_readonly and self._percent_fresh_region > 0:
+                    remapped_ids = self._fresh_wins_read(values, local_sizes, offsets)
+                    evictions = None
+                else:
+                    # A mutating lookup owns Main even when Fresh shadows the ID.
+                    if self._percent_fresh_region > 0:
+                        local_sizes, offsets = self._region_window(
+                            local_sizes, offsets, is_fresh=False
+                        )
+                    remapped_ids, evictions = self._zero_collision_hash(
+                        input=values,
+                        identities=self._hash_zch_identities,
+                        max_probe=self._max_probe,
+                        circular_probe=True,
+                        exp_hours=-1,  # deprecated, always -1
+                        readonly=overwrite_readonly,
+                        local_sizes=local_sizes,
+                        offsets=offsets,
+                        metadata=overwrite_metadata,
+                        # Use self._is_inference to turn on writing to pinned
+                        # CPU memory directly. But may not have perf benefit.
+                        output_on_uvm=False,  # self._is_inference,
+                        disable_fallback=self._disable_fallback,
+                        _modulo_identity_DPRECATED=False,  # deprecated, always False
+                        input_metadata=input_metadata,
+                        eviction_threshold=eviction_threshold,
+                        eviction_policy=self.eviction_flag,
+                        opt_in_prob=self._opt_in_prob,
+                        num_reserved_slots=num_reserved_slots,
+                        opt_in_rands=opt_in_rands,
+                        # When we use _hash_zch_runtime_meta to save custom metadata, don't pass _hash_zch_runtime_meta to the kernel.
+                        # runtime_meta is managed externally via update_runtime_meta()
+                        # and should not be incremented by the kernel.
+                        runtime_meta=(
+                            None
+                            if self._write_runtime_meta_dim > 0
+                            else self._hash_zch_runtime_meta
+                        ),
+                    )
                 if reverse_indices is not None:
                     values = torch.index_select(values, 0, reverse_indices)
                     remapped_ids = torch.index_select(remapped_ids, 0, reverse_indices)
