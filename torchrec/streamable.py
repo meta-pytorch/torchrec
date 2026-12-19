@@ -8,8 +8,14 @@
 # pyre-strict
 
 import abc
+from typing import Optional
 
 import torch
+
+
+def _cuda_stream(device: torch.device) -> Optional[torch.cuda.Stream]:
+    """The current stream of a CUDA ``device``; None for other devices."""
+    return torch.cuda.current_stream(device) if device.type == "cuda" else None
 
 
 class Multistreamable(abc.ABC):
