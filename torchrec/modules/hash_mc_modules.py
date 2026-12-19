@@ -658,6 +658,60 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         main_ids = self._region_read(values, local_sizes, offsets, is_fresh=False)
         return torch.where(fresh_ids == -1, main_ids, fresh_ids)
 
+    def fresh_region_write(
+        self, values: torch.Tensor
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Insert ``values`` into the Fresh region of their buckets, in training
+        or inference mode.
+
+        This is the only way to write the Fresh region. Main-region inserts go
+        through ``remap`` in training mode, which confines them to Main.
+
+        A value already in Fresh keeps its slot. Nothing is evicted: a value
+        whose Fresh region has no free slot within ``max_probe`` gets -1.
+
+        Returns:
+            The identity-table slot of each value (-1 for a value that found
+            no slot), and the evicted slots, which are empty while nothing is
+            evicted.
+        """
+        assert (
+            self._percent_fresh_region > 0
+        ), "fresh_region_write needs a Region Split (percent_fresh_region > 0)"
+        output_offset = self._output_global_offset_tensor
+        if output_offset is not None:
+            output_offset, _ = _tensor_may_to_device(output_offset, self.device)
+        values, _ = _tensor_may_to_device(values, self.device)
+        values, local_sizes, offsets = self.input_mapper(
+            values=values,
+            output_offset=output_offset,
+        )
+        fresh_sizes, fresh_offsets = self._region_window(
+            local_sizes, offsets, is_fresh=True
+        )
+        with torch.no_grad():
+            return self._zero_collision_hash(
+                input=values,
+                identities=self._hash_zch_identities,
+                max_probe=self._max_probe,
+                circular_probe=True,
+                exp_hours=-1,  # deprecated, always -1
+                readonly=False,
+                local_sizes=fresh_sizes,
+                offsets=fresh_offsets,
+                metadata=None,
+                output_on_uvm=False,
+                disable_fallback=True,  # Never write a new row to a colliding slot.
+                _modulo_identity_DPRECATED=False,  # deprecated, always False
+                input_metadata=None,
+                eviction_threshold=-1,
+                eviction_policy=0,
+                opt_in_prob=-1,
+                num_reserved_slots=self.get_reserved_slots_per_bucket(),
+                opt_in_rands=None,
+                runtime_meta=None,
+            )
+
     # TODO: This is hacky as we are using parameters to go through publishing.
     # Can remove once working out buffer solution.
     def named_buffers(
