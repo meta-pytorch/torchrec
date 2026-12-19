@@ -590,6 +590,21 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         )
         return main_size, fresh_size
 
+    def _region_window(
+        self,
+        local_sizes: Optional[torch.Tensor],
+        offsets: Optional[torch.Tensor],
+        is_fresh: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Restrict placement to the target Main or Fresh region within each bucket.
+        main_size = self._main_size
+        fresh_size = self._fresh_size
+        assert main_size is not None and fresh_size is not None
+        assert local_sizes is not None and offsets is not None
+        region_size = fresh_size if is_fresh else main_size
+        region_offsets = offsets + main_size if is_fresh else offsets
+        return torch.full_like(local_sizes, region_size), region_offsets
+
     # TODO: This is hacky as we are using parameters to go through publishing.
     # Can remove once working out buffer solution.
     def named_buffers(
@@ -835,6 +850,13 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
                     and self.training
                     else None
                 )
+
+                # Main reads and inserts must start at the same hash modulo,
+                # even when max_probe is smaller than the bucket.
+                if self._percent_fresh_region > 0:
+                    local_sizes, offsets = self._region_window(
+                        local_sizes, offsets, is_fresh=False
+                    )
 
                 num_reserved_slots: int = self.get_reserved_slots_per_bucket()
                 remapped_ids, evictions = self._zero_collision_hash(
