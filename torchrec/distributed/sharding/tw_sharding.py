@@ -413,6 +413,7 @@ class TwPooledEmbeddingDist(
                 callbacks=None,
                 codecs=self._codecs,
             )
+            self._label_collective_for_attribution(self._variable_dist)
         self._dist = PooledEmbeddingsAllToAll(
             pg=self._pg,
             dim_sum_per_rank=self._dim_sum_per_rank,
@@ -420,6 +421,7 @@ class TwPooledEmbeddingDist(
             callbacks=self._callbacks,
             codecs=self._codecs,
         )
+        self._label_collective_for_attribution(self._dist)
 
 
 class TwPooledEmbeddingSharding(

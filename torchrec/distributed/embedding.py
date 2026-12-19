@@ -39,6 +39,7 @@ from torchrec.distributed.embedding_lookup import (
     PartiallyMaterializedTensor,
 )
 from torchrec.distributed.embedding_sharding import (
+    BaseEmbeddingDist,
     EmbeddingSharding,
     EmbeddingShardingInfo,
     KJTListSplitsAwaitable,
@@ -1533,11 +1534,33 @@ class ShardedEmbeddingCollection(
                 self._updates.append(sharding.create_update(lookup))
             self._lookups.append(lookup)
 
+    def _stamp_output_dist_fqn(self) -> None:
+        """Label each output dist with the module FQN and its sharding type.
+
+        Attribution only; mirrors ShardedEmbeddingBagCollection. The
+        label rides to the backward pass on the collective's info object so a trace
+        consumer can tell which module issued a backward collective -- backward runs
+        on the autograd thread, which the forward ``[output_dist]_[{module_fqn}]``
+        span does not reach.
+
+        The dist forwards the labels to the collective it builds. They cannot be
+        applied to that collective from here: it is created lazily on the first
+        forward and does not exist yet at this point.
+        """
+        if self._module_fqn is None:
+            return
+        for sharding_type, output_dist in zip(
+            self._sharding_type_to_sharding, self._output_dists
+        ):
+            if isinstance(output_dist, BaseEmbeddingDist):
+                output_dist.set_attribution_labels(self._module_fqn, sharding_type)
+
     def _create_output_dist(
         self,
     ) -> None:
         for sharding in self._sharding_type_to_sharding.values():
             self._output_dists.append(sharding.create_output_dist())
+        self._stamp_output_dist_fqn()
 
     def _dedup_indices(
         self,
