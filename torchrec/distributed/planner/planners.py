@@ -20,6 +20,7 @@ from typing import Callable, cast, Dict, Iterator, List, Optional, Tuple, Union
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.distributed.distributed_c10d import _get_object_coll_device
 from torchrec.distributed.collective_utils import invoke_on_rank_and_broadcast_result
 from torchrec.distributed.comm import get_local_size, get_topology_domain_multiple
 from torchrec.distributed.embedding_types import (
@@ -31,7 +32,7 @@ from torchrec.distributed.logging_handlers import (
     OptimizationTechnique,
     TorchrecComponent,
 )
-from torchrec.distributed.planner.constants import BATCH_SIZE, MAX_SIZE
+from torchrec.distributed.planner.constants import BATCH_SIZE, HBM_CAP, MAX_SIZE
 from torchrec.distributed.planner.enumerators import EmbeddingEnumerator
 from torchrec.distributed.planner.partitioners import GreedyPerfPartitioner
 from torchrec.distributed.planner.perf_models import NoopPerfModel
@@ -593,6 +594,20 @@ def _add_back_key_value_l1(
                 )
 
 
+class _DefaultTopology(Topology):
+    """A homogeneous topology inferred from this rank's selected device."""
+
+    def __init__(self, device: torch.device, world_size: int) -> None:
+        self.local_hbm_cap: Optional[int] = get_device_hbm_cap(device)
+        super().__init__(
+            local_world_size=get_local_size(world_size),
+            world_size=world_size,
+            compute_device=device.type,
+            hbm_cap=self.local_hbm_cap,
+            pod_size=get_topology_domain_multiple(),
+        )
+
+
 class EmbeddingPlannerBase(ShardingPlanner):
     """
     Base class for embedding sharding planners that provides common initialization
@@ -629,13 +644,8 @@ class EmbeddingPlannerBase(ShardingPlanner):
         heuristical_storage_reservation_percentage: float = 0.15,
     ) -> None:
         if topology is None:
-            compute_device = get_device_type()
-            topology = Topology(
-                local_world_size=get_local_size(),
-                world_size=dist.get_world_size(),
-                compute_device=compute_device,
-                hbm_cap=get_device_hbm_cap(compute_device),
-                pod_size=get_topology_domain_multiple(),
+            topology = _DefaultTopology(
+                torch.device(get_device_type()), dist.get_world_size()
             )
         self._topology: Topology = topology
         self._batch_size: int = batch_size if batch_size else BATCH_SIZE
@@ -680,7 +690,9 @@ class EmbeddingPlannerBase(ShardingPlanner):
         pg: Optional[dist.ProcessGroup] = None,
     ) -> ShardingPlan:
         """
-        Call self.plan(...) on rank 0 and broadcast
+        Call self.plan(...) on rank 0 and broadcast. For the default CUDA
+        topology, use the smallest reported capacity in the process group.
+        Explicit topologies on the planning rank retain their own budgets.
 
         Args:
             module (nn.Module): the module to shard.
@@ -690,6 +702,14 @@ class EmbeddingPlannerBase(ShardingPlanner):
         Returns:
             ShardingPlan: the sharding plan for the module.
         """
+        return self._collective_plan(module, sharders, pg)
+
+    def _collective_plan(
+        self,
+        module: nn.Module,
+        sharders: Optional[List[ModuleSharder[nn.Module]]],
+        pg: Optional[dist.ProcessGroup],
+    ) -> ShardingPlan:
         if pg is None:
             assert dist.is_initialized(), (
                 "The default process group is not yet initialized. "
@@ -700,14 +720,38 @@ class EmbeddingPlannerBase(ShardingPlanner):
 
         if sharders is None:
             sharders = get_default_sharders()
-        return invoke_on_rank_and_broadcast_result(
-            # pyrefly: ignore[bad-argument-type]
-            pg,
-            0,
-            self.plan,
-            module,
-            sharders,
-        )
+        # The leader plans for every rank. A larger local GPU must not inflate
+        # the homogeneous budget of a smaller peer. Enter the same collective
+        # even if only the leader supplied an explicit topology.
+        topology = self._topology
+        local_cap = None
+        if pg.size() > 1:
+            if isinstance(topology, _DefaultTopology):
+                local_cap = topology.local_hbm_cap
+            capacity = torch.tensor(
+                local_cap or HBM_CAP,
+                dtype=torch.int64,
+                device=_get_object_coll_device(pg),
+            )
+            dist.all_reduce(capacity, op=dist.ReduceOp.MIN, group=pg)
+            if local_cap is not None:
+                shared_cap = int(capacity.item())
+                for device in topology.devices:
+                    device.storage.hbm = shared_cap
+
+        try:
+            return invoke_on_rank_and_broadcast_result(
+                # pyrefly: ignore[bad-argument-type]
+                pg,
+                0,
+                self.plan,
+                module,
+                sharders,
+            )
+        finally:
+            if local_cap is not None:
+                for device in topology.devices:
+                    device.storage.hbm = local_cap
 
     def hash_planner_context_inputs(self) -> int:
         """
@@ -900,7 +944,9 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         pg: Optional[dist.ProcessGroup] = None,
     ) -> ShardingPlan:
         """
-        Call self.plan(...) on rank 0 and broadcast
+        Call self.plan(...) on rank 0 and broadcast. For the default CUDA
+        topology, use the smallest reported capacity in the process group.
+        Explicit topologies on the planning rank retain their own budgets.
 
         Args:
             module (nn.Module): the module to shard.
@@ -910,24 +956,7 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         Returns:
             ShardingPlan: the sharding plan for the module.
         """
-        if pg is None:
-            assert dist.is_initialized(), (
-                "The default process group is not yet initialized. "
-                "Please call torch.distributed.init_process_group() first before invoking this. "
-                "If you are not within a distributed environment, use the single rank version plan() instead."
-            )
-            pg = none_throws(dist.GroupMember.WORLD)
-
-        if sharders is None:
-            sharders = get_default_sharders()
-        return invoke_on_rank_and_broadcast_result(
-            # pyrefly: ignore[bad-argument-type]
-            pg,
-            0,
-            self.plan,
-            module,
-            sharders,
-        )
+        return self._collective_plan(module, sharders, pg)
 
     @EventLoggingHandler.event_logger(TorchrecComponent.PLANNER)
     @_torchrec_method_logger()

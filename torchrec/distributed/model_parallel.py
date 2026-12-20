@@ -33,7 +33,7 @@ from torchrec.distributed.collective_utils import (
     create_on_rank_and_share_result,
     init_collective_validation,
 )
-from torchrec.distributed.comm import get_local_size, get_topology_domain_multiple
+from torchrec.distributed.comm import get_local_size
 from torchrec.distributed.ddp_comm_hooks import (
     bf16_stream_compress_hook,
     CommHook,
@@ -58,6 +58,7 @@ from torchrec.distributed.model_tracker.types import (
     Trackers,
 )
 from torchrec.distributed.planner import EmbeddingShardingPlanner, Topology
+from torchrec.distributed.planner.planners import _DefaultTopology
 from torchrec.distributed.sharding_plan import get_default_sharders
 from torchrec.distributed.types import (
     DMPCollectionConfig,
@@ -76,7 +77,6 @@ from torchrec.distributed.utils import (
     append_prefix,
     copy_to_device,
     filter_state_dict,
-    get_device_hbm_cap,
     init_data_parallel_state,
     sharded_model_copy,
 )
@@ -514,13 +514,7 @@ class DistributedModelParallel(nn.Module, FusedOptimizerModule):
 
         if plan is None:
             planner = EmbeddingShardingPlanner(
-                topology=Topology(
-                    local_world_size=get_local_size(self._env.world_size),
-                    world_size=self._env.world_size,
-                    compute_device=self.device.type,
-                    hbm_cap=get_device_hbm_cap(self.device),
-                    pod_size=get_topology_domain_multiple(),
-                )
+                topology=_DefaultTopology(self.device, self._env.world_size)
             )
             pg = self._env.process_group
             if pg is not None:

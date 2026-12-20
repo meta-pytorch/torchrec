@@ -322,6 +322,61 @@ class TestDefaultTopology(unittest.TestCase):
             [141 << 30, 141 << 30],
         )
 
+    @patch("torchrec.distributed.planner.planners.get_device_type", return_value="cuda")
+    @patch("torch.distributed.get_world_size", return_value=2)
+    @patch("torch.cuda.is_available", return_value=True)
+    @patch("torch.cuda.get_device_properties")
+    def test_collective_capacity(
+        self,
+        props: MagicMock,
+        _available: MagicMock,
+        _world: MagicMock,
+        _device: MagicMock,
+    ) -> None:
+        props.return_value = MagicMock(total_memory=80 << 30)
+        pg = MagicMock(spec=torch.distributed.ProcessGroup)
+        pg.rank.return_value = 0
+        pg.size.return_value = 2
+
+        def peer_limit(tensor: torch.Tensor, op: object, group: object) -> None:
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            self.assertIs(group, pg)
+            tensor.clamp_max_(32 << 30)
+
+        def check(planner: EmbeddingShardingPlanner, expected: int) -> None:
+            def record(*args: object) -> None:
+                self.assertEqual(
+                    [d.storage.hbm for d in planner._topology.devices], [expected] * 2
+                )
+
+            with patch.object(planner, "plan", side_effect=record) as plan:
+                planner.collective_plan(nn.Identity(), [], pg)
+                plan.assert_called_once()
+
+        with (
+            patch("torch.distributed.all_reduce", side_effect=peer_limit) as reduce,
+            patch("torch.distributed.broadcast_object_list"),
+            patch.object(pg, "_device_types", [torch.device("cpu")]),
+        ):
+            planner = EmbeddingShardingPlanner()
+            reduce.assert_not_called()
+            check(planner, 32 << 30)
+            self.assertEqual(
+                [d.storage.hbm for d in planner._topology.devices], [80 << 30] * 2
+            )
+            override = Topology(world_size=2, compute_device="cuda", hbm_cap=48 << 30)
+            check(EmbeddingShardingPlanner(topology=override), 48 << 30)
+            with patch.object(planner, "plan", side_effect=RuntimeError("plan failed")):
+                with self.assertRaisesRegex(RuntimeError, "plan failed"):
+                    planner.collective_plan(nn.Identity(), [], pg)
+            self.assertEqual(
+                [d.storage.hbm for d in planner._topology.devices], [80 << 30] * 2
+            )
+            pg.size.return_value = 1
+            reduce.reset_mock()
+            check(planner, 80 << 30)
+            reduce.assert_not_called()
+
 
 class TestEmbeddingShardingPlannerWithConstraints(unittest.TestCase):
     def setUp(self) -> None:
