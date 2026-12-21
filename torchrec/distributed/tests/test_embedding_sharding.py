@@ -1077,16 +1077,25 @@ class EmbeddingCollectionAwaitableUseGatherSelectTest(unittest.TestCase):
             )
 
     @patch("torchrec.distributed.embedding.ShardedEmbeddingCollection")
-    def test_sharder_forwards_row_direct_sorted_backward(
+    def test_sharder_forwards_dedup_expansion_options(
         self, mock_sharded: MagicMock
     ) -> None:
-        option = "use_row_direct_sorted_backward"
+        options = ["use_row_direct_sorted_backward", "use_seq_unbucketize_compose"]
         EmbeddingCollectionSharder().shard(MagicMock(), {}, MagicMock())
-        self.assertFalse(mock_sharded.call_args.kwargs[option])
-        EmbeddingCollectionSharder(use_row_direct_sorted_backward=True).shard(
-            MagicMock(), {}, MagicMock()
-        )
-        self.assertTrue(mock_sharded.call_args.kwargs[option])
+        for option in options:
+            self.assertFalse(mock_sharded.call_args.kwargs[option])
+        for sharder, option in [
+            (
+                EmbeddingCollectionSharder(use_row_direct_sorted_backward=True),
+                "use_row_direct_sorted_backward",
+            ),
+            (
+                EmbeddingCollectionSharder(use_seq_unbucketize_compose=True),
+                "use_seq_unbucketize_compose",
+            ),
+        ]:
+            sharder.shard(MagicMock(), {}, MagicMock())
+            self.assertTrue(mock_sharded.call_args.kwargs[option])
 
     @patch("torchrec.distributed.embedding.construct_jagged_tensors")
     def test_no_per_sharding_uses_default(self, mock_construct: MagicMock) -> None:
