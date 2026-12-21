@@ -11,7 +11,7 @@ import copy
 import os
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING, Union
 
 import torch
 from torch import Tensor
@@ -19,6 +19,9 @@ from torch.profiler import record_function
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
 from torchrec.streamable import Multistreamable
 from torchrec.types import CacheMixin
+
+if TYPE_CHECKING:
+    from torchrec.modules.sorted_index_select import SortedSegPlan
 
 torch.fx.wrap("len")
 
@@ -304,7 +307,21 @@ class _GatherRowsSaveShape(torch.autograd.Function):
         return grad.new_zeros(ctx.src_shape).scatter_add_(0, index, grad), None
 
 
-def construct_jagged_tensors(
+def _gather_select_no_save(embeddings: torch.Tensor) -> bool:
+    """Env TORCHREC_GATHER_SELECT_NO_SAVE=1 (read per call): the gather select of
+    construct_jagged_tensors runs as with ``use_lean_gather_backward``, keeping
+    only the index and shape for its backward instead of the whole source. Eager
+    training only."""
+    return (
+        embeddings.requires_grad
+        and torch.is_grad_enabled()
+        and not torch.jit.is_scripting()
+        and not torch.compiler.is_compiling()
+        and os.environ.get("TORCHREC_GATHER_SELECT_NO_SAVE", "0") == "1"
+    )
+
+
+def construct_jagged_tensors(  # noqa: C901
     embeddings: torch.Tensor,
     features: KeyedJaggedTensor,
     embedding_names: List[str],
@@ -318,16 +335,34 @@ def construct_jagged_tensors(
     use_lean_gather_backward: bool = False,
     sorted_select_direct_rows: bool = False,
     sorted_select_batch_segment_rows: bool = False,
+    use_row_direct_sorted_backward: bool = False,
+    seg_plan: Optional["SortedSegPlan"] = None,
 ) -> Dict[str, JaggedTensor]:
     """Construct feature tensors, optionally expanding deduplicated embeddings.
 
     When both selection flags are enabled, gather handles index counts up to
     twice the input row count; larger expansions use sorted selection.
+    ``use_row_direct_sorted_backward`` gives the sorted selection its row-direct
+    backward (``sorted_index_select(..., row_direct_backward=True)``), and
+    ``seg_plan`` (from ``build_sorted_plan`` on ``reverse_indices``) its index-only
+    part; it cannot be combined with ``sorted_select_direct_rows`` or
+    ``sorted_select_batch_segment_rows``.
     """
+    if use_row_direct_sorted_backward and (
+        sorted_select_direct_rows or sorted_select_batch_segment_rows
+    ):
+        raise ValueError(
+            "use_row_direct_sorted_backward cannot be combined with "
+            "sorted_select_direct_rows or sorted_select_batch_segment_rows"
+        )
     with record_function("## construct_jagged_tensors ##"):
         if original_features is not None:
             features = original_features
 
+        # The per-key splits of the row-direct sorted expansion when it returns
+        # them itself (TORCHREC_SORTED_INDEX_SELECT_SPLIT or an armed
+        # TORCHREC_DEFERRED_GATHER), else None.
+        sorted_split: Optional[Tuple[torch.Tensor, ...]] = None
         if reverse_indices is not None:
             if use_sorted_select and (
                 not use_gather_select
@@ -336,26 +371,46 @@ def construct_jagged_tensors(
                 # sorted segment-reduce backward (fp32, atomic-light): faster and
                 # more accurate than index_add on AMD. Forward is the same gather.
                 # The EmbeddingCollection config opts into the sorted path.
-                from torchrec.modules.sorted_index_select import sorted_index_select
+                from torchrec.modules.sorted_index_select import (
+                    maybe_sorted_index_select_split,
+                    sorted_index_select,
+                )
 
-                direct_rows = (
-                    sorted_select_direct_rows
-                    and torch.version.hip is not None
-                    and reverse_indices.numel() > 2 * embeddings.size(0)
-                )
-                embeddings = sorted_index_select(
-                    embeddings,
-                    reverse_indices,
-                    direct_rows=direct_rows,
-                    atomic_free=direct_rows,
-                    batch_segment_rows=sorted_select_batch_segment_rows,
-                )
+                if use_row_direct_sorted_backward:
+                    if seq_vbe_ctx is None:
+                        sorted_split = maybe_sorted_index_select_split(
+                            embeddings,
+                            reverse_indices,
+                            features,
+                            seg_plan=seg_plan,
+                            names=embedding_names,
+                        )
+                    if sorted_split is None:
+                        embeddings = sorted_index_select(
+                            embeddings,
+                            reverse_indices,
+                            row_direct_backward=True,
+                            seg_plan=seg_plan,
+                        )
+                else:
+                    direct_rows = (
+                        sorted_select_direct_rows
+                        and torch.version.hip is not None
+                        and reverse_indices.numel() > 2 * embeddings.size(0)
+                    )
+                    embeddings = sorted_index_select(
+                        embeddings,
+                        reverse_indices,
+                        direct_rows=direct_rows,
+                        atomic_free=direct_rows,
+                        batch_segment_rows=sorted_select_batch_segment_rows,
+                    )
             elif use_gather_select:
                 # gather has better backward performance than index_select in many cases
                 expanded_indices = reverse_indices.unsqueeze(1).expand(
                     -1, embeddings.size(-1)
                 )
-                if use_lean_gather_backward:
+                if use_lean_gather_backward or _gather_select_no_save(embeddings):
                     embeddings = _GatherRowsSaveShape.apply(
                         embeddings, expanded_indices
                     )
@@ -374,7 +429,11 @@ def construct_jagged_tensors(
             values = features.values()
 
         lengths_tuple = torch.unbind(lengths, dim=0)
-        embeddings_list = torch.split(embeddings, length_per_key, dim=0)
+        embeddings_list = (
+            torch.split(embeddings, length_per_key, dim=0)
+            if sorted_split is None
+            else sorted_split
+        )
         values_list = (
             list(torch.split(values, length_per_key))
             if need_indices and values is not None

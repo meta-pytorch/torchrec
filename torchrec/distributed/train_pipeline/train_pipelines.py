@@ -10,6 +10,8 @@
 import abc
 import contextlib
 import logging
+import os
+import time
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum, unique
@@ -198,6 +200,51 @@ except ImportError:
     )
     logger.warning("DMPCollection is not available. 2D sharding is not supported.")
     has_2d_support = False
+
+
+# TORCHREC_STEP_TIMING_EVERY=N: every N calls of TrainPipelineSparseDist._next_batch
+# (one per training step), log this rank's mean wall time between calls and the
+# mean / max time blocked in next(dataloader_iter), i.e. waiting on the input
+# pipeline, without the profiler.
+_STEP_TIMING_EVERY: int = int(os.environ.get("TORCHREC_STEP_TIMING_EVERY", "0"))
+_step_timing_state: Dict[str, float] = {
+    "last": 0.0,
+    "n": 0,
+    "wall": 0.0,
+    "fetch": 0.0,
+    "max": 0.0,
+    "caught_up": 0,
+}
+_step_event: List[Optional[Any]] = [None]
+
+
+def _step_timing(t0: float, t1: float) -> None:
+    st = _step_timing_state
+    if st["last"] > 0:
+        st["n"] += 1
+        st["wall"] += t0 - st["last"]
+        st["fetch"] += t1 - t0
+        st["max"] = max(st["max"], t1 - t0)
+        prev = _step_event[0]
+        if prev is not None and prev.query():
+            st["caught_up"] += 1
+    st["last"] = t0
+    if torch.cuda.is_available():
+        _step_event[0] = torch.cuda.current_stream().record_event()
+    if st["n"] >= _STEP_TIMING_EVERY:
+        n = st["n"]
+        logger.warning(
+            "TORCHREC_STEP_TIMING rank %d: %d steps, step wall %.1f ms, next_batch "
+            "mean %.2f ms max %.1f ms (%.1f%% of the step), GPU caught up %.0f%%",
+            torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+            n,
+            st["wall"] / n * 1e3,
+            st["fetch"] / n * 1e3,
+            st["max"] * 1e3,
+            st["fetch"] / max(st["wall"], 1e-9) * 100,
+            st["caught_up"] / n * 100,
+        )
+        st.update(n=0, wall=0.0, fetch=0.0, max=0.0, caught_up=0)
 
 
 class ModelDetachedException(Exception):
@@ -1520,12 +1567,15 @@ class TrainPipelineSparseDist(TrainPipeline[In, Out], AsyncInplaceCopyMixin[In])
         if self._dataloader_exhausted:
             batch = None
         else:
+            t0 = time.perf_counter()
             with record_function("## next_batch ##"):
                 batch = (
                     self._take_async_next_batch(dataloader_iter)
                     if self._async_next_batch
                     else next(dataloader_iter, None)
                 )
+            if _STEP_TIMING_EVERY > 0:
+                _step_timing(t0, time.perf_counter())
             if batch is None:
                 self._dataloader_exhausted = True
 
@@ -3542,8 +3592,11 @@ class StagedTrainPipeline(TrainPipeline[In, Optional[StageOut]]):
         if self._dataloader_exhausted or self._flushing:
             batch = None
         else:
+            t0 = time.perf_counter()
             with record_function("## next_batch ##"):
                 batch = next(dataloader_iter, None)
+            if _STEP_TIMING_EVERY > 0:
+                _step_timing(t0, time.perf_counter())
             if batch is None:
                 self._dataloader_exhausted = True
         batch, self._next_batch_metadata = unwrap_attributed_batch(batch)

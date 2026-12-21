@@ -6,12 +6,25 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import contextlib
+import logging
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, cast, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Callable,
+    cast,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 import torch
 import torch.distributed as dist
@@ -24,6 +37,8 @@ from torchrec.distributed.types import Awaitable, NoWait, QuantizedCommCodecs
 from torchrec.distributed.utils import none_throws
 from torchrec.pt2.checks import is_non_strict_exporting, is_torchdynamo_compiling
 from torchrec.streamable import Multistreamable
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 try:
     torch.ops.load_library("//deeplearning/fbgemm/fbgemm_gpu:sparse_ops")
@@ -319,10 +334,51 @@ def _apply_column_permute(
 SEQ_PERMUTE_BEFORE_DECODE_ENV = "TORCHREC_SEQ_A2A_PERMUTE_BEFORE_DECODE"
 SIDE_STREAM_OUTPUT_ENCODE_ENV = "TORCHREC_KVZCH_SIDE_STREAM_OUTPUT_ENCODE"
 SEQ_A2A_BWD_RECORD_STREAM_ENV = "TORCHREC_SEQ_A2A_BWD_RECORD_STREAM"
+SEQ_A2A_MX4_V2_ENV = "TORCHREC_SEQ_A2A_MX4_V2"
 
 
 def _seq_a2a_bwd_record_stream() -> bool:
     return os.environ.get(SEQ_A2A_BWD_RECORD_STREAM_ENV, "0") == "1"
+
+
+def _seq_a2a_mx4_v2() -> bool:
+    return os.environ.get(SEQ_A2A_MX4_V2_ENV, "0") == "1"
+
+
+SEQ_A2A_OPT_OVERLAP_ENV = "TORCHREC_SEQ_A2A_OPT_OVERLAP"
+# set_seq_a2a_backward_deferral: whether sequence all-to-all waits cut the graph
+# now, the (dummy, leaf) of each cut wait, and the process group copies that
+# deferred backward all-to-alls run on.
+_SEQ_A2A_DEFER: bool = False
+_SEQ_A2A_DEFERRED: List[Tuple[Tensor, Tensor]] = []
+_SEQ_A2A_BWD_PGS: Dict[dist.ProcessGroup, dist.ProcessGroup] = {}
+
+# Env TORCHREC_SEQ_A2A_MX4_CUDA=1 (read per call, default off): on a CUDA build,
+# the TORCHREC_SEQ_A2A_MX4_V2 row-tiled encodes / decodes run mx4_rows_cuda's
+# kernels, which write the payload bytes and decoded bits of fbgemm's kernels
+# as compiled for NVIDIA GPUs in fewer instructions per value (8:4 tiles).
+# TORCHREC_SEQ_A2A_MX4_V2=1 still selects the row-tiled path.
+SEQ_A2A_MX4_CUDA_ENV = "TORCHREC_SEQ_A2A_MX4_CUDA"
+_mx4_qcomm_fast_logged: List[bool] = []
+
+
+def _mx4_rows_kernels() -> Tuple[Callable[..., Tensor], Callable[..., Tensor]]:
+    """(encode_rows, decode_rows) of the row-tiled MX4 path: mx4_rows_cuda's
+    with TORCHREC_SEQ_A2A_MX4_CUDA=1 on a CUDA build, else mx4_rows_v2's. Both
+    take the same shapes (mx4v2_supported == mx4_cuda_supported)."""
+    if torch.version.hip is None and os.environ.get(SEQ_A2A_MX4_CUDA_ENV, "0") == "1":
+        from torchrec.distributed import mx4_rows_cuda
+
+        if not _mx4_qcomm_fast_logged:
+            _mx4_qcomm_fast_logged.append(True)
+            logger.warning(
+                "TORCHREC_SEQ_A2A_MX4_CUDA: active: the sequence all-to-all MX4 "
+                "encodes / decodes run the CUDA row-tiled kernels"
+            )
+        return mx4_rows_cuda.mx4_encode_rows_cuda, mx4_rows_cuda.mx4_decode_rows_cuda
+    from torchrec.distributed import mx4_rows_v2
+
+    return mx4_rows_v2.mx4_encode_rows, mx4_rows_v2.mx4_decode_rows
 
 
 """
@@ -418,14 +474,162 @@ class Request(Awaitable[W], Multistreamable):
         Calls the wait function for this request.
         """
 
+        pg, dummy = self.pg, self.dummy_tensor
+        if (
+            _SEQ_A2A_DEFER
+            and self.wait_function is All2All_Seq_Req_Wait
+            and dummy.grad_fn is not None
+            and torch.is_grad_enabled()
+        ):
+            pg = _SEQ_A2A_BWD_PGS.get(pg, pg)
+            leaf = dummy.detach().requires_grad_()
+            _SEQ_A2A_DEFERRED.append((dummy, leaf))
+            dummy = leaf
         # pyrefly: ignore[missing-attribute]
-        ret = self.wait_function.apply(self.pg, self, self.dummy_tensor)
+        ret = self.wait_function.apply(pg, self, dummy)
         if isinstance(ret, torch.Tensor) and ret.device.type == "cuda":
             ret.record_stream(torch.get_device_module(ret.device).current_stream())
         self.req = None
         self.tensor = None
         # pyrefly: ignore [bad-return]
         return ret
+
+
+def _opt_overlap_configured() -> bool:
+    toggled = os.environ.get("TORCHREC_AB_TOGGLE_FLAGS", "").split(",")
+    return SEQ_A2A_OPT_OVERLAP_ENV in os.environ or any(
+        flag.split("=")[0].strip() == SEQ_A2A_OPT_OVERLAP_ENV for flag in toggled
+    )
+
+
+def init_seq_a2a_backward_pg(pg: dist.ProcessGroup) -> None:
+    """
+    Creates the copy of ``pg`` that deferred sequence all-to-all backwards
+    (``set_seq_a2a_backward_deferral``) run on, so that other collectives on
+    ``pg`` do not queue behind them. Does nothing if the copy exists or unless
+    TORCHREC_SEQ_A2A_OPT_OVERLAP is set (to any value) or named in
+    TORCHREC_AB_TOGGLE_FLAGS. Collective over the default group: every rank calls
+    it in the same order.
+    """
+    if pg in _SEQ_A2A_BWD_PGS or not _opt_overlap_configured():
+        return
+    if pg.size() != dist.get_world_size():
+        logger.warning(
+            f"{SEQ_A2A_OPT_OVERLAP_ENV}: process group {pg_name(pg)} does not span "
+            "the default group; its backward all-to-alls stay on it"
+        )
+        _SEQ_A2A_BWD_PGS[pg] = pg
+        return
+    _SEQ_A2A_BWD_PGS[pg] = cast(
+        dist.ProcessGroup,
+        dist.new_group(
+            ranks=dist.get_process_group_ranks(pg),
+            backend=dist.get_backend(pg),
+            group_desc="seq_a2a_bwd",
+        ),
+    )
+    logger.info(
+        f"{SEQ_A2A_OPT_OVERLAP_ENV}: deferred sequence all-to-all backwards of "
+        f"{pg_name(pg)} run on {pg_name(_SEQ_A2A_BWD_PGS[pg])}"
+    )
+
+
+def reset_deferred_seq_a2a_backward() -> int:
+    """
+    Clears any deferred sequence all-to-all backward state left behind by an
+    aborted, skipped, or eval-with-grad step so retained autograd graphs are
+    released immediately and subsequent steps can re-enable deferral cleanly.
+    Returns the number of dropped deferred entries.
+    """
+    global _SEQ_A2A_DEFER
+    dropped = len(_SEQ_A2A_DEFERRED)
+    _SEQ_A2A_DEFER = False
+    _SEQ_A2A_DEFERRED.clear()
+    _seq_bwd_launches.clear()
+    return dropped
+
+
+def set_seq_a2a_backward_deferral(enabled: bool) -> None:
+    """
+    With ``enabled``, the sequence all-to-all waits that follow, while grad is
+    enabled and until ``run_deferred_seq_a2a_backward``, cut the autograd graph
+    above the all-to-all: ``backward()`` stops after launching the backward
+    all-to-all (on the ``init_seq_a2a_backward_pg`` copy of its process group if
+    there is one), and ``run_deferred_seq_a2a_backward`` runs the rest. Call it
+    before the forward of every training step; enabling while the previous step
+    left a deferred backward unrun raises RuntimeError (call
+    ``reset_deferred_seq_a2a_backward`` or disable deferral to recover).
+    """
+    global _SEQ_A2A_DEFER
+    if not enabled:
+        reset_deferred_seq_a2a_backward()
+        return
+    if _SEQ_A2A_DEFERRED:
+        raise RuntimeError(
+            f"{SEQ_A2A_OPT_OVERLAP_ENV}: {len(_SEQ_A2A_DEFERRED)} sequence all-to-all "
+            "backward(s) deferred by the previous step never ran"
+        )
+    _SEQ_A2A_DEFER = True
+
+
+@contextlib.contextmanager
+def deferred_seq_a2a_backward(enabled: bool = True) -> Iterator[None]:
+    """
+    Context manager that enables sequence all-to-all backward deferral for a
+    step and guarantees cleanup via ``reset_deferred_seq_a2a_backward`` if an
+    exception (e.g. OOM) aborts the step before ``run_deferred_seq_a2a_backward``.
+    """
+    set_seq_a2a_backward_deferral(enabled)
+    try:
+        yield
+    except BaseException:
+        reset_deferred_seq_a2a_backward()
+        raise
+    finally:
+        if _SEQ_A2A_DEFER and not _SEQ_A2A_DEFERRED:
+            reset_deferred_seq_a2a_backward()
+
+
+def _seq_bwd_launch_last() -> bool:
+    """TORCHREC_SEQ_BWD_LAUNCH_LAST=1 while the seq all-to-all backward is
+    deferred (TORCHREC_SEQ_A2A_OPT_OVERLAP): its launch moves to the end of the
+    backward, after every other collective of the backward is enqueued, so
+    that the work which does not need it (the pooled and data-parallel
+    embedding backward, their collectives and the dense optimizer step) is
+    not queued behind it."""
+    return _SEQ_A2A_DEFER and os.environ.get("TORCHREC_SEQ_BWD_LAUNCH_LAST", "0") == "1"
+
+
+_seq_bwd_launches: List[Callable[[], None]] = []
+
+
+def _queue_seq_bwd_launch(launch: Callable[[], None]) -> None:
+    if not _seq_bwd_launches:
+        torch.autograd.Variable._execution_engine.queue_callback(_run_seq_bwd_launches)
+    _seq_bwd_launches.append(launch)
+
+
+def _run_seq_bwd_launches() -> None:
+    launches = list(_seq_bwd_launches)
+    _seq_bwd_launches.clear()
+    for launch in launches:
+        launch()
+
+
+def run_deferred_seq_a2a_backward() -> None:
+    """
+    Runs the backward that ``set_seq_a2a_backward_deferral`` deferred: waits for
+    each backward all-to-all and backpropagates into the embedding lookups that
+    fed it. Ends the deferral.
+    """
+    global _SEQ_A2A_DEFER
+    _SEQ_A2A_DEFER = False
+    _run_seq_bwd_launches()
+    deferred = list(_SEQ_A2A_DEFERRED)
+    _SEQ_A2A_DEFERRED.clear()
+    pairs = [(dummy, leaf.grad) for dummy, leaf in deferred if leaf.grad is not None]
+    if pairs:
+        torch.autograd.backward([d for d, _ in pairs], [g for _, g in pairs])
 
 
 @dataclass
@@ -2383,15 +2587,225 @@ class Variable_Batch_All2All_Pooled_Wait(Function):
         return (None, None, myreq.dummy_tensor)
 
 
+def _mx4_rows_group_size(codec: Any, qcomm_ctx: Any, D: int) -> Optional[int]:
+    """Group size of ``codec`` if it is fbgemm's MX4 codec and the row-tiled
+    kernels of `mx4_rows_v2` match it on rows of ``D`` values, else None.
+    Not for subclasses, whose own ``encode`` or ``decode`` must run."""
+    from fbgemm_gpu.quantize_comm import QuantizedCommCodec
+
+    if (
+        is_torchdynamo_compiling()
+        or type(codec) is not QuantizedCommCodec
+        or qcomm_ctx is None
+        or getattr(codec, "_comm_precision", None) != SparseType.MX4
+        or getattr(codec, "_loss_scale", None) is not None
+    ):
+        return None
+    # 3 is RoundingMode.stochastic, whose random bits follow fbgemm's work split.
+    if qcomm_ctx.rounding_mode is not None and int(qcomm_ctx.rounding_mode) == 3:
+        return None
+    from torchrec.distributed.mx4_rows_v2 import mx4v2_supported
+
+    group_size = qcomm_ctx.mx_group_size
+    return group_size if mx4v2_supported(D, group_size) else None
+
+
+def _mx4_rows_encode_args(
+    codec: Any, qcomm_ctx: Any, D: int, x: Tensor
+) -> Optional[Tuple[int, int]]:
+    """(group size, rounding mode) if the row-tiled MX4 encode of ``x``, a GPU
+    tensor of rows of ``D`` values, writes ``codec.encode(x, qcomm_ctx)``'s
+    bytes, else None."""
+    if not (
+        x.is_cuda
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.is_contiguous()
+        and x.numel() % D == 0
+    ):
+        return None
+    group_size = _mx4_rows_group_size(codec, qcomm_ctx, D)
+    if group_size is None:
+        return None
+    rounding_mode = qcomm_ctx.rounding_mode
+    # fbgemm's fp32_to_mx4 rounds with RoundingMode.even when given none.
+    return group_size, 2 if rounding_mode is None else int(rounding_mode)
+
+
+def _mx4_rows_decode_args(
+    codec: Any, qcomm_ctx: Any, D: int, payload: Tensor
+) -> Optional[Tuple[int, torch.dtype]]:
+    """(group size, output dtype) if the row-tiled MX4 decode of ``payload``, a
+    GPU payload of rows of ``D`` values, returns ``codec.decode(payload,
+    qcomm_ctx)``'s bits, else None."""
+    if not (
+        payload.is_cuda
+        and payload.dtype == torch.uint8
+        and payload.dim() == 1
+        and payload.is_contiguous()
+    ):
+        return None
+    group_size = _mx4_rows_group_size(codec, qcomm_ctx, D)
+    if group_size is None or payload.numel() % (D // 2 + D // group_size) != 0:
+        return None
+    output_dtype = getattr(codec, "_output_dtype", None)
+    out_dtype = torch.float32 if output_dtype is None else output_dtype.as_dtype()
+    if out_dtype not in (torch.float32, torch.bfloat16):
+        return None
+    return group_size, out_dtype
+
+
+def _seq_a2a_encode(
+    codec: Any, x: Tensor, qcomm_ctx: Any, D: int, scope: str
+) -> Tensor:
+    """``codec.encode(x, qcomm_ctx)`` for rows of ``D`` values. With
+    ``TORCHREC_SEQ_A2A_MX4_V2=1``, an MX4 encode runs the row-tiled kernel,
+    which writes the same bytes."""
+    args = _mx4_rows_encode_args(codec, qcomm_ctx, D, x) if _seq_a2a_mx4_v2() else None
+    if args is None:
+        return codec.encode(x, qcomm_ctx)
+    mx4_encode_rows, _ = _mx4_rows_kernels()
+
+    group_size, rounding_mode = args
+    with record_function(f"## All2All_Seq_mx4v2_{scope} ##"):
+        return mx4_encode_rows(x, None, D, group_size, rounding_mode)
+
+
+def _seq_a2a_decode(
+    codec: Any, payload: Tensor, qcomm_ctx: Any, D: int, scope: str
+) -> Tensor:
+    """``codec.decode(payload, qcomm_ctx)`` for rows of ``D`` values. With
+    ``TORCHREC_SEQ_A2A_MX4_V2=1``, an MX4 decode runs the row-tiled kernel,
+    which returns the same bits."""
+    args = (
+        _mx4_rows_decode_args(codec, qcomm_ctx, D, payload)
+        if _seq_a2a_mx4_v2()
+        else None
+    )
+    if args is None:
+        return codec.decode(payload, qcomm_ctx)
+    _, mx4_decode_rows = _mx4_rows_kernels()
+
+    group_size, out_dtype = args
+    rows = payload.numel() // (D // 2 + D // group_size)
+    with record_function(f"## All2All_Seq_mx4v2_{scope} ##"):
+        return mx4_decode_rows(payload, None, rows, D, group_size, out_dtype)
+
+
+def _seq_a2a_fwd_quantize_rowmap(
+    sharded_input_embeddings: Tensor,
+    lengths: Tensor,
+    forward_recat_tensor: Tensor,
+    world_size: int,
+    codec: Any,
+    qcomm_ctx: Any,
+    D: int,
+) -> Optional[Tuple[Tensor, Tensor]]:
+    """The non-variable-batch forward permute and MX4 encode of rows of ``D``
+    values as one row-tiled encode through a row map: packed row j is the
+    encoded input row ``row_idx[j]``, where ``row_idx`` is the permuted row
+    numbers. MX4 groups encode independently, so this writes the bytes of the
+    permute and then the encode.
+
+    Returns:
+        Optional[Tuple[Tensor, Tensor]]: permuted lengths (times ``D``) and the
+        payload, or None if the row-tiled encode does not apply.
+    """
+    args = _mx4_rows_encode_args(codec, qcomm_ctx, D, sharded_input_embeddings)
+    if args is None or sharded_input_embeddings.numel() == 0:
+        return None
+    mx4_encode_rows, _ = _mx4_rows_kernels()
+
+    rows = sharded_input_embeddings.numel() // D
+    local_T = lengths.shape[0]
+    permuted_lengths, row_idx, _ = _permute_2D_sparse_data(
+        forward_recat_tensor,
+        lengths.contiguous().view(local_T * world_size, -1),
+        torch.arange(rows, dtype=torch.int64, device=sharded_input_embeddings.device),
+        None,
+        rows,
+    )
+    group_size, rounding_mode = args
+    payload = mx4_encode_rows(
+        sharded_input_embeddings, row_idx, D, group_size, rounding_mode
+    )
+    return permuted_lengths * D, payload
+
+
+def _seq_a2a_bwd_dequant_rowmap(
+    payload: Tensor,
+    permuted_lengths: Tensor,
+    backward_recat_tensor: Tensor,
+    codec: Any,
+    qcomm_ctx: Any,
+    D: int,
+) -> Optional[Tensor]:
+    """The non-variable-batch backward MX4 decode and permute of rows of ``D``
+    values as one row-tiled decode through a row map: output row j is the
+    decoded packed row ``row_idx[j]``, where ``row_idx`` is the permuted row
+    numbers. MX4 groups decode independently, so this returns the bits of the
+    decode and then the permute.
+
+    Args:
+        payload (Tensor): received MX4 payload.
+        permuted_lengths (Tensor): lengths (times ``D``) the forward permuted.
+        backward_recat_tensor (Tensor): recat that undoes the forward one.
+        codec (Any): backward codec.
+        qcomm_ctx (Any): its quantization context.
+        D (int): embedding dim.
+
+    Returns:
+        Optional[Tensor]: flat gradient, or None if the row-tiled decode does
+        not apply.
+    """
+    args = _mx4_rows_decode_args(codec, qcomm_ctx, D, payload)
+    if args is None or payload.numel() == 0:
+        return None
+    _, mx4_decode_rows = _mx4_rows_kernels()
+
+    group_size, out_dtype = args
+    rows = payload.numel() // (D // 2 + D // group_size)
+    _, row_idx, _ = _permute_2D_sparse_data(
+        backward_recat_tensor,
+        permuted_lengths // D,
+        torch.arange(rows, dtype=torch.int64, device=payload.device),
+        None,
+        rows,
+    )
+    return mx4_decode_rows(payload, row_idx, rows, D, group_size, out_dtype)
+
+
 def _seq_a2a_permute_and_encode(
     sharded_input_embeddings: Tensor,
-    lengths_after_sparse_data_all2all: Tensor,
+    lengths: Tensor,
     forward_recat_tensor: Optional[Tensor],
     variable_batch_size: bool,
     world_size: int,
     codecs: Optional[QuantizedCommCodecs],
+    embedding_dim: int,
 ) -> Tuple[Optional[Tensor], Tensor, Any]:
-    local_T = lengths_after_sparse_data_all2all.shape[0]
+    local_T = lengths.shape[0]
+    qcomm_ctx = None if codecs is None else codecs.forward.create_context()
+    if (
+        codecs is not None
+        and local_T > 0
+        and not variable_batch_size
+        and forward_recat_tensor is not None
+        and _seq_a2a_mx4_v2()
+    ):
+        with record_function("## All2All_Seq_fwd_quantize_rowmap ##"):
+            fused = _seq_a2a_fwd_quantize_rowmap(
+                sharded_input_embeddings,
+                lengths,
+                forward_recat_tensor,
+                world_size,
+                codecs.forward,
+                qcomm_ctx,
+                embedding_dim,
+            )
+        if fused is not None:
+            return fused[0], fused[1], qcomm_ctx
+
+    lengths_after_sparse_data_all2all = lengths * embedding_dim
     permuted_lengths_after_sparse_data_all2all = None
     if local_T > 0:
         with record_function("## All2All_Seq_fwd_permute ##"):
@@ -2420,11 +2834,13 @@ def _seq_a2a_permute_and_encode(
                     sharded_input_embeddings.numel(),
                 )
 
-    qcomm_ctx = None
     if codecs is not None:
-        qcomm_ctx = codecs.forward.create_context()
-        sharded_input_embeddings = codecs.forward.encode(
-            sharded_input_embeddings, qcomm_ctx
+        sharded_input_embeddings = _seq_a2a_encode(
+            codecs.forward,
+            sharded_input_embeddings,
+            qcomm_ctx,
+            embedding_dim,
+            "fwd_enc",
         )
     return (
         permuted_lengths_after_sparse_data_all2all,
@@ -2508,11 +2924,12 @@ def precompute_seq_a2a_send(
     ``recat_source`` is the tensor ``forward_recat_tensor`` was derived from."""
     permuted_lengths, send_tensor, qcomm_ctx = _seq_a2a_permute_and_encode(
         local_embs,
-        lengths * local_embs.shape[1],
+        lengths,
         forward_recat_tensor,
         False,
         world_size,
         codecs,
+        local_embs.shape[1],
     )
     return SeqA2APrecomputedSend(
         local_embs=local_embs,
@@ -2544,7 +2961,6 @@ class All2All_Seq_Req(Function):
         D = a2ai.embedding_dim
         forward_recat_tensor = a2ai.forward_recat_tensor
         variable_batch_size = a2ai.variable_batch_size
-        lengths_after_sparse_data_all2all = a2ai.lengths_after_sparse_data_all2all * D
         input_splits = [i * D for i in a2ai.output_splits]
         output_splits = [i * D for i in a2ai.input_splits]
 
@@ -2576,11 +2992,12 @@ class All2All_Seq_Req(Function):
                 qcomm_ctx,
             ) = _seq_a2a_permute_and_encode(
                 sharded_input_embeddings,
-                lengths_after_sparse_data_all2all,
+                a2ai.lengths_after_sparse_data_all2all,
                 forward_recat_tensor,
                 variable_batch_size,
                 world_size,
                 a2ai.codecs,
+                D,
             )
 
         if a2ai.codecs is not None:
@@ -2646,17 +3063,38 @@ class All2All_Seq_Req(Function):
             sharded_grad_input.record_stream(current_stream)
             if myreq.send_tensor is not None:
                 myreq.send_tensor.record_stream(current_stream)
-        if a2ai.codecs is not None:
+        rowmap_grad_input = None
+        if (
+            a2ai.codecs is not None
+            and permuted_lengths_after_sparse_data_all2all is not None
+            and not variable_batch_size
+            and _seq_a2a_mx4_v2()
+        ):
+            with record_function("## All2All_Seq_bwd_dequant_rowmap ##"):
+                rowmap_grad_input = _seq_a2a_bwd_dequant_rowmap(
+                    sharded_grad_input,
+                    permuted_lengths_after_sparse_data_all2all,
+                    backward_recat_tensor,
+                    none_throws(a2ai.codecs).backward,
+                    myreq.qcomm_ctx,
+                    D,
+                )
+        if rowmap_grad_input is not None:
+            sharded_grad_input = rowmap_grad_input
+        elif a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
-            sharded_grad_input = codecs.backward.decode(
-                sharded_grad_input, myreq.qcomm_ctx
+            sharded_grad_input = _seq_a2a_decode(
+                codecs.backward, sharded_grad_input, myreq.qcomm_ctx, D, "bwd_dec"
             )
         myreq.req = None
         myreq.tensor = None
         myreq.send_tensor = None
         myreq.dummy_tensor = None
 
-        if permuted_lengths_after_sparse_data_all2all is not None:
+        if (
+            rowmap_grad_input is None
+            and permuted_lengths_after_sparse_data_all2all is not None
+        ):
             with record_function("## All2All_Seq_bwd_permute ##"):
                 if not variable_batch_size:
                     _, sharded_grad_input, _ = _permute_2D_sparse_data(
@@ -2711,9 +3149,12 @@ class All2All_Seq_Req_Wait(Function):
                         D, myreq.qcomm_ctx
                     ),
                 )
-            # pyrefly: ignore[missing-attribute]
-            sharded_output_embeddings = codecs.forward.decode(
-                sharded_output_embeddings, myreq.qcomm_ctx
+            sharded_output_embeddings = _seq_a2a_decode(
+                codecs.forward,
+                none_throws(sharded_output_embeddings),
+                myreq.qcomm_ctx,
+                D,
+                "fwd_dec",
             )
         # pyrefly: ignore[missing-attribute]
         return sharded_output_embeddings.view(-1, D)
@@ -2724,6 +3165,28 @@ class All2All_Seq_Req_Wait(Function):
         myreq = ctx.myreq
         a2ai = ctx.a2ai
         pg = ctx.pg
+        if _seq_bwd_launch_last():
+            device_module = torch.get_device_module(sharded_grad_output.device)
+            stream = device_module.current_stream(sharded_grad_output.device)
+
+            def launch() -> None:
+                with device_module.stream(stream):
+                    All2All_Seq_Req_Wait._launch_bwd(
+                        myreq, a2ai, pg, sharded_grad_output
+                    )
+
+            _queue_seq_bwd_launch(launch)
+        else:
+            All2All_Seq_Req_Wait._launch_bwd(myreq, a2ai, pg, sharded_grad_output)
+        return (None, None, myreq.dummy_tensor)
+
+    @staticmethod
+    def _launch_bwd(
+        myreq: Request[Tensor],
+        a2ai: All2AllSequenceInfo,
+        pg: dist.ProcessGroup,
+        sharded_grad_output: Tensor,
+    ) -> None:
         input_splits = a2ai.output_splits
         output_splits = a2ai.input_splits
         if a2ai.decode_row_permute is not None:
@@ -2735,8 +3198,12 @@ class All2All_Seq_Req_Wait(Function):
         if a2ai.codecs is not None:
             codecs = none_throws(a2ai.codecs)
             qcomm_ctx = codecs.backward.create_context()
-            sharded_grad_output = a2ai.codecs.backward.encode(
-                sharded_grad_output, qcomm_ctx
+            sharded_grad_output = _seq_a2a_encode(
+                codecs.backward,
+                sharded_grad_output,
+                qcomm_ctx,
+                a2ai.embedding_dim,
+                "bwd_enc",
             )
             output_splits = [
                 a2ai.codecs.backward.calc_quantized_size(x, qcomm_ctx)
@@ -2768,8 +3235,6 @@ class All2All_Seq_Req_Wait(Function):
         if _seq_a2a_bwd_record_stream():
             myreq.send_tensor = sharded_grad_output
         myreq.qcomm_ctx = qcomm_ctx
-
-        return (None, None, myreq.dummy_tensor)
 
 
 def _select_encoded_rows(
