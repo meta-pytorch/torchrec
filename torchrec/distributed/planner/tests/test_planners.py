@@ -338,7 +338,10 @@ class TestDefaultTopology(unittest.TestCase):
         pg.rank.return_value = 0
         pg.size.return_value = 2
 
-        def peer_limit(tensor: torch.Tensor, op: object, group: object) -> None:
+        def peer_limit(
+            tensor: torch.Tensor, op: object, group: object, group_dst: int
+        ) -> None:
+            self.assertEqual(group_dst, 0)
             self.assertEqual(op, torch.distributed.ReduceOp.MIN)
             self.assertIs(group, pg)
             tensor.clamp_max_(24 << 30)
@@ -354,7 +357,7 @@ class TestDefaultTopology(unittest.TestCase):
                 plan.assert_called_once()
 
         with (
-            patch("torch.distributed.all_reduce", side_effect=peer_limit) as reduce,
+            patch("torch.distributed.reduce", side_effect=peer_limit) as reduce,
             patch("torch.distributed.broadcast_object_list"),
             patch.object(pg, "_device_types", [torch.device("cpu")]),
         ):
@@ -382,6 +385,17 @@ class TestDefaultTopology(unittest.TestCase):
             self.assertEqual(
                 [d.storage.hbm for d in planner._topology.devices], [80 << 30] * 2
             )
+            pg.rank.return_value = 1
+            reduce.reset_mock()
+            with (
+                patch.object(planner, "plan") as plan,
+                patch.object(torch.Tensor, "item") as read_capacity,
+            ):
+                planner.collective_plan(nn.Identity(), [], pg)
+                plan.assert_not_called()
+                reduce.assert_called_once()
+                read_capacity.assert_not_called()
+            pg.rank.return_value = 0
             pg.size.return_value = 1
             reduce.reset_mock()
             check(planner, 80 << 30)

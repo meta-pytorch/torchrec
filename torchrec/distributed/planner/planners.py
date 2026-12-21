@@ -13,9 +13,9 @@ import time
 from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import reduce, wraps
 from time import perf_counter
-from typing import Callable, cast, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Callable, cast, Dict, Iterator, List, Optional, Tuple, TypeVar, Union
 
 import torch
 import torch.distributed as dist
@@ -607,6 +607,52 @@ class _DefaultTopology(Topology):
         )
 
 
+_CollectivePlan = TypeVar("_CollectivePlan", bound=Callable[..., ShardingPlan])
+
+
+def _with_collective_hbm(plan: _CollectivePlan) -> _CollectivePlan:
+    """Limit a default CUDA topology to the smallest device while rank 0 plans."""
+
+    @wraps(plan)
+    def wrapped(
+        self: "EmbeddingPlannerBase",
+        module: nn.Module,
+        sharders: Optional[List[ModuleSharder[nn.Module]]] = None,
+        pg: Optional[dist.ProcessGroup] = None,
+    ) -> ShardingPlan:
+        group = dist.group.WORLD if pg is None else pg
+        if group is None or group.size() == 1:
+            return plan(self, module, sharders, pg)
+
+        # All ranks must participate even when only the leader has an
+        # explicit topology. Use the same fallback as an offline CUDA plan.
+        topology = self._topology
+        inferred = (
+            isinstance(topology, _DefaultTopology) and topology.compute_device == "cuda"
+        )
+        local_cap = topology.devices[0].storage.hbm if inferred else HBM_CAP
+        capacity = torch.tensor(
+            local_cap, dtype=torch.int64, device=_get_object_coll_device(group)
+        )
+        dist.reduce(capacity, op=dist.ReduceOp.MIN, group=group, group_dst=0)
+
+        # Peers only receive the plan. They need neither a device-to-host
+        # read of the capacity nor changes to their own topology.
+        if group.rank() != 0 or not inferred:
+            return plan(self, module, sharders, pg)
+
+        shared_cap = int(capacity.item())
+        try:
+            for device in topology.devices:
+                device.storage.hbm = shared_cap
+            return plan(self, module, sharders, pg)
+        finally:
+            for device in topology.devices:
+                device.storage.hbm = local_cap
+
+    return cast(_CollectivePlan, wrapped)
+
+
 class EmbeddingPlannerBase(ShardingPlanner):
     """
     Base class for embedding sharding planners that provides common initialization
@@ -614,6 +660,9 @@ class EmbeddingPlannerBase(ShardingPlanner):
 
     Args:
         topology (Optional[Topology]): the topology of the current process group.
+            By default CUDA planning uses local device memory, or the group
+            minimum during collective planning. An explicit topology on the
+            planning rank takes precedence.
         batch_size (Optional[int]): the batch size of the model.
         enumerator (Optional[Enumerator]): the enumerator to use
         storage_reservation (Optional[StorageReservation]): the storage reservation to use
@@ -682,6 +731,7 @@ class EmbeddingPlannerBase(ShardingPlanner):
         self._key_value_l1_booking: KeyValueL1Booking = KeyValueL1Booking.PER_SHARD
 
     @EventLoggingHandler.event_logger(TorchrecComponent.PLANNER)
+    @_with_collective_hbm
     def collective_plan(
         self,
         module: nn.Module,
@@ -689,9 +739,7 @@ class EmbeddingPlannerBase(ShardingPlanner):
         pg: Optional[dist.ProcessGroup] = None,
     ) -> ShardingPlan:
         """
-        Call self.plan(...) on rank 0 and broadcast. For the default CUDA
-        topology, use the smallest reported capacity in the process group.
-        Explicit topologies on the planning rank retain their own budgets.
+        Call self.plan(...) on rank 0 and broadcast
 
         Args:
             module (nn.Module): the module to shard.
@@ -701,14 +749,6 @@ class EmbeddingPlannerBase(ShardingPlanner):
         Returns:
             ShardingPlan: the sharding plan for the module.
         """
-        return self._collective_plan(module, sharders, pg)
-
-    def _collective_plan(
-        self,
-        module: nn.Module,
-        sharders: Optional[List[ModuleSharder[nn.Module]]],
-        pg: Optional[dist.ProcessGroup],
-    ) -> ShardingPlan:
         if pg is None:
             assert dist.is_initialized(), (
                 "The default process group is not yet initialized. "
@@ -719,43 +759,14 @@ class EmbeddingPlannerBase(ShardingPlanner):
 
         if sharders is None:
             sharders = get_default_sharders()
-        # The leader plans for every rank. A larger local GPU must not inflate
-        # the homogeneous budget of a smaller peer. Enter the same collective
-        # even if only the leader supplied an explicit topology.
-        topology = self._topology
-        local_cap = None
-        if pg.size() > 1:
-            if (
-                isinstance(topology, _DefaultTopology)
-                and topology.compute_device == "cuda"
-            ):
-                # Use the effective budget, including Topology's fallback when
-                # this rank cannot query CUDA during a dry run.
-                local_cap = topology.devices[0].storage.hbm
-            capacity = torch.tensor(
-                local_cap if local_cap is not None else HBM_CAP,
-                dtype=torch.int64,
-                device=_get_object_coll_device(pg),
-            )
-            dist.all_reduce(capacity, op=dist.ReduceOp.MIN, group=pg)
-            if local_cap is not None:
-                shared_cap = int(capacity.item())
-                for device in topology.devices:
-                    device.storage.hbm = shared_cap
-
-        try:
-            return invoke_on_rank_and_broadcast_result(
-                # pyrefly: ignore[bad-argument-type]
-                pg,
-                0,
-                self.plan,
-                module,
-                sharders,
-            )
-        finally:
-            if local_cap is not None:
-                for device in topology.devices:
-                    device.storage.hbm = local_cap
+        return invoke_on_rank_and_broadcast_result(
+            # pyrefly: ignore[bad-argument-type]
+            pg,
+            0,
+            self.plan,
+            module,
+            sharders,
+        )
 
     def hash_planner_context_inputs(self) -> int:
         """
@@ -826,6 +837,9 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
 
     Args:
         topology (Optional[Topology]): the topology of the current process group.
+            By default CUDA planning uses local device memory, or the group
+            minimum during collective planning. An explicit topology on the
+            planning rank takes precedence.
         batch_size (Optional[int]): the batch size of the model.
         enumerator (Optional[Enumerator]): the enumerator to use
         storage_reservation (Optional[StorageReservation]): the storage reservation to use
@@ -941,6 +955,7 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         return self._key_value_l1_per_rank
 
     @EventLoggingHandler.event_logger(TorchrecComponent.PLANNER)
+    @_with_collective_hbm
     def collective_plan(
         self,
         module: nn.Module,
@@ -948,9 +963,7 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         pg: Optional[dist.ProcessGroup] = None,
     ) -> ShardingPlan:
         """
-        Call self.plan(...) on rank 0 and broadcast. For the default CUDA
-        topology, use the smallest reported capacity in the process group.
-        Explicit topologies on the planning rank retain their own budgets.
+        Call self.plan(...) on rank 0 and broadcast
 
         Args:
             module (nn.Module): the module to shard.
@@ -960,7 +973,24 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         Returns:
             ShardingPlan: the sharding plan for the module.
         """
-        return self._collective_plan(module, sharders, pg)
+        if pg is None:
+            assert dist.is_initialized(), (
+                "The default process group is not yet initialized. "
+                "Please call torch.distributed.init_process_group() first before invoking this. "
+                "If you are not within a distributed environment, use the single rank version plan() instead."
+            )
+            pg = none_throws(dist.GroupMember.WORLD)
+
+        if sharders is None:
+            sharders = get_default_sharders()
+        return invoke_on_rank_and_broadcast_result(
+            # pyrefly: ignore[bad-argument-type]
+            pg,
+            0,
+            self.plan,
+            module,
+            sharders,
+        )
 
     @EventLoggingHandler.event_logger(TorchrecComponent.PLANNER)
     @_torchrec_method_logger()
