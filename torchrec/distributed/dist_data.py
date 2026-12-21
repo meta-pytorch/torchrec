@@ -9,8 +9,19 @@
 import itertools
 import logging
 import os
+from contextlib import contextmanager
 from functools import lru_cache
-from typing import Callable, cast, Dict, List, Optional, Tuple
+from typing import (
+    Callable,
+    cast,
+    Dict,
+    Iterator,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 import torch.distributed as dist
@@ -54,8 +65,8 @@ from torchrec.distributed.types import (
     rank_device,
 )
 from torchrec.fx.utils import fx_marker
-from torchrec.pt2.checks import is_torchdynamo_compiling
-from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
+from torchrec.pt2.checks import is_pt2_compiling, is_torchdynamo_compiling
+from torchrec.sparse.jagged_tensor import _pin_and_move, JaggedTensor, KeyedJaggedTensor
 from torchrec.streamable import Multistreamable
 
 # _safe_tolist and _cuda_to_cpu_safe were added in D101235037 / D101269943.
@@ -82,6 +93,29 @@ except ImportError:
 
     def _cuda_to_cpu_safe(tensor: torch.Tensor) -> torch.Tensor:  # type: ignore[misc]
         return tensor.cpu()
+
+
+# Added with the async length_per_key prefetch. An older torch package export
+# freezes jagged_tensor.py without it; the prefetch is then a no-op, because it must
+# recat exactly as `KeyedJaggedTensor.dist_init` does.
+try:
+    from torchrec.sparse.jagged_tensor import _recat_fixed_stride
+
+    _HAS_RECAT_FIXED_STRIDE: bool = True
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.dist_data.import_failure._recat_fixed_stride"
+    )
+    _HAS_RECAT_FIXED_STRIDE = False
+
+    def _recat_fixed_stride(  # type: ignore[misc]
+        recat: torch.Tensor,
+        stride_per_rank: List[int],
+        lengths: torch.Tensor,
+        values: torch.Tensor,
+        weights: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        raise NotImplementedError("needs torchrec.sparse.jagged_tensor's version")
 
 
 try:
@@ -165,6 +199,55 @@ _DTYPE_MAX: Dict[torch.dtype, int] = {
 }
 
 _TORCHREC_OVERFLOW_DEBUG: bool = os.environ.get("TORCHREC_OVERFLOW_DEBUG", "0") == "1"
+
+PINNED_LIST_COPY_ENV: str = "TORCHREC_PINNED_LIST_COPY"
+
+
+def _pinned_list_copy_enabled() -> bool:
+    """TORCHREC_PINNED_LIST_COPY=1: see `_list_to_device`. Default off."""
+    return os.environ.get(PINNED_LIST_COPY_ENV, "0") == "1"
+
+
+def _list_to_device(
+    data: Sequence[int],
+    device: Optional[torch.device],
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """
+    Returns `torch.tensor(data, device=device, dtype=dtype)`.
+
+    With TORCHREC_PINNED_LIST_COPY=1 and a CUDA device, `data` is staged in pinned
+    memory and copied without blocking the host; a copy from pageable memory makes
+    the host wait until the work queued on the current stream drains. The copy is
+    still issued on the current stream, so work on that stream, or on a stream
+    that waits on it like the all-to-all, sees the data.
+    """
+    if (
+        device is None
+        or device.type != "cuda"
+        or is_pt2_compiling()
+        or not _pinned_list_copy_enabled()
+    ):
+        return torch.tensor(data, device=device, dtype=dtype)
+    return _pin_and_move(torch.tensor(data, device="cpu", dtype=dtype), device)
+
+
+KJT_DEVICE_INPUT_SPLITS_ENV: str = "TORCHREC_KJT_DEVICE_INPUT_SPLITS"
+
+
+def _kjt_device_input_splits_enabled() -> bool:
+    """TORCHREC_KJT_DEVICE_INPUT_SPLITS=1: see `_get_kjt_input_split_tensors`.
+    Default off."""
+    return os.environ.get(KJT_DEVICE_INPUT_SPLITS_ENV, "0") == "1"
+
+
+KJT_ASYNC_LENGTH_PER_KEY_ENV: str = "TORCHREC_KJT_ASYNC_LENGTH_PER_KEY"
+
+
+def _kjt_async_length_per_key_enabled() -> bool:
+    """TORCHREC_KJT_ASYNC_LENGTH_PER_KEY=1: see
+    `KJTAllToAllTensorsAwaitable.prefetch_length_per_key`. Default off."""
+    return os.environ.get(KJT_ASYNC_LENGTH_PER_KEY_ENV, "0") == "1"
 
 
 def _safe_tolist_2d(tensor: torch.Tensor) -> List[List[int]]:
@@ -257,7 +340,7 @@ def _get_recat_data(
         i + j * local_split for i in range(local_split) for j in feature_order
     )
     try:
-        recat_tensor = torch.tensor(recat, device=device, dtype=torch.int32)
+        recat_tensor = _list_to_device(recat, device, torch.int32)
     except RuntimeError as e:
         recat_sample = recat if len(recat) <= 16 else recat[:8] + recat[-8:]
         logger.error(
@@ -367,15 +450,11 @@ def _apply_variable_batch_per_rank_if_needed(
     )
 
     try:
-        input_offset_tensor = torch.tensor(
-            input_offset,
-            device=recat_tensor.device,
-            dtype=torch.int32,
+        input_offset_tensor = _list_to_device(
+            input_offset, recat_tensor.device, torch.int32
         )
-        output_offset_tensor = torch.tensor(
-            output_offset,
-            device=recat_tensor.device,
-            dtype=torch.int32,
+        output_offset_tensor = _list_to_device(
+            output_offset, recat_tensor.device, torch.int32
         )
     except RuntimeError as e:
         logger.error(
@@ -429,10 +508,10 @@ def _apply_variable_batch_per_rank_tensor_if_needed(
         local_split=local_split,
         num_splits=num_splits,
     )
-    batch_size_per_feature = torch.tensor(
+    batch_size_per_feature = _list_to_device(
         batch_size_per_rank,
-        device=recat_tensor.device,
-        dtype=torch.int32,
+        recat_tensor.device,
+        torch.int32,
     ).repeat_interleave(
         local_split,
         output_size=num_splits * local_split,
@@ -636,6 +715,8 @@ class SplitsAllToAllAwaitable(Awaitable[List[List[int]]]):
         self._collective_tag = collective_tag
         self._collective_tag_parts = collective_tag_parts
         self._num_original_tensors = len(input_tensors)
+        self._input_list: Optional[List[List[int]]] = None
+        self._wait_complete: bool = False
 
         # Append tag tensor for collective mismatch validation.
         # Requires non-empty input_tensors to inherit device/dtype.
@@ -657,10 +738,8 @@ class SplitsAllToAllAwaitable(Awaitable[List[List[int]]]):
                     f"(max={torch.iinfo(dtype).max}). "
                     f"Splits tensors should be int32 or int64."
                 )
-            tag_tensor = torch.tensor(
-                [collective_tag] * self.num_workers,
-                device=input_tensors[0].device,
-                dtype=dtype,
+            tag_tensor = _list_to_device(
+                [collective_tag] * self.num_workers, input_tensors[0].device, dtype
             )
             input_tensors = input_tensors + [tag_tensor]
             self._tag_appended = True
@@ -872,12 +951,50 @@ class SplitsAllToAllAwaitable(Awaitable[List[List[int]]]):
                 input_last_row=input_list[-1] if input_list else None,
             )
 
+        self._input_list = input_list or None
+        self._wait_complete = True
+
         if not torch.jit.is_scripting() and is_torchdynamo_compiling():
             for i in range(len(ret)):
                 for j in range(len(ret[i])):
                     torch._check_is_size(ret[i][j])
 
         return ret
+
+    def input_list(self) -> List[List[int]]:
+        """
+        The input splits as host lists, one per input tensor (without the tag).
+        Reads the input back from the device unless `wait()` already did; only
+        valid after `wait()`.
+        """
+        if not self._wait_complete:
+            raise RuntimeError("wait() must complete before reading input splits")
+        if self._input_list is None:
+            self._input_list = _safe_tolist_2d(
+                self._input_tensor.view(self.num_workers, -1).T
+            )[: self._num_original_tensors]
+        return self._input_list
+
+
+def _copy_to_pinned_host(tensor: torch.Tensor) -> torch.Tensor:
+    """A pinned CPU copy of `tensor`, issued without blocking: valid once the
+    current stream is past it."""
+    host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
+    host.copy_(tensor, non_blocking=True)
+    return host
+
+
+class _PrefetchedKJT(NamedTuple):
+    """The recat output of `KJTAllToAllTensorsAwaitable.prefetch_length_per_key`."""
+
+    lengths: torch.Tensor
+    values: torch.Tensor
+    weights: Optional[torch.Tensor]
+    stride: int
+    # Pinned host copy, valid once `ready` completes.
+    length_per_key: torch.Tensor
+    stream: torch.Stream
+    ready: torch.Event
 
 
 class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
@@ -931,6 +1048,7 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
         self._keys = keys
         self._stagger = stagger
         self._stride_per_rank = stride_per_rank
+        self._prefetched: Optional[_PrefetchedKJT] = None
 
         if stride_per_rank is not None:
             _check_int_overflow(
@@ -1083,6 +1201,102 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
         # So no need to copy
         return self.__recat
 
+    def prefetch_length_per_key(self) -> None:
+        """
+        Runs `dist_init`'s recat right behind the AlltoAll and copies
+        length_per_key to pinned host memory without blocking, so that `wait()`
+        returns the same synced KJT without a host sync. Called by the fused
+        pipelined input dist with TORCHREC_KJT_ASYNC_LENGTH_PER_KEY=1.
+
+        The permuted KJT is held until `wait()`, so peak memory can grow by one
+        permuted KJT; the received AlltoAll buffers are released here. A no-op
+        where `dist_init` takes another path (`_can_prefetch`).
+        """
+        if not self._can_prefetch():
+            return
+        recat, stride_per_rank = self.__recat, self._stride_per_rank
+        assert recat is not None and stride_per_rank is not None
+        stream = torch.get_device_module(self._device).current_stream(self._device)
+        self._wait_all_to_all_on(stream)
+        with record_function("## dist_init:recat_values ##"):
+            lengths, values, weights = _recat_fixed_stride(
+                recat,
+                stride_per_rank,
+                self._output_tensors[0],
+                self._output_tensors[1],
+                self._output_tensors[2] if len(self._output_tensors) == 3 else None,
+            )
+        stride = sum(stride_per_rank)
+        length_per_key = torch.sum(lengths.view(len(self._keys), stride), dim=1)
+        self._prefetched = _PrefetchedKJT(
+            lengths=lengths,
+            values=values,
+            weights=weights,
+            stride=stride,
+            length_per_key=_copy_to_pinned_host(length_per_key),
+            stream=stream,
+            ready=stream.record_event(),
+        )
+        self._release_received(stream)
+
+    def _can_prefetch(self) -> bool:
+        """Whether `dist_init` would recat this output with `_recat_fixed_stride`:
+        a fixed-stride, non-empty KJT on CUDA with local features (a recat),
+        from more than one rank, outside Dynamo."""
+        stride_per_rank = self._stride_per_rank
+        return (
+            _HAS_RECAT_FIXED_STRIDE
+            and type(self) is KJTAllToAllTensorsAwaitable
+            and self._workers > 1
+            and not is_torchdynamo_compiling()
+            and self._device.type == "cuda"
+            and type(self._input) is KeyedJaggedTensor
+            and not self._input.variable_stride_per_key()
+            and stride_per_rank is not None
+            and sum(stride_per_rank) > 0
+            and self.__recat is not None
+            and len(self._output_tensors) in (2, 3)
+            and len(self._awaitables) == len(self._output_tensors)
+        )
+
+    def _wait_all_to_all_on(self, stream: torch.Stream) -> None:
+        """Makes `stream` wait for the AlltoAll. `clear_inputs()` frees the send
+        buffers, possibly from another stream, so they are recorded on `stream`
+        too, which keeps them until it is past the AlltoAll."""
+        for awaitable in self._awaitables:
+            awaitable.wait()
+        for tensor in self._input_tensors:
+            tensor.record_stream(stream)
+
+    def _release_received(self, stream: torch.Stream) -> None:
+        """Drops the received buffers once `stream` is done with them. Each
+        dist.Work also holds its output tensor, so both are dropped."""
+        for tensor in self._output_tensors:
+            tensor.record_stream(stream)
+        self._output_tensors = []
+        self._awaitables = []
+
+    def _wait_prefetched(self, prefetched: _PrefetchedKJT) -> KeyedJaggedTensor:
+        prefetched.ready.synchronize()
+        current_stream = torch.get_device_module(self._device).current_stream(
+            self._device
+        )
+        if current_stream != prefetched.stream:
+            # The host waited for `ready`, so every stream is already past the
+            # prefetch; another stream only has to hold the tensors for the caching
+            # allocator.
+            for tensor in (prefetched.lengths, prefetched.values, prefetched.weights):
+                if tensor is not None:
+                    tensor.record_stream(current_stream)
+        return KeyedJaggedTensor(
+            keys=self._keys,
+            values=prefetched.values,
+            weights=prefetched.weights,
+            lengths=prefetched.lengths,
+            stride=prefetched.stride,
+            length_per_key=prefetched.length_per_key.tolist(),
+        ).sync()
+
     def _wait_impl(self) -> KeyedJaggedTensor:
         """
         Overwrites wait function as we don't handle callbacks here.
@@ -1094,6 +1308,11 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
         if self._workers == 1:
             self._input.sync()
             return self._input
+
+        prefetched = self._prefetched
+        if prefetched is not None:
+            self._prefetched = None
+            return self._wait_prefetched(prefetched)
 
         if not is_torchdynamo_compiling():
             # dist.Work.wait() is idempotent, so this is safe even if
@@ -1120,6 +1339,20 @@ class KJTAllToAllTensorsAwaitable(Awaitable[KeyedJaggedTensor]):
         return kjt
 
 
+def _prefetch_kjt_length_per_key(
+    awaitables: List[Awaitable[KeyedJaggedTensor]],
+) -> None:
+    """
+    With TORCHREC_KJT_ASYNC_LENGTH_PER_KEY=1, calls `prefetch_length_per_key` on
+    each `KJTAllToAllTensorsAwaitable` in `awaitables`; otherwise does nothing.
+    """
+    if not _kjt_async_length_per_key_enabled():
+        return
+    for awaitable in awaitables:
+        if isinstance(awaitable, KJTAllToAllTensorsAwaitable):
+            awaitable.prefetch_length_per_key()
+
+
 class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
     """
     Awaitable for KJT tensors splits AlltoAll.
@@ -1136,6 +1369,10 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         keys (List[str]): KJT keys after AlltoAll.
         device (torch.device): device on which buffers will be allocated.
         stagger (int): stagger value to apply to recat tensor.
+        input_split_tensors (Optional[List[torch.Tensor]]): the input splits as
+            device tensors (see `_get_kjt_input_split_tensors`), used instead of
+            `tensor_splits`, which must then be empty; the host input splits are
+            read back after the splits AlltoAll.
     """
 
     def __init__(
@@ -1149,6 +1386,7 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         keys: List[str],
         device: torch.device,
         stagger: int,
+        input_split_tensors: Optional[List[torch.Tensor]] = None,
     ) -> None:
         super().__init__()
         self._workers: int = pg.size()
@@ -1161,6 +1399,7 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         self._input_tensors = input_tensors
         self._keys = keys
         self._stagger = stagger
+        self._input_splits_are_tensors: bool = input_split_tensors is not None
         self._output_splits: List[List[int]] = self._input_splits
         self._stride_per_rank: Optional[List[int]] = (
             None
@@ -1184,12 +1423,14 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
         if self._workers == 1:
             return
 
-        input_tensors = [
-            torch.tensor(splits, device=device) for splits in self._input_splits
-        ]
+        input_tensors = (
+            [_list_to_device(splits, device) for splits in self._input_splits]
+            if input_split_tensors is None
+            else list(input_split_tensors)
+        )
         if not self._input.variable_stride_per_key():
             input_tensors.append(
-                torch.tensor([input.stride()] * self._workers, device=device)
+                _list_to_device([input.stride()] * self._workers, device)
             )
 
         # Log all input split tensors being sent into the AllToAll.
@@ -1246,6 +1487,19 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
 
         if self._workers > 1:
             output_list = self._splits_awaitable.wait()
+            if self._input_splits_are_tensors:
+                # Device input splits imply a fixed stride: drop the stride row.
+                self._input_splits = self._splits_awaitable.input_list()[:-1]
+                # The checks that the host path runs before the AllToAll.
+                for idx, splits in enumerate(self._input_splits):
+                    _check_int_overflow(
+                        "KJTAllToAllSplitsAwaitable",
+                        splits,
+                        f"input_splits[{idx}] (read back after the splits AllToAll)",
+                        rank=self._pg.rank(),
+                        world_size=self._workers,
+                        keys=self._keys,
+                    )
             if self._input.variable_stride_per_key():
                 self._output_splits = output_list
             else:
@@ -1291,6 +1545,74 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
             stagger=self._stagger,
             stride_per_rank=self._stride_per_rank,
         )
+
+
+def _key_splits_to_device(splits: List[int], device: torch.device) -> torch.Tensor:
+    """`splits` as an int64 tensor on `device`, without a host sync.
+
+    Equal splits (the common case) are filled on the device, so there is no
+    host-to-device copy at all. Unequal splits are staged on the CPU, explicitly,
+    so that another default device (e.g. `meta`) does not change where the
+    staging tensor lives, and copied without blocking.
+    """
+    if len(set(splits)) == 1:
+        return torch.full((len(splits),), splits[0], dtype=torch.int64, device=device)
+    return _pin_and_move(torch.tensor(splits, dtype=torch.int64, device="cpu"), device)
+
+
+def _device_input_splits_supported(input: KeyedJaggedTensor, splits: List[int]) -> bool:
+    """Whether `_get_kjt_input_split_tensors` can build the input splits of
+    `input` on the device: a fixed stride per key, at least two splits, none
+    negative, and integer lengths of size `sum(splits) * stride`."""
+    if (
+        input.variable_stride_per_key()
+        or len(splits) <= 1
+        or any(split < 0 for split in splits)
+    ):
+        return False
+    lengths = input.lengths()
+    return (
+        lengths.dtype in (torch.int32, torch.int64)
+        and lengths.numel() == sum(splits) * input.stride()
+    )
+
+
+def _get_kjt_input_split_tensors(
+    input: KeyedJaggedTensor,
+    splits: List[int],
+) -> Optional[List[torch.Tensor]]:
+    """
+    With TORCHREC_KJT_DEVICE_INPUT_SPLITS=1, returns the KJT AlltoAll input splits
+    that `input.dist_splits(splits)` would return, as tensors on `input`'s device,
+    so building them needs no `length_per_key()` device-to-host sync. Returns None
+    when the flag is off, while compiling, for variable stride per key, for fewer
+    than two splits, for lengths that are not integers or for lengths whose size is
+    not `sum(splits) * stride`; callers then use `dist_splits`.
+
+    Consumers of the input splits as host lists get them only after the splits
+    AlltoAll completes (`SplitsAllToAllAwaitable.input_list`).
+    """
+    # The compiling check comes first, so a compiled graph does not guard on the
+    # environment variable.
+    if (
+        is_torchdynamo_compiling()
+        or not _kjt_device_input_splits_enabled()
+        or not _device_input_splits_supported(input, splits)
+    ):
+        return None
+
+    lengths = input.lengths()
+    key_splits = _key_splits_to_device(splits, lengths.device)
+    batch_size_per_split = key_splits * input.stride()
+    length_per_split = torch.ops.fbgemm.segment_sum_csr(
+        1,
+        torch.ops.fbgemm.asynchronous_complete_cumsum(batch_size_per_split),
+        lengths,
+    )
+    tensor_splits = [batch_size_per_split, length_per_split]
+    if input.weights_or_none() is not None:
+        tensor_splits.append(length_per_split)
+    return tensor_splits
 
 
 class KJEAllToAll(nn.Module):
@@ -1494,16 +1816,22 @@ class KJTAllToAll(nn.Module):
                 self._splits_cumsum[rank] : self._splits_cumsum[rank + 1]
             ]
 
+            input_split_tensors = _get_kjt_input_split_tensors(input, self._splits)
             return KJTAllToAllSplitsAwaitable(
                 pg=self._pg,
                 input=input,
                 splits=self._splits,
                 labels=input.dist_labels(),
-                tensor_splits=input.dist_splits(self._splits),
+                tensor_splits=(
+                    input.dist_splits(self._splits)
+                    if input_split_tensors is None
+                    else []
+                ),
                 input_tensors=input.dist_tensors(),
                 keys=local_keys,
                 device=input.device(),
                 stagger=self._stagger,
+                input_split_tensors=input_split_tensors,
             )
 
 
@@ -2322,6 +2650,10 @@ class SequenceEmbeddingsAwaitable(Awaitable[torch.Tensor]):
         unbucketize_permute_tensor (Optional[torch.Tensor]): stores the permute order of
             KJT bucketize (for row-wise sharding only).
         embedding_dim (int): embedding dimension.
+
+    A caller that applies the unbucketize permute in its own row gather takes it
+    from `unbucketize_permute_for_compose` and waits inside `unbucketize_skipped`,
+    which then returns the rows in all-to-all order.
     """
 
     def __init__(
@@ -2332,19 +2664,33 @@ class SequenceEmbeddingsAwaitable(Awaitable[torch.Tensor]):
     ) -> None:
         super().__init__()
         self._tensor_awaitable = tensor_awaitable
+        # The permute the unbucketize callback applies, and that callback.
+        self._unbucketize_permute: Optional[torch.Tensor] = None
+        self._unbucketize_callback: Optional[Callable[[torch.Tensor], torch.Tensor]] = (
+            None
+        )
+        # Set inside unbucketize_skipped; a list so the callback does not hold self.
+        self._skip_unbucketize: List[bool] = [False]
 
         if unbucketize_permute_tensor is not None and not (
             fold_row_permute_into_seq_decode(
                 tensor_awaitable, unbucketize_permute_tensor
             )
         ):
-            self.callbacks.append(
-                lambda ret: torch.index_select(
+            self._unbucketize_permute = unbucketize_permute_tensor
+            skip_unbucketize = self._skip_unbucketize
+
+            def _unbucketize(ret: torch.Tensor) -> torch.Tensor:
+                if skip_unbucketize[0]:
+                    return ret.view(-1, embedding_dim)
+                return torch.index_select(
                     ret.view(-1, embedding_dim),
                     0,
                     unbucketize_permute_tensor,
                 )
-            )
+
+            self._unbucketize_callback = _unbucketize
+            self.callbacks.append(_unbucketize)
 
     def _wait_impl(self) -> torch.Tensor:
         """
@@ -2356,6 +2702,32 @@ class SequenceEmbeddingsAwaitable(Awaitable[torch.Tensor]):
 
         ret = self._tensor_awaitable.wait()
         return ret
+
+    def unbucketize_permute_for_compose(self) -> Optional[torch.Tensor]:
+        """The unbucketize permute, for a caller that applies it in its own row
+        gather, if this awaitable's own unbucketize callback is its only
+        callback; else None.
+
+        Row ``k`` of the waited rows is all-to-all row ``permute[k]``.
+        """
+        if (
+            self._unbucketize_permute is None
+            or len(self.callbacks) != 1
+            or self.callbacks[0] is not self._unbucketize_callback
+        ):
+            return None
+        return self._unbucketize_permute
+
+    @contextmanager
+    def unbucketize_skipped(self) -> Iterator[None]:
+        """Waits inside this context return the [rows, dim] rows in all-to-all
+        order, without the unbucketize permute; later waits unbucketize again.
+        For the caller of `unbucketize_permute_for_compose`."""
+        self._skip_unbucketize[0] = True
+        try:
+            yield
+        finally:
+            self._skip_unbucketize[0] = False
 
 
 _side_stream_output_encode_skips: Dict[str, int] = {}
