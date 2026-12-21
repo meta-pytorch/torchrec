@@ -30,6 +30,22 @@ except ImportError:
         return False
 
 
+# Same torch package safety measure as `_check_int_overflow` above.
+try:
+    from torchrec.distributed.dist_data import _list_to_device
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.train_pipeline.import_failure._list_to_device"
+    )
+
+    def _list_to_device(  # type: ignore[misc]
+        data: List[int],
+        device: Optional[torch.device],
+        dtype: Optional[torch.dtype] = None,
+    ) -> torch.Tensor:
+        return torch.tensor(data, device=device, dtype=dtype)
+
+
 from torchrec.distributed.embedding_sharding import KJTSplitsAllToAllMeta
 from torchrec.distributed.model_parallel import ShardedModule
 
@@ -517,12 +533,12 @@ class KJTAllToAllForward:
             input_splits = input.dist_splits(self._splits)
             device = input.values().device
             splits_tensors = [
-                torch.tensor(splits, device=device) for splits in input_splits
+                _list_to_device(splits, device) for splits in input_splits
             ]
             if not input.variable_stride_per_key():
                 input_stride = input.stride()
                 splits_tensors.append(
-                    torch.tensor([input_stride] * self._pg.size(), device=device)
+                    _list_to_device([input_stride] * self._pg.size(), device)
                 )
                 # Log corrupted input stride before it enters the
                 # AllToAll pipeline.
