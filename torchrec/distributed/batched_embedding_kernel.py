@@ -185,6 +185,118 @@ ENABLE_RES_HBM_GRID_ASSEMBLY_STR = "enable_res_hbm_grid_assembly"
 _DEFAULT_TBE_CHUNK_SIZE_LIMIT: int = 1024**3
 
 
+# Env TORCHREC_ROCM_TBE_SEG_WARP=<n> (read per call; unset or 0 = off, fbgemm's
+# own autograd): on ROCm, a pooled, unweighted, non-VBE dense (DATA_PARALLEL)
+# TBE lookup in training runs through _DenseTBESegWarpLookup. Its forward is
+# the same fbgemm lookup op; its backward calls the same fbgemm dense backward
+# op with max_segment_length_per_warp=n. fbgemm's V1 host template
+# (embedding_backward_split_host_template.cpp) hardcodes 16384 on ROCm, so the
+# warp_per_row kernel sums every segment of up to 16384 lookups serially in one
+# wavefront. The PT2 template uses the warp size (64), which sends longer
+# segments to the cta_per_row kernel. Only the fp32 summation order of the
+# table gradient changes.
+_dense_tbe_lookup_mixed_d_default: Optional[bool] = None
+
+
+def _dense_tbe_seg_warp() -> int:
+    v = os.environ.get("TORCHREC_ROCM_TBE_SEG_WARP", "")
+    return int(v) if v else 0
+
+
+def _dense_tbe_lookup_mixed_d() -> bool:
+    """The mixed_D that fbgemm's dense lookup op hands its backward: the schema
+    default, since DenseTableBatchedEmbeddingBagsCodegen does not pass it."""
+    global _dense_tbe_lookup_mixed_d_default
+    if _dense_tbe_lookup_mixed_d_default is None:
+        mixed_d = True
+        schema = (
+            torch.ops.fbgemm.dense_embedding_codegen_lookup_function.default._schema
+        )
+        for arg in schema.arguments:
+            if arg.name == "mixed_D" and arg.default_value is not None:
+                mixed_d = bool(arg.default_value)
+        _dense_tbe_lookup_mixed_d_default = mixed_d
+    return _dense_tbe_lookup_mixed_d_default
+
+
+class _DenseTBESegWarpLookup(torch.autograd.Function):
+    @staticmethod
+    # pyre-ignore[14]
+    def forward(
+        ctx,  # pyre-ignore[2]
+        weights: torch.Tensor,
+        emb: DenseTableBatchedEmbeddingBagsCodegen,
+        indices: torch.Tensor,
+        offsets: torch.Tensor,
+        seg_warp: int,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(weights, indices, offsets)
+        ctx.emb = emb
+        ctx.seg_warp = seg_warp
+        return torch.ops.fbgemm.dense_embedding_codegen_lookup_function(
+            dev_weights=weights,
+            weights_offsets=emb.weights_offsets,
+            D_offsets=emb.D_offsets,
+            total_D=emb.total_D,
+            max_D=emb.max_D,
+            hash_size_cumsum=emb.hash_size_cumsum,
+            total_hash_size_bits=emb.total_hash_size_bits,
+            indices=indices,
+            offsets=offsets,
+            pooling_mode=emb.pooling_mode,
+            indice_weights=None,
+            feature_requires_grad=None,
+            output_dtype=emb.output_dtype,
+        )
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: torch.Tensor
+    ) -> Tuple[torch.Tensor, None, None, None, None]:
+        (grad,) = grad_outputs
+        weights, indices, offsets = ctx.saved_tensors
+        emb = ctx.emb
+        grad_weights = torch.ops.fbgemm.split_embedding_backward_codegen_dense_unweighted_exact_cuda(
+            grad.contiguous(),
+            weights,
+            emb.weights_offsets,
+            emb.D_offsets,
+            emb.max_D,
+            _dense_tbe_lookup_mixed_d(),
+            emb.hash_size_cumsum,
+            emb.total_hash_size_bits,
+            indices,
+            offsets,
+            int(emb.pooling_mode),
+            ctx.seg_warp,
+            ctx.seg_warp,
+        )
+        return grad_weights, None, None, None, None
+
+
+def _dense_tbe_lookup(
+    emb: DenseTableBatchedEmbeddingBagsCodegen,
+    indices: torch.Tensor,
+    offsets: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """The TORCHREC_ROCM_TBE_SEG_WARP lookup, or None when it does not apply."""
+    if torch.fx._symbolic_trace.is_fx_tracing() or torch.compiler.is_compiling():
+        return None
+    seg_warp = _dense_tbe_seg_warp()
+    if (
+        seg_warp <= 0
+        or torch.version.hip is None
+        or not torch.is_grad_enabled()
+        or emb.pooling_mode == PoolingMode.NONE
+        or not emb.weights.requires_grad
+        or not emb.weights.is_cuda
+    ):
+        return None
+    return _DenseTBESegWarpLookup.apply(
+        emb.weights, emb, indices, offsets.to(dtype=indices.dtype), seg_warp
+    )
+
+
 class ReduceScatterResizeAwaitable(LazyAwaitable[torch.Tensor]):
     """
     Awaitable that packages async reduce scatter work with a deferred resize operation.
@@ -4072,6 +4184,18 @@ class BaseBatchedEmbeddingBag(BaseEmbedding, Generic[SplitWeightType]):
                     }
                 )
 
+        if (
+            len(forward_args) == 0
+            and weights is None
+            and isinstance(self.emb_module, DenseTableBatchedEmbeddingBagsCodegen)
+        ):
+            out = _dense_tbe_lookup(
+                self.emb_module,
+                features.values().to(self._embedding_table_index_type),
+                features.offsets().to(self._embedding_table_offset_type),
+            )
+            if out is not None:
+                return out
         if len(forward_args) == 0:
             return self.emb_module(
                 indices=features.values().to(self._embedding_table_index_type),

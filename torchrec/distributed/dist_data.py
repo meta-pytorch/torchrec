@@ -46,6 +46,7 @@ from torchrec.distributed.comm_ops import (
     fold_row_permute_into_seq_decode,
     get_gradient_division,
     get_use_sync_collectives,
+    init_seq_a2a_backward_pg,
     is_fake_pg,
     pg_name,
     precompute_seq_a2a_send,
@@ -2781,6 +2782,7 @@ class SequenceEmbeddingsAllToAll(nn.Module):
     ) -> None:
         super().__init__()
         self._pg = pg
+        init_seq_a2a_backward_pg(pg)
         self._local_split: int = features_per_rank[self._pg.rank()]
         self._num_splits: int = self._pg.size()
 
