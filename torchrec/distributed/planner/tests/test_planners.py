@@ -9,10 +9,12 @@
 import dataclasses
 import tempfile
 import unittest
+from datetime import timedelta
 from typing import cast, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torchrec import EmbeddingBagCollection, EmbeddingConfig
 from torchrec.distributed.batched_embedding_kernel import (
@@ -73,6 +75,7 @@ from torchrec.distributed.planner.types import (
     Topology,
 )
 from torchrec.distributed.sharding_plan import get_default_sharders
+from torchrec.distributed.test_utils.multi_process import MultiProcessTestBase
 from torchrec.distributed.test_utils.test_model import TestSparseNN
 from torchrec.distributed.types import (
     BoundsCheckMode,
@@ -112,6 +115,41 @@ class TWSharder(EmbeddingBagCollectionSharder):
         self, sharding_type: str, compute_device_type: str
     ) -> List[str]:
         return [EmbeddingComputeKernel.FUSED.value]
+
+
+class TestCollectivePlan(MultiProcessTestBase):
+    def test_planner_error_on_all_ranks(self) -> None:
+        self._run_multi_process_test(callable=self._check_planner_error, world_size=2)
+
+    @staticmethod
+    def _check_planner_error(rank: int, world_size: int) -> None:
+        dist.init_process_group(
+            "gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=15)
+        )
+        try:
+            planner = EmbeddingShardingPlanner(
+                topology=Topology(world_size=world_size, compute_device="cpu")
+            )
+            model = nn.Identity()
+            error = PlannerError(
+                "table does not fit", PlannerErrorType.INSUFFICIENT_STORAGE
+            )
+            with patch.object(planner, "plan", side_effect=error) as plan:
+                try:
+                    planner.collective_plan(model, [])
+                except PlannerError as exc:
+                    assert exc.error_type == error.error_type
+                    assert str(exc) == str(error)
+                    if rank == 0:
+                        assert exc is error
+                else:
+                    raise AssertionError("Expected PlannerError on every rank")
+                assert plan.call_count == (1 if rank == 0 else 0)
+
+            # The failed plan must leave the group usable for another broadcast.
+            assert planner.collective_plan(model, []).plan == {}
+        finally:
+            dist.destroy_process_group()
 
 
 class TestEmbeddingShardingPlanner(unittest.TestCase):
