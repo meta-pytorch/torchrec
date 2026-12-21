@@ -598,12 +598,11 @@ class _DefaultTopology(Topology):
     """A homogeneous topology inferred from this rank's selected device."""
 
     def __init__(self, device: torch.device, world_size: int) -> None:
-        self.local_hbm_cap: Optional[int] = get_device_hbm_cap(device)
         super().__init__(
             local_world_size=get_local_size(world_size),
             world_size=world_size,
             compute_device=device.type,
-            hbm_cap=self.local_hbm_cap,
+            hbm_cap=get_device_hbm_cap(device),
             pod_size=get_topology_domain_multiple(),
         )
 
@@ -726,10 +725,15 @@ class EmbeddingPlannerBase(ShardingPlanner):
         topology = self._topology
         local_cap = None
         if pg.size() > 1:
-            if isinstance(topology, _DefaultTopology):
-                local_cap = topology.local_hbm_cap
+            if (
+                isinstance(topology, _DefaultTopology)
+                and topology.compute_device == "cuda"
+            ):
+                # Use the effective budget, including Topology's fallback when
+                # this rank cannot query CUDA during a dry run.
+                local_cap = topology.devices[0].storage.hbm
             capacity = torch.tensor(
-                local_cap or HBM_CAP,
+                local_cap if local_cap is not None else HBM_CAP,
                 dtype=torch.int64,
                 device=_get_object_coll_device(pg),
             )
