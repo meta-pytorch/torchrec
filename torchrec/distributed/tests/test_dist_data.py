@@ -2430,6 +2430,70 @@ class SplitsAllToAllOverflowDebugGatingTest(unittest.TestCase):
         self.assertEqual(self._count_reads(overflow_debug=True), 2)
 
 
+class FusedKJTListSplitsOverflowDebugGatingTest(unittest.TestCase):
+    """`FusedKJTListSplitsAwaitable` reads the splits back only when `TORCHREC_OVERFLOW_DEBUG` is on."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        dist.init_process_group(
+            backend="gloo",
+            store=dist.FileStore(os.path.join(tmpdir.name, "store"), 1),
+            rank=0,
+            world_size=1,
+        )
+        self.addCleanup(dist.destroy_process_group)
+
+    def _count_reads(self, overflow_debug: bool) -> int:
+        real = embedding_sharding._safe_tolist
+        calls = 0
+
+        def counting(tensor: torch.Tensor) -> List[int]:
+            nonlocal calls
+            calls += 1
+            return real(tensor)
+
+        pg = none_throws(dist.group.WORLD)
+        kjt = KeyedJaggedTensor(
+            keys=["f0"],
+            values=torch.tensor([1, 2], dtype=torch.int64),
+            lengths=torch.tensor([1, 1], dtype=torch.int64),
+        )
+        meta = KJTSplitsAllToAllMeta(
+            pg=pg,
+            _input=kjt,
+            splits=[1],
+            splits_tensors=[torch.tensor([2], dtype=torch.int64)],
+            input_splits=[[2]],
+            input_tensors=[kjt.lengths()],
+            labels=["lengths"],
+            keys=["f0"],
+            device=torch.device("cpu"),
+            stagger=1,
+        )
+        request = KJTListSplitsAwaitable(
+            awaitables=cast(List[Awaitable[Awaitable[KeyedJaggedTensor]]], [meta]),
+            ctx=NullShardingContext(),
+        )
+        with patch.object(embedding_sharding, "_safe_tolist", counting), patch.object(
+            dist_data, "_TORCHREC_OVERFLOW_DEBUG", overflow_debug
+        ):
+            fused = FusedKJTListSplitsAwaitable(
+                requests=[request],
+                contexts=[NullShardingContext()],
+                pg=pg,
+            )
+            none_throws(fused._splits_awaitable).wait()
+        return calls
+
+    def test_splits_not_read_back_when_overflow_debug_off(self) -> None:
+        self.assertEqual(self._count_reads(overflow_debug=False), 0)
+
+    def test_splits_read_back_when_overflow_debug_on(self) -> None:
+        self.assertEqual(self._count_reads(overflow_debug=True), 1)
+
+
 class SplitsAllToAllMismatchDiagnosticsTest(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
