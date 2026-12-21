@@ -14,6 +14,7 @@ from itertools import filterfalse
 from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar, Union
 
 import torch
+import torchrec.distributed.dist_data as dist_data
 from torch import distributed as dist, nn
 from torchrec.distributed._collective_tag import (
     _collective_tag_from,
@@ -1003,8 +1004,14 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
 
         # Log the stride tensors being sent into the fused AllToAll.
         # These are the input values — if they are already corrupted,
-        # the bug is upstream of the collective.
-        if splits_tensors and pg is not None:
+        # the bug is upstream of the collective. The flag is read through
+        # `dist_data` so it can be toggled after import; older torch package
+        # exports freeze a `dist_data` without it.
+        if (
+            splits_tensors
+            and pg is not None
+            and getattr(dist_data, "_TORCHREC_OVERFLOW_DEBUG", False)
+        ):
             for idx, t in enumerate(splits_tensors):
                 t_list = _safe_tolist(t)
                 _check_int_overflow(
