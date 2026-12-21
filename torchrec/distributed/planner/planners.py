@@ -868,9 +868,16 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         # get_search_space consumers can tell "not run" from "empty".
         self._search_space: Optional[List[ShardingOption]] = None
 
+    def _reset_plan_state(self) -> None:
+        self._num_proposals = 0
+        self._num_plans = 0
+        self._key_value_l1_per_rank = None
+        self._best_plan = None
+        self._search_space = None
+
     def get_selected_options(self) -> List[ShardingOption]:
-        # The winning proposal from the last plan(); None until plan() runs (or
-        # [] on a failed plan whose shards were reset to rank -1).
+        # Only a successful local solve has a selected proposal. A peer
+        # receives the ShardingPlan but no costed ShardingOptions.
         return self._best_plan or []
 
     def get_search_space(self) -> Optional[List[ShardingOption]]:
@@ -917,6 +924,10 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
             )
             pg = none_throws(dist.GroupMember.WORLD)
 
+        # Only rank 0 enters plan(). Peers may have planned locally before.
+        if pg.rank() != 0:
+            self._reset_plan_state()
+
         if sharders is None:
             sharders = get_default_sharders()
         return invoke_on_rank_and_broadcast_result(
@@ -946,12 +957,11 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         Returns:
             ShardingPlan: the sharding plan for the module.
         """
-        self._num_proposals = 0
-        self._num_plans = 0
-        self._key_value_l1_per_rank = None
+        self._reset_plan_state()
 
         start_time = perf_counter()
         best_plan = None
+        best_key_value_l1: Optional[List[int]] = None
         lowest_storage = Storage(MAX_SIZE, MAX_SIZE, MAX_SIZE)
         last_planner_error: Optional[PlannerError] = None
         last_proposal: List[ShardingOption] = []
@@ -1116,7 +1126,7 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
                         # best_plan is a copy taken while the L1 was left out: put the
                         # PER_SHARD booking back, so stats read the same storage as ever.
                         _add_back_key_value_l1(best_plan, sharders_by_type)
-                    self._key_value_l1_per_rank = result.best_key_value_l1
+                    best_key_value_l1 = result.best_key_value_l1
                     if post_partition:
                         logger.info(
                             "KeyValueL1Booking.POST_PARTITION: checked HBM per rank "
@@ -1131,7 +1141,6 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
             for callback in self._callbacks:
                 best_plan = callback(best_plan)
 
-            self._best_plan = best_plan
             sharding_plan = to_sharding_plan(best_plan, self._topology)
 
             end_time = perf_counter()
@@ -1214,6 +1223,8 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
                 technique=OptimizationTechnique.KVZCH,
             )
 
+            self._best_plan = best_plan
+            self._key_value_l1_per_rank = best_key_value_l1
             return sharding_plan
         else:
             global_storage_capacity = reduce(
