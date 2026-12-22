@@ -503,7 +503,7 @@ class ProcessIsolatedCPUOffloadedRecMetricModule(OffloadedRecMetricModule):
         trace_uploader: Optional[TraceUploader] = None,
         worker_launcher: Optional[WorkerLauncher] = None,
         ring_bytes_budget: int = 64 * 1024 * 1024,
-        health_interval_sec: float = 60.0,
+        health_interval_sec: float = 300.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
