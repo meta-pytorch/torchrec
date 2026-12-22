@@ -1,3 +1,11 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
 #include "io.h"
 
 namespace tde::details {
@@ -57,10 +65,15 @@ static void OnGlobalIDFetched(
         },
         c10::TensorOptions().dtype(c->scalar_type_));
   }
-  void* ptr = reinterpret_cast<void*>(
-      reinterpret_cast<uintptr_t>(tensor.data_ptr()) +
-      optimizer_state * data_len);
-  memcpy(ptr, data, data_len);
+  torch::Tensor row = tensor[optimizer_state];
+  TORCH_CHECK(
+      data_len == row.nbytes(),
+      "fetched value has ",
+      data_len,
+      " bytes, expected ",
+      row.nbytes(),
+      " like the other optimizer states of this id");
+  memcpy(row.data_ptr(), data, data_len);
 }
 
 static void OnAllFetched(void* ctx) {
