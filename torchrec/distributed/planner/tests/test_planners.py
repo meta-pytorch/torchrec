@@ -130,24 +130,72 @@ class TestCollectivePlan(MultiProcessTestBase):
             planner = EmbeddingShardingPlanner(
                 topology=Topology(world_size=world_size, compute_device="cpu")
             )
-            model = nn.Identity()
-            error = PlannerError(
-                "table does not fit", PlannerErrorType.INSUFFICIENT_STORAGE
+            # Incompatible constraints raise RuntimeError in the enumerator,
+            # before a plan is available to broadcast.
+            constrained = EmbeddingShardingPlanner(
+                topology=Topology(world_size=world_size, compute_device="cpu"),
+                constraints={
+                    "table": ParameterConstraints(
+                        sharding_types=[ShardingType.DATA_PARALLEL.value],
+                        compute_kernels=[EmbeddingComputeKernel.FUSED.value],
+                    )
+                },
             )
-            with patch.object(planner, "plan", side_effect=error) as plan:
-                try:
-                    planner.collective_plan(model, [])
-                except PlannerError as exc:
-                    assert exc.error_type == error.error_type
-                    assert str(exc) == str(error)
-                    if rank == 0:
-                        assert exc is error
-                else:
-                    raise AssertionError("Expected PlannerError on every rank")
-                assert plan.call_count == (1 if rank == 0 else 0)
+            table = EmbeddingBagCollection(
+                tables=[
+                    EmbeddingBagConfig(
+                        name="table", num_embeddings=128, embedding_dim=32
+                    )
+                ],
+                device=torch.device("meta"),
+            )
+            sharder = cast(ModuleSharder[nn.Module], EmbeddingBagCollectionSharder())
+            try:
+                constrained.collective_plan(table, [sharder])
+            except RuntimeError as exc:
+                assert "No available sharding type" in str(exc)
+            else:
+                raise AssertionError("A retry was mistaken for the invalid plan")
 
-            # The failed plan must leave the group usable for another broadcast.
+            model = nn.Identity()
             assert planner.collective_plan(model, []).plan == {}
+
+            class LocalError(Exception):
+                def __str__(self) -> str:
+                    raise RuntimeError("cannot format")
+
+            for error in (
+                PlannerError(
+                    "table does not fit", PlannerErrorType.INSUFFICIENT_STORAGE
+                ),
+                ValueError("missing quantized weight dtype"),
+                LocalError(),
+            ):
+                with patch.object(planner, "plan", side_effect=error) as plan:
+                    try:
+                        planner.collective_plan(model, [])
+                    except Exception as exc:
+                        if rank == 0:
+                            assert exc is error
+                        elif isinstance(error, LocalError):
+                            assert isinstance(exc, RuntimeError)
+                            assert "LocalError" in str(exc)
+                        else:
+                            assert type(exc) is type(error)
+                            assert str(exc) == str(error)
+                            if isinstance(exc, PlannerError):
+                                assert (
+                                    exc.error_type
+                                    == PlannerErrorType.INSUFFICIENT_STORAGE
+                                )
+                    else:
+                        raise AssertionError(
+                            "Expected a planning failure on every rank"
+                        )
+                    assert plan.call_count == (1 if rank == 0 else 0)
+
+                # Keep using the same group immediately after each error.
+                assert planner.collective_plan(model, []).plan == {}
         finally:
             dist.destroy_process_group()
 

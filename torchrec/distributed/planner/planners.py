@@ -679,8 +679,10 @@ class EmbeddingPlannerBase(ShardingPlanner):
         pg: Optional[dist.ProcessGroup] = None,
     ) -> ShardingPlan:
         """
-        Call self.plan(...) on rank 0 and broadcast the plan or raise the
-        same PlannerError on every rank.
+        Run plan() on group rank 0 and broadcast its result or failure.
+        Peers receive PlannerError with its error type, ValueError for invalid
+        inputs, or RuntimeError for other failures. The leader re-raises the
+        original exception.
 
         Args:
             module (nn.Module): the module to shard.
@@ -709,24 +711,34 @@ class EmbeddingPlannerBase(ShardingPlanner):
         module: nn.Module,
         sharders: List[ModuleSharder[nn.Module]],
     ) -> ShardingPlan:
-        leader_error: Optional[PlannerError] = None
+        leader_error: Optional[Exception] = None
 
-        def plan_or_error() -> Union[ShardingPlan, Tuple[PlannerErrorType, str]]:
+        def plan_or_error() -> Union[ShardingPlan, Exception]:
             nonlocal leader_error
             try:
                 return self.plan(module, sharders)
-            except PlannerError as exc:
-                # Peers are waiting for the plan. Send the diagnostic through
-                # that same broadcast and keep the original traceback locally.
+            except Exception as exc:
+                # Every call must reach the broadcast or a peer can consume the
+                # next plan. Never pickle a custom exception or its attributes.
                 leader_error = exc
-                return exc.error_type, str(exc)
+                try:
+                    message = str(exc)
+                except Exception:
+                    # A user-defined exception can itself fail to format.
+                    message = "<unprintable error>"
+                if isinstance(exc, PlannerError):
+                    return PlannerError(message, exc.error_type)
+                if isinstance(exc, ValueError):
+                    return ValueError(message)
+                if type(exc) is not RuntimeError:
+                    message = f"{type(exc).__name__}: {message}"
+                return RuntimeError(message)
 
         result = invoke_on_rank_and_broadcast_result(pg, 0, plan_or_error)
         if leader_error is not None:
             raise leader_error
-        if isinstance(result, tuple):
-            error_type, message = result
-            raise PlannerError(message, error_type)
+        if isinstance(result, Exception):
+            raise result
         return result
 
     def hash_planner_context_inputs(self) -> int:
@@ -920,8 +932,10 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         pg: Optional[dist.ProcessGroup] = None,
     ) -> ShardingPlan:
         """
-        Call self.plan(...) on rank 0 and broadcast the plan or raise the
-        same PlannerError on every rank.
+        Run plan() on group rank 0 and broadcast its result or failure.
+        Peers receive PlannerError with its error type, ValueError for invalid
+        inputs, or RuntimeError for other failures. The leader re-raises the
+        original exception.
 
         Args:
             module (nn.Module): the module to shard.
