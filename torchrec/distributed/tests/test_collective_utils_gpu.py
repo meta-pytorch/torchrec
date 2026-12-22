@@ -19,10 +19,10 @@ class CollectiveUtilsTest(unittest.TestCase):
         self.addCleanup(self.case.tearDown)
 
     def test_is_leader_nccl(self) -> None:
-        self.case.test_is_leader_nccl()
+        self.case._check_is_leader_nccl()
 
     def test_invoke_on_rank_and_broadcast_result_nccl(self) -> None:
-        self.case.test_invoke_on_rank_and_broadcast_result_nccl()
+        self.case._check_invoke_on_rank_and_broadcast_result_nccl()
 
     def test_run_on_leader_decorator_nccl(self) -> None:
-        self.case.test_run_on_leader_decorator_nccl()
+        self.case._check_run_on_leader_decorator_nccl()

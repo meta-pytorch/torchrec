@@ -404,11 +404,8 @@ class WeightInitOnCpuTest(unittest.TestCase):
         self.assertEqual(output.values().device.type, "cuda")
 
 
-@unittest.skipIf(
-    torch.cuda.device_count() < 2, "requires 2 GPUs to have distinct shard devices"
-)
 class GlobalMetadataMultiRankTest(MultiProcessTestBase):
-    def test_sharding_does_not_misdescribe_remote_shards(self) -> None:
+    def _check_sharding_does_not_misdescribe_remote_shards(self) -> None:
         self._run_multi_process_test(
             callable=_assert_plan_placements_intact, world_size=2
         )
