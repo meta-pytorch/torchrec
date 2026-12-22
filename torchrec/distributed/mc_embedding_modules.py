@@ -50,6 +50,10 @@ from torchrec.modules.mc_embedding_modules import (
     ManagedCollisionEmbeddingBagCollection,
     ManagedCollisionEmbeddingCollection,
 )
+from torchrec.modules.mc_modules import (
+    assert_no_pooled_detach_fallback,
+    detach_fallback_tables,
+)
 from torchrec.sparse.jagged_tensor import KeyedJaggedTensor, KeyedTensor
 
 
@@ -57,6 +61,28 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 
 ShrdCtx = TypeVar("ShrdCtx", bound=Multistreamable)
+
+
+def _detach_rows(embedding: torch.Tensor, owned: torch.Tensor) -> torch.Tensor:
+    torch._check(
+        owned.size(0) == embedding.size(0),
+        lambda: f"{owned.size()=}, {embedding.size()=}",
+    )
+    return torch.where(owned.unsqueeze(-1), embedding, embedding.detach())
+
+
+def _detach_unowned(
+    embeddings: List[torch.Tensor], owned_masks: List[Optional[torch.Tensor]]
+) -> List[torch.Tensor]:
+    """A fallback row reads another ID's embedding; detached, its gradient cannot
+    write into that row."""
+    assert len(embeddings) == len(
+        owned_masks
+    ), f"{len(embeddings)=}, {len(owned_masks)=}"
+    return [
+        embedding if owned is None else _detach_rows(embedding=embedding, owned=owned)
+        for embedding, owned in zip(embeddings, owned_masks)
+    ]
 
 
 class BaseShardedManagedCollisionEmbeddingCollection(
@@ -84,10 +110,16 @@ class BaseShardedManagedCollisionEmbeddingCollection(
 
         self._device = device
         self._env = env
+        detaching_tables = detach_fallback_tables(
+            managed_collision_collection=module._managed_collision_collection
+        )
+        self._detach_fallback: bool = bool(detaching_tables)
 
         if isinstance(module, ManagedCollisionEmbeddingBagCollection):
             assert isinstance(e_sharder, EmbeddingBagCollectionSharder)
             assert isinstance(module._embedding_module, EmbeddingBagCollection)
+            # Again here, for a module whose flags changed after its __init__.
+            assert_no_pooled_detach_fallback(tables=detaching_tables)
             self.bagged: bool = True
 
             self._embedding_module: ShardedEmbeddingBagCollection = e_sharder.shard(
@@ -261,6 +293,13 @@ class BaseShardedManagedCollisionEmbeddingCollection(
                 ctx,
                 dist_input,
             )
+            owned_masks = (
+                self._managed_collision_collection.fallback_owned_masks(
+                    dist_input=dist_input, remapped_kjts=remapped_kjt
+                )
+                if self._detach_fallback
+                else None
+            )
             evictions_per_table = self._managed_collision_collection.evict()
 
             self._evict(evictions_per_table)
@@ -270,7 +309,10 @@ class BaseShardedManagedCollisionEmbeddingCollection(
             ctx.evictions_per_table = evictions_per_table
 
             # pyrefly: ignore[bad-argument-type]
-            return self._embedding_module.compute(ctx, remapped_kjt)
+            embeddings = self._embedding_module.compute(ctx, remapped_kjt)
+            if owned_masks is None:
+                return embeddings
+            return _detach_unowned(embeddings=embeddings, owned_masks=owned_masks)
 
     # pyrefly: ignore[bad-override]
     def output_dist(

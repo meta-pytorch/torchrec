@@ -8,6 +8,7 @@
 # pyre-strict
 
 
+import warnings
 from typing import cast, Dict, Optional, Tuple, Union
 
 import torch
@@ -16,7 +17,11 @@ from torchrec.modules.embedding_modules import (
     EmbeddingBagCollection,
     EmbeddingCollection,
 )
-from torchrec.modules.mc_modules import ManagedCollisionCollection
+from torchrec.modules.mc_modules import (
+    assert_no_pooled_detach_fallback,
+    detach_fallback_tables,
+    ManagedCollisionCollection,
+)
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor, KeyedTensor
 
 
@@ -53,6 +58,10 @@ class BaseManagedCollisionEmbeddingCollection(nn.Module):
     ) -> None:
         super().__init__()
         self._managed_collision_collection = managed_collision_collection
+        detaching_tables = detach_fallback_tables(
+            managed_collision_collection=managed_collision_collection
+        )
+        self._detach_fallback: bool = bool(detaching_tables)
         self._return_remapped_features = return_remapped_features
         self._allow_in_place_embed_weight_update = allow_in_place_embed_weight_update
         self._embedding_module: Union[EmbeddingBagCollection, EmbeddingCollection] = (
@@ -60,6 +69,7 @@ class BaseManagedCollisionEmbeddingCollection(nn.Module):
         )
 
         if isinstance(embedding_module, EmbeddingBagCollection):
+            assert_no_pooled_detach_fallback(tables=detaching_tables)
             assert (
                 #  list[EmbeddingBagConfig], Module, Tensor]` is not a function.
                 # pyrefly: ignore[not-callable]
@@ -82,7 +92,13 @@ class BaseManagedCollisionEmbeddingCollection(nn.Module):
     ) -> Tuple[
         Union[KeyedTensor, Dict[str, JaggedTensor]], Optional[KeyedJaggedTensor]
     ]:
-
+        # getattr: a subclass may set its attributes without this __init__.
+        if getattr(self, "_detach_fallback", False) and torch.is_grad_enabled():
+            warnings.warn(
+                "detach_fallback detaches in the sharded lookup only: this unsharded "
+                "one trains the rows that fallback lookups read",
+                stacklevel=1,
+            )
         features = self._managed_collision_collection(
             features,
             mutate_miss_lengths=mutate_miss_lengths,

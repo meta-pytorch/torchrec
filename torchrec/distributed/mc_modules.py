@@ -73,7 +73,11 @@ from torchrec.distributed.types import (
 )
 from torchrec.distributed.utils import append_prefix, maybe_annotate_embedding_event
 from torchrec.modules.embedding_configs import BaseEmbeddingConfig
-from torchrec.modules.mc_modules import ManagedCollisionCollection
+from torchrec.modules.mc_modules import (
+    detaches_fallback,
+    DetachesFallback,
+    ManagedCollisionCollection,
+)
 from torchrec.modules.utils import construct_jagged_tensors
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
 from torchrec.streamable import Multistreamable
@@ -89,6 +93,21 @@ def input_dist_permute(
         features_order,
         features_order_tensor,
     )
+
+
+def _table_value_sizes(features: KeyedJaggedTensor, splits: List[int]) -> List[int]:
+    """The number of values of each table in features, whose keys are the tables'
+    features in order, splits[i] of them for table i."""
+    if len(splits) == 1:
+        return [features.values().numel()]
+    # Cached by the features.split(splits) in compute().
+    length_per_key = features.length_per_key()
+    sizes: List[int] = []
+    start = 0
+    for num_features in splits:
+        sizes.append(sum(length_per_key[start : start + num_features]))
+        start += num_features
+    return sizes
 
 
 @dataclass
@@ -1040,7 +1059,6 @@ class ShardedManagedCollisionCollection(
         )
 
         # When we turn on include_readonly_suffix_feature, those features will not contribute to the ZCH frequency counter, only non-readonly features will be consider for insert, eviction and stats logging
-        # pyrefly: ignore[not-callable]
         if mcm._enable_per_feature_lookups and include_readonly_suffix_feature:
             # In the original lookup call, it will not distinct feature values and do remapper at one call for all features. In that way we can not define read-only feature, so here we pass in per key KJT to provide more control
             mc_input = features.to_dict()
@@ -1151,6 +1169,48 @@ class ShardedManagedCollisionCollection(
                 )
             )
         return KJTList(remapped_kjts)
+
+    def fallback_owned_masks(
+        self,
+        dist_input: KJTList,
+        remapped_kjts: KJTList,
+    ) -> List[Optional[torch.Tensor]]:
+        """Per sharding, True on each value of compute()'s output whose ID owns its
+        slot and False where it does not, for the tables that detach_fallback; the
+        other tables' values are True. A sharding with no such table, or any
+        sharding without gradients enabled, gets None. Call it after compute().
+        """
+        if not torch.is_grad_enabled():
+            return [None] * len(self._sharding_tables)
+        masks: List[Optional[torch.Tensor]] = []
+        for features, remapped, tables, splits in zip(
+            dist_input,
+            remapped_kjts,
+            self._sharding_tables,
+            self._sharding_per_table_feature_splits,
+        ):
+            detaching: List[Optional[DetachesFallback]] = []
+            for table in tables:
+                mcm = self._managed_collision_modules[table]
+                detaching.append(mcm if detaches_fallback(mcm) else None)
+            if all(mcm is None for mcm in detaching):
+                masks.append(None)
+                continue
+            # compute() concatenates the remapped values table by table, in order.
+            sizes = _table_value_sizes(features=features, splits=splits)
+            owned: List[torch.Tensor] = []
+            for mcm, values, remapped_ids in zip(
+                detaching,
+                features.values().split(sizes),
+                remapped.values().split(sizes),
+            ):
+                owned.append(
+                    torch.ones_like(values, dtype=torch.bool)
+                    if mcm is None
+                    else mcm.owned_mask(values=values, remapped_ids=remapped_ids)
+                )
+            masks.append(torch.cat(owned))
+        return masks
 
     def evict(self) -> Dict[str, Optional[torch.Tensor]]:
         evictions: Dict[str, Optional[torch.Tensor]] = {}
