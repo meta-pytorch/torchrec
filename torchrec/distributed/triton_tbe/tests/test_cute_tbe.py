@@ -129,6 +129,63 @@ def _train_step(
     return m.weight.detach().clone(), m.momentum.detach().clone()
 
 
+def _per_sample_weight_grad_step(specs, bag_lens, batch_sizes, cute, hot_row=None):
+    """Output, weights, momentum and per-sample-weight gradient of one weighted
+    forward + backward, with or without the CuTe kernels. batch_sizes: one batch
+    size for every feature, or a [feature][rank] list (VBE). hot_row: the row the
+    last feature's last 600 lookups all read (a long run)."""
+    dev = torch.device("cuda")
+    vbe = not isinstance(batch_sizes, int)
+    bags = [sum(b) for b in batch_sizes] if vbe else [batch_sizes] * len(specs)
+    gen = torch.Generator(device=dev).manual_seed(23)
+    lengths = torch.cat(
+        [
+            torch.randint(0, 2 * n + 1, (b,), device=dev, generator=gen)
+            for b, n in zip(bags, bag_lens)
+        ]
+    )
+    offsets = torch.zeros(lengths.numel() + 1, dtype=torch.int64, device=dev)
+    offsets[1:] = lengths.cumsum(0)
+    bounds = offsets[torch.tensor([0, *bags], device=dev).cumsum(0)].tolist()
+    indices = torch.cat(
+        [
+            torch.randint(0, rows, (e - s,), device=dev, generator=gen)
+            for (rows, _), s, e in zip(specs, bounds, bounds[1:])
+        ]
+    )
+    if hot_row is not None:
+        indices[-600:] = hot_row
+    psw = torch.rand(indices.numel(), device=dev, generator=gen).requires_grad_(True)
+    m = ttbe.TritonTableBatchedEmbeddingBags(
+        embedding_specs=specs,
+        weights_precision=torch.float16,
+        output_dtype=torch.float32,
+        stochastic_rounding=False,
+        learning_rate=0.05,
+        eps=0.1,
+        optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+        fused_bounds_check=True,
+        enable_triton_tbe_optimizations=True,
+        device=dev,
+        cute_kernels=cute,
+    )
+    m.weight.data.normal_(0.0, 0.1, generator=gen)
+    out = m(
+        indices,
+        offsets,
+        psw,
+        batch_size_per_feature_per_rank=batch_sizes if vbe else None,
+    )
+    out.backward(torch.randn(out.shape, device=dev, generator=gen))
+    torch.cuda.synchronize()
+    return (
+        out.detach(),
+        m.weight.detach().clone(),
+        m.momentum.detach().clone(),
+        psw.grad,
+    )
+
+
 @unittest.skipIf(not _BLACKWELL, "needs a Blackwell GPU")
 class CuteTbeBackwardTest(unittest.TestCase):
     def test_matches_triton(self):
@@ -323,6 +380,31 @@ class CuteTbeBackwardTest(unittest.TestCase):
                 got_w, got_m = _train_step(*args, True, weighted=weighted)
                 torch.testing.assert_close(got_w, ref_w, rtol=0, atol=1e-3)
                 torch.testing.assert_close(got_m, ref_m, rtol=1e-4, atol=1e-8)
+
+    def _check_per_sample_weight_grad(self, specs, bag_lens, batch_sizes, hot_row):
+        args = (specs, bag_lens, batch_sizes)
+        ref = _per_sample_weight_grad_step(*args, False, hot_row)
+        got = _per_sample_weight_grad_step(*args, True, hot_row)
+        torch.testing.assert_close(got[0], ref[0], rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(got[1], ref[1], rtol=0, atol=2e-3)
+        torch.testing.assert_close(got[2], ref[2], rtol=1e-4, atol=1e-6)
+        torch.testing.assert_close(got[3], ref[3], rtol=1e-5, atol=1e-5)
+
+    def test_vbe_per_sample_weight_grad_matches_triton(self):
+        # The forward skips the per-bag VBE tables when the CuTe kernels serve
+        # it; the per-sample-weight gradient must not read them unbuilt.
+        specs = [(2000, 8), (3000, 32), (500, 128)]
+        for ranks in (1, 4):
+            with self.subTest(ranks=ranks):
+                bs = [[64 + 13 * ((t + r) % 3) for r in range(ranks)] for t in range(3)]
+                self._check_per_sample_weight_grad(specs, [3, 3, 9], bs, 7)
+
+    def test_vbe_wide_table_off_8_elements_matches_triton(self):
+        # A table of D > 128 at an offset of 36 elements: the short-run backward
+        # takes Triton's kernel, which reads the per-bag VBE tables.
+        self._check_per_sample_weight_grad(
+            [(3, 12), (2000, 256)], [1, 4], [[70, 50], [90, 40]], None
+        )
 
     def test_launch_scratch_does_not_alias_across_streams(self):
         from torchrec.distributed.triton_tbe import cute_tbe
