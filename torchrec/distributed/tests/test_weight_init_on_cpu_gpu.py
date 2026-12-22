@@ -19,4 +19,4 @@ class GlobalMetadataMultiRankTest(unittest.TestCase):
         self.addCleanup(self.case.tearDown)
 
     def test_sharding_does_not_misdescribe_remote_shards(self) -> None:
-        self.case.test_sharding_does_not_misdescribe_remote_shards()
+        self.case._check_sharding_does_not_misdescribe_remote_shards()

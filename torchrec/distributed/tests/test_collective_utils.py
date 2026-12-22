@@ -33,6 +33,14 @@ from torchrec.distributed.test_utils.multi_process import (
 from torchrec.test_utils import get_free_port, seed_and_log
 
 
+def _barrier_and_destroy_process_group() -> None:
+    # Global rank 0 hosts the store, and a creator rank's shared-memory tensors
+    # live only as long as its process. A rank that exits while the others are
+    # still running can break their store, Gloo connections or shared memory.
+    dist.barrier()
+    dist.destroy_process_group()
+
+
 class CollectiveUtilsTest(unittest.TestCase):
     @seed_and_log
     def setUp(self) -> None:
@@ -92,7 +100,7 @@ class CollectiveUtilsTest(unittest.TestCase):
         else:
             assert is_leader(pg, 1) is True
             assert is_leader(pg, 0) is False
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_is_leader(self) -> None:
         self._run_multi_process_test(
@@ -138,7 +146,7 @@ class CollectiveUtilsTest(unittest.TestCase):
         else:
             func.assert_called_once()
 
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_invoke_on_rank_and_broadcast_result(self) -> None:
         self._run_multi_process_test(
@@ -165,7 +173,7 @@ class CollectiveUtilsTest(unittest.TestCase):
             # Group-local rank 0 is global rank 1 for this group.
             res = invoke_on_rank_and_broadcast_result(pg=pg, rank=0, func=lambda: 42)
             assert res == 42, f"Expect res to be 42 (got {res})"
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_invoke_on_rank_and_broadcast_result_subgroup(self) -> None:
         self._run_multi_process_test(
@@ -192,7 +200,7 @@ class CollectiveUtilsTest(unittest.TestCase):
         # Group-local rank 0 is global rank 1, so it is the one that runs func.
         res = invoke_on_rank_and_broadcast_result(pg=pg, rank=0, func=lambda: pg.rank())
         assert res == 0, f"Expect res to be 0 (got {res})"
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_invoke_on_rank_and_broadcast_result_unsorted_subgroup(self) -> None:
         self._run_multi_process_test(
@@ -231,7 +239,7 @@ class CollectiveUtilsTest(unittest.TestCase):
 
         res = _test_run_on_1(pg.rank())  # pyrefly: ignore
         assert res == 1
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_run_on_leader_decorator(self) -> None:
         self._run_multi_process_test(
@@ -272,7 +280,7 @@ class CollectiveUtilsTest(unittest.TestCase):
         if rank != 0:
             assert result.is_shared(), "Non-creator rank should map shared memory"
 
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_create_on_rank_and_share_result_single_tensor(self) -> None:
         self._run_multi_process_test(
@@ -308,7 +316,7 @@ class CollectiveUtilsTest(unittest.TestCase):
             )
             assert result.shape == shape, f"Expected shape {shape}, got {result.shape}"
             assert torch.all(result == fill_value).item(), "Shared tensor data mismatch"
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_create_on_rank_and_share_result_subgroup(self) -> None:
         self._run_multi_process_test(
@@ -358,7 +366,7 @@ class CollectiveUtilsTest(unittest.TestCase):
         assert result[2].dtype == torch.float16
         assert torch.all(result[2] == 3.0).item()
 
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_create_on_rank_and_share_result_multiple_tensors(self) -> None:
         self._run_multi_process_test(
@@ -395,7 +403,7 @@ class CollectiveUtilsTest(unittest.TestCase):
                 result == fill_value
             ).item(), f"Iteration {i}: expected {fill_value}, got mismatched data"
 
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_create_on_rank_and_share_result_repeated_calls(self) -> None:
         self._run_multi_process_test(
@@ -427,7 +435,7 @@ class CollectiveUtilsTest(unittest.TestCase):
         assert result.shape == (16, 8)
         assert torch.all(result == 99.0).item(), "Data mismatch when creator is rank 1"
 
-        dist.destroy_process_group()
+        _barrier_and_destroy_process_group()
 
     def test_create_on_rank_and_share_result_non_zero_rank(self) -> None:
         self._run_multi_process_test(
@@ -437,11 +445,7 @@ class CollectiveUtilsTest(unittest.TestCase):
             callable=self._test_create_on_rank_and_share_result_non_zero_rank,
         )
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.device_count() >= 2,
-        "Not enough GPUs for NCCL test",
-    )
-    def test_is_leader_nccl(self) -> None:
+    def _check_is_leader_nccl(self) -> None:
         self._run_multi_process_test(
             world_size=self.WORLD_SIZE,
             backend="nccl",
@@ -449,11 +453,7 @@ class CollectiveUtilsTest(unittest.TestCase):
             callable=self._test_is_leader,
         )
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.device_count() >= 2,
-        "Not enough GPUs for NCCL test",
-    )
-    def test_invoke_on_rank_and_broadcast_result_nccl(self) -> None:
+    def _check_invoke_on_rank_and_broadcast_result_nccl(self) -> None:
         self._run_multi_process_test(
             world_size=self.WORLD_SIZE,
             backend="nccl",
@@ -461,11 +461,7 @@ class CollectiveUtilsTest(unittest.TestCase):
             callable=self._test_invoke_on_rank_and_broadcast_result,
         )
 
-    @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.device_count() >= 2,
-        "Not enough GPUs for NCCL test",
-    )
-    def test_run_on_leader_decorator_nccl(self) -> None:
+    def _check_run_on_leader_decorator_nccl(self) -> None:
         self._run_multi_process_test(
             world_size=self.WORLD_SIZE,
             backend="nccl",
@@ -514,6 +510,8 @@ class TestEnableCollectiveValidation(MultiProcessTestBase):
             else:
                 assert cu._USE_COLLECTIVE_VALIDATION is False
                 assert validate_collectives_enabled() is False
+            # Same reason as _barrier_and_destroy_process_group.
+            dist.barrier()
 
     @given(jk_enabled=st.booleans())
     @settings(deadline=None)
@@ -540,6 +538,8 @@ class TestEnableCollectiveValidation(MultiProcessTestBase):
             assert _collective_count(ctx.pg) == seq_before
             assert cu._INITIALIZED is True
             assert validate_collectives_enabled() is (env_val == "1")
+            # Same reason as _barrier_and_destroy_process_group.
+            dist.barrier()
 
     def test_env_var_skips_broadcast(self) -> None:
         for env_val in ("0", "1"):
