@@ -1203,6 +1203,7 @@ class TwRwPooledEmbeddingDist(
                 callbacks=None,
                 codecs=self._cross_codecs,
             )
+            self._label_collective_for_attribution(self._variable_cross_dist)
         self._intra_dist = PooledEmbeddingsReduceScatter(
             pg=self._intra_pg,
             codecs=self._intra_codecs,
@@ -1217,6 +1218,7 @@ class TwRwPooledEmbeddingDist(
             codecs=self._cross_codecs,
             callbacks=[combine_callback] if combine_callback is not None else None,
         )
+        self._label_collective_for_attribution(self._cross_dist)
 
 
 class TwRwPooledEmbeddingSharding(
