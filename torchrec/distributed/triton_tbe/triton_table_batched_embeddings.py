@@ -166,6 +166,32 @@ def _transpose_pooled_inputs(
     return infos, runs, num_runs, cumulative, sorted_weights
 
 
+def _vbe_row_tables(
+    ctx: Any,
+    row_output_offsets: torch.Tensor,
+    b_t_map: torch.Tensor,
+    B_offsets: torch.Tensor,
+    total_B: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The per-bag VBE tables of a backward, for a Triton kernel that reads them.
+    A forward the CuTe kernels serve leaves them empty (see
+    _can_skip_vbe_row_tables); they are built here on first need."""
+    if b_t_map.numel() == total_B:
+        return row_output_offsets, b_t_map
+    D_offsets, max_D, max_B_feature_rank = ctx.vbe_row_table_args
+    return torch.ops.fbgemm.generate_vbe_metadata(
+        B_offsets,
+        ctx.vbe_brpf,
+        ctx.vbe_oofr,
+        D_offsets,
+        max_D,
+        False,
+        max_B_feature_rank,
+        ctx.info_B_num_bits,
+        total_B,
+    )
+
+
 @lru_cache(maxsize=None)
 def _specialize_weight_ptrs(kernel: Any, num_weight_ptrs: int) -> Any:
     if hasattr(kernel, "specialize_weight_ptrs"):  # CuTe launcher, see _cute_or
@@ -3557,6 +3583,11 @@ class TritonTBE(torch.autograd.Function):
         ctx.vbe = vbe
         ctx.vbe_brpf = vbe_metadata.B_offsets_rank_per_feature if vbe else None
         ctx.vbe_oofr = vbe_metadata.output_offsets_feature_rank if vbe else None
+        ctx.vbe_row_table_args = (
+            (cached_D_offsets, cached_max_D, vbe_metadata.max_B_feature_rank)
+            if vbe
+            else None
+        )
         ctx.info_B_num_bits = info_B_num_bits
         ctx.info_B_mask = info_B_mask
         ctx.hoist_transpose_to_forward = hoist_transpose_to_forward
@@ -4216,6 +4247,11 @@ class TritonTBE(torch.autograd.Function):
             grad_per_sample_weights = torch.empty_like(per_sample_weights)
             total_B = offsets.numel() - 1
             if total_B > 0:
+                row_output_offsets, b_t_map = vbe_row_output_offsets, vbe_b_t_map
+                if vbe:
+                    row_output_offsets, b_t_map = _vbe_row_tables(
+                        ctx, row_output_offsets, b_t_map, vbe_B_offsets, total_B
+                    )
                 grad_per_sample_weights_kernel = _specialize_weight_ptrs(
                     table_batched_embedding_bag_grad_per_sample_weights_kernel,
                     len(weight_ptrs),
@@ -4232,8 +4268,8 @@ class TritonTBE(torch.autograd.Function):
                     embedding_dims,
                     embedding_offsets,
                     ctx.feature_table_map,
-                    vbe_row_output_offsets,
-                    vbe_b_t_map,
+                    row_output_offsets,
+                    b_t_map,
                     total_embedding_dim,
                     B,
                     BLOCK_SIZE=block_size,
@@ -5023,7 +5059,10 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
         self._cute_vbe_shapes_ok: bool = all(
             0 < d <= 256 and d % 4 == 0 and (d <= 128 or d % 8 == 0)
             for d in feature_dims
-        ) and all(o % 4 == 0 for o in table_offsets_cpu)
+        ) and all(
+            o % (8 if d > 128 else 4) == 0
+            for o, d in zip(table_offsets_cpu, table_embedding_dims)
+        )
         self.embedding_offsets = torch.tensor(
             feature_embedding_offsets, dtype=torch.int64, device=device
         )
@@ -5285,6 +5324,7 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
             not self.cute_kernels
             or is_amd()
             or not self._cute_vbe_shapes_ok
+            or self.vbe_forward_block_limit > 0
             or w_dtype not in (torch.float16, torch.bfloat16)
             or (self.stochastic_rounding and w_dtype != torch.float16)
             or self.output_dtype != torch.float32
