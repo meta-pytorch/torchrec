@@ -16,8 +16,10 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
+    TypeGuard,
     Union,
 )
 
@@ -526,6 +528,44 @@ class ManagedCollisionCollection(nn.Module):
             runtime_metas.append(per_table_runtime_meta)
 
         return torch.cat(runtime_metas, dim=0)
+
+
+class DetachesFallback(Protocol):
+    """A managed collision module with detach_fallback, such as
+    HashZchManagedCollisionModule, duck-typed so the sharders do not depend on its
+    hash ops."""
+
+    def owned_mask(
+        self, values: torch.Tensor, remapped_ids: torch.Tensor
+    ) -> torch.Tensor: ...
+
+
+def _flags_detach_fallback(mcm: nn.Module) -> bool:
+    return getattr(mcm, "detach_fallback", False) is True
+
+
+def detaches_fallback(mcm: nn.Module) -> TypeGuard[DetachesFallback]:
+    return _flags_detach_fallback(mcm) and callable(getattr(mcm, "owned_mask", None))
+
+
+def detach_fallback_tables(
+    managed_collision_collection: ManagedCollisionCollection,
+) -> List[str]:
+    """The tables whose module detaches fallback lookups in sharded training."""
+    tables: List[str] = []
+    for table, mcm in managed_collision_collection._managed_collision_modules.items():
+        if _flags_detach_fallback(mcm):
+            assert detaches_fallback(
+                mcm
+            ), f"detach_fallback table {table} has no owned_mask()"
+            tables.append(table)
+    return tables
+
+
+def assert_no_pooled_detach_fallback(tables: List[str]) -> None:
+    assert (
+        not tables
+    ), f"detach_fallback tables {tables} need an EC: an EBC pools the rows it would detach"
 
 
 class MCHEvictionPolicyMetadataInfo(NamedTuple):
@@ -1251,19 +1291,11 @@ class MCHManagedCollisionModule(ManagedCollisionModule):
 
     @torch.no_grad()
     def _sort_mch_buffers(self) -> None:
-        #  Tensor]`.
-        # pyrefly: ignore[no-matching-overload]
         argsorted_sorted_raw_ids = torch.argsort(self._mch_sorted_raw_ids, stable=True)
-        #  = ...) -> Tensor, Module, Tensor]` is not a function.
-        # pyrefly: ignore[not-callable]
         self._mch_sorted_raw_ids.copy_(
-            # pyrefly: ignore[bad-index]
             self._mch_sorted_raw_ids[argsorted_sorted_raw_ids]
         )
-        #  = ...) -> Tensor, Module, Tensor]` is not a function.
-        # pyrefly: ignore[not-callable]
         self._mch_remapped_ids_mapping.copy_(
-            # pyrefly: ignore[bad-index]
             self._mch_remapped_ids_mapping[argsorted_sorted_raw_ids]
         )
         for mch_metadata_buffer in self._mch_metadata.values():
@@ -1283,8 +1315,6 @@ class MCHManagedCollisionModule(ManagedCollisionModule):
         frequency_sorted_uniq_ids_counts = uniq_ids_counts[argsorted_uniq_ids_counts]
 
         matching_eles, matched_indices = self._match_indices(
-            #  `Union[Module, Tensor]`.
-            # pyrefly: ignore[bad-argument-type]
             self._mch_sorted_raw_ids,
             frequency_sorted_uniq_ids,
         )
@@ -1307,7 +1337,6 @@ class MCHManagedCollisionModule(ManagedCollisionModule):
             self._mch_metadata,
             uniq_ids_metadata,
         )
-        # pyrefly: ignore[unsupported-operation]
         self._mch_sorted_raw_ids[evicted_indices] = new_frequency_sorted_uniq_ids[
             selected_new_indices
         ]
@@ -1320,13 +1349,11 @@ class MCHManagedCollisionModule(ManagedCollisionModule):
                 torch.cat(
                     [
                         self._evicted_emb_indices,
-                        # pyrefly: ignore[bad-index]
                         self._mch_remapped_ids_mapping[evicted_indices],
                     ]
                 )
             )
         else:
-            # pyrefly: ignore[bad-index]
             self._evicted_emb_indices = self._mch_remapped_ids_mapping[evicted_indices]
         self._evicted = True
 
@@ -1381,11 +1408,9 @@ class MCHManagedCollisionModule(ManagedCollisionModule):
             return features
 
         if self._current_iter == -1:
-            # pyrefly: ignore[not-callable]
             self._current_iter = int(self._current_iter_tensor.item())
             self._last_eviction_iter = self._current_iter
         self._current_iter += 1
-        # pyrefly: ignore [bad-argument-type, bad-assignment, missing-attribute, unsupported-operation]
         self._current_iter_tensor.data += 1
 
         # init history buffers if needed

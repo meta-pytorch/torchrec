@@ -295,6 +295,14 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
             LRU call and expand the result back to every original occurrence.
         fresh_eviction_policy_name: By default, a full Fresh probe rejects new
             IDs. LRU_EVICTION lets writes replace older Fresh rows only.
+        detach_fallback: when True, the sharded lookup, while gradients are
+            enabled, detaches the embedding of an ID that does not own its slot:
+            a fallback onto another ID's slot, or with disable_fallback a miss
+            read from row 0. The ID sends that row a zero gradient; a stateful
+            optimizer, e.g. one with momentum or weight decay, may still step the
+            row. Requires no_bag and no opt-in. With the TBE writeback prehook,
+            which keeps one of the lookups that hit a row, a detached lookup kept
+            instead of the owner's drops the owner's update that step.
 
     Example::
         module = HashZchManagedCollisionModule(...)
@@ -337,7 +345,16 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         deduplicate_input_ids: bool = False,
         percent_fresh_region: float = 0,
         fresh_eviction_policy_name: Optional[HashZchEvictionPolicyName] = None,
+        detach_fallback: bool = False,
     ) -> None:
+        assert (
+            not detach_fallback or no_bag
+        ), "detach_fallback requires no_bag: a pooled lookup has no row per ID to detach"
+        # With opt-in, opted-out IDs and fallbacks both go to the reserved slots,
+        # which no ID owns: detaching them would leave those rows untrained.
+        assert (
+            not detach_fallback or opt_in_prob == -1
+        ), "detach_fallback is incompatible with opt-in; opt_in_prob must be -1"
         if output_segments is None:
             assert (
                 zch_size % total_num_buckets == 0
@@ -497,6 +514,7 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
         self._read_only_suffix: str = read_only_suffix
         self._enable_per_feature_lookups: bool = enable_per_feature_lookups
         self._no_bag = no_bag
+        self._detach_fallback: bool = bool(detach_fallback)
 
         self._percent_fresh_region: float = percent_fresh_region
         self._main_size: Optional[int] = None
@@ -551,7 +569,7 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
             f"{self._no_bag=}, {self._write_runtime_meta_dim=}, "
             f"{self._persist_hash_zch_bucket=}, {self._deduplicate_input_ids=}, "
             f"{self._long_dtype=}, {self._percent_fresh_region=}, "
-            f"{self._main_size=}, {self._fresh_size=}"
+            f"{self._main_size=}, {self._fresh_size=}, {self._detach_fallback=}"
         )
 
     def _create_zch_buffer(
@@ -636,6 +654,30 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
     @property
     def disable_fallback(self) -> bool:
         return self._disable_fallback
+
+    @property
+    def detach_fallback(self) -> bool:
+        return self._detach_fallback
+
+    def owned_mask(
+        self, values: torch.Tensor, remapped_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """True where an ID owns its slot, False where it missed or fell back onto a
+        slot another ID owns. Call it after remap(), which inserts.
+
+        Args:
+            values: the IDs passed to remap().
+            remapped_ids: their slots in this module's local table, every one a
+                valid index: remap()'s output less the output offset, as the
+                sharded compute() returns them.
+        """
+        mapped_values, _, _ = self.input_mapper(values=values)
+        return self._owns_slot(mapped_ids=mapped_values, remapped_ids=remapped_ids)
+
+    def _owns_slot(
+        self, mapped_ids: torch.Tensor, remapped_ids: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.flatten(self._hash_zch_identities).data[remapped_ids] == mapped_ids
 
     @property
     def eviction_flag(self) -> int:
@@ -1296,6 +1338,7 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
             long_dtype=self._long_dtype,
             percent_fresh_region=self._percent_fresh_region,
             fresh_eviction_policy_name=self._fresh_eviction_policy_name,
+            detach_fallback=self._detach_fallback,
         )
         if self._is_intrainer_bulk_eval:
             rebuilt_module._restore_eviction_metadata_buffer()
@@ -1362,8 +1405,8 @@ class HashZchManagedCollisionModule(ManagedCollisionModule):
             # slot index, but the ID may not have been inserted (collision
             # fallback). Verify by checking that the identity tensor at the
             # remapped slot matches the input ID (after input_mapper).
-            inserted_mask = (
-                torch.flatten(self._hash_zch_identities).data[remapped_ids] == raw_ids
+            inserted_mask = self._owns_slot(
+                mapped_ids=raw_ids, remapped_ids=remapped_ids
             )
         else:
             # A miss or a failed insert is -1, which would index the last slot.
