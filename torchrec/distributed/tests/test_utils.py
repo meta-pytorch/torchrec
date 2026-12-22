@@ -11,11 +11,13 @@ import math
 import os
 import random
 import unittest
+import warnings
 from typing import cast, List, Optional, Tuple
 from unittest.mock import Mock, patch
 
 import torch
 import torch.distributed as dist
+from fbgemm_gpu.split_embedding_configs import EmbOptimType
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import SparseType
 from hypothesis import given, settings, strategies as st, Verbosity
 from torchrec.distributed.embedding_sharding import bucketize_kjt_before_all2all
@@ -833,6 +835,35 @@ class AddParamsFromParameterShardingTest(unittest.TestCase):
             stochastic_rounding=True,
             bounds_check_mode=BoundsCheckMode.WARNING,
         )
+
+    def test_rowwise_adagrad_column_sharding_warning(self) -> None:
+        for sharding_type in (ShardingType.COLUMN_WISE, ShardingType.TABLE_COLUMN_WISE):
+            with self.subTest(sharding_type=sharding_type):
+                plan = ParameterSharding(
+                    sharding_type=sharding_type.value,
+                    compute_kernel=EmbeddingComputeKernel.FUSED.value,
+                    ranks=[0, 1],
+                )
+                with self.assertWarnsRegex(UserWarning, "RowWiseAdagrad.*column shard"):
+                    add_params_from_parameter_sharding(
+                        {"optimizer": EmbOptimType.EXACT_ROWWISE_ADAGRAD}, plan
+                    )
+
+    def test_no_rowwise_adagrad_column_sharding_warning(self) -> None:
+        rowwise = EmbOptimType.EXACT_ROWWISE_ADAGRAD
+        for sharding_type, ranks, optimizer in (
+            (ShardingType.COLUMN_WISE, [0], rowwise),
+            (ShardingType.ROW_WISE, [0, 1], rowwise),
+            (ShardingType.COLUMN_WISE, [0, 1], EmbOptimType.EXACT_ADAGRAD),
+        ):
+            plan = ParameterSharding(
+                sharding_type=sharding_type.value,
+                compute_kernel=EmbeddingComputeKernel.FUSED.value,
+                ranks=ranks,
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                add_params_from_parameter_sharding({"optimizer": optimizer}, plan)
 
     def test_add_params_from_parameter_sharding(self) -> None:
         fused_params = None
