@@ -155,7 +155,9 @@ void planLoadOp(
 
 std::vector<int64_t> planStatsOp() {
   auto& wrapper = requireInstalled();
-  return wrapper.planner().stats();
+  auto stats = wrapper.planner().stats();
+  stats.push_back(static_cast<int64_t>(wrapper.planner().releaseCalls()));
+  return stats;
 }
 } // namespace
 
@@ -168,7 +170,7 @@ TORCH_LIBRARY(torchrec_memory_plan_fwd, m) {
   m.def("plan_disable() -> ()", [] { requireInstalled().planner().disable(); });
   m.def(
       "plan_boundary() -> ()", [] { requireInstalled().planner().boundary(); });
-  // Counters (see PlannedArena::stats).
+  // Counters (see PlannedArena::stats), then release_calls.
   m.def("plan_stats() -> int[]", &planStatsOp);
   m.def("plan_min_size() -> int", [] {
     return static_cast<int64_t>(requireInstalled().planner().minSize());
@@ -182,6 +184,9 @@ TORCH_LIBRARY(torchrec_memory_plan_fwd, m) {
   m.def("test_virtual_arena(int bytes) -> int[]", &testVirtualArenaOp);
   m.def("test_reject_large_access(int mode) -> ()", [](int64_t mode) {
     setTestRejectLargeAccess(static_cast<int>(mode));
+  });
+  m.def("plan_release_idle() -> int", [] {
+    return static_cast<int64_t>(requireInstalled().planner().releaseIdle());
   });
   m.def("install(bool allow_after_init=False) -> int", &installOp);
   m.def("install_from_env() -> int", [] {

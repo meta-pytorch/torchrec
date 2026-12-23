@@ -118,8 +118,14 @@ class Arena {
  public:
   Counters counters;
   uint64_t epoch{0};
+  uint64_t release_calls{0};
+  std::function<void()> release_cache_fn;
+  std::function<void()> on_mapped;
   // Whether a CUDA graph capture is underway on any device.
   std::function<bool()> capture_active;
+  // Whether the arena may map this many more bytes (a per-process memory
+  // fraction covers the arena too).
+  std::function<bool(size_t)> may_map;
   // Decision log: (request index, size, stream index or -1, position or -1,
   // or -2 for an out-of-plan placement, offset or -1). Only when enabled.
   bool log_enabled{false};
@@ -130,11 +136,14 @@ class Arena {
     pending_ = std::move(plan);
   }
 
-  // A turned-off plan places nothing more. Its arena stays mapped until the
-  // next plan is picked up, once the old plan's tensors are gone.
+  // Turning off unmaps every arena piece nothing uses at once, and each other
+  // piece as soon as its last planned tensor is freed (drain), so the normal
+  // pool can grow into that memory instead of flushing its cache.
   void disable() {
     plan_disabled_ = true;
     pending_.reset();
+    release_idle();
+    maybe_release_arena();
   }
 
   // Smallest request the active or pending plan takes: the active plan keeps
@@ -237,6 +246,31 @@ class Arena {
     return counters.live_bytes;
   }
 
+  size_t release_idle() {
+    if (capturing_now()) {
+      unmap_after_capture_ = true;
+      return 0;
+    }
+    retire_finished();
+    if (!plan_has_arena()) {
+      return 0;
+    }
+    return unmap_idle_pieces(0, plan_arena_mapped_.size());
+  }
+
+  std::vector<c10::CachingDeviceAllocator::SegmentInfo> segments() const {
+    std::vector<c10::CachingDeviceAllocator::SegmentInfo> out;
+    if (!plan_has_arena()) {
+      return out;
+    }
+    for (size_t c = 0; c < plan_arena_mapped_.size(); ++c) {
+      if (plan_arena_mapped_[c] != 0) {
+        out.push_back(segment_of(c));
+      }
+    }
+    return out;
+  }
+
   void note(size_t size, int idx, int64_t pos, int64_t off) {
     if (log_enabled) {
       log.push_back(
@@ -257,19 +291,91 @@ class Arena {
   std::vector<size_t> plan_arena_mapped_; // bytes mapped per piece
   bool plan_arena_map_failed_{false};
   bool plan_disabled_{false};
+  bool unmap_after_capture_{false};
+  uint64_t plan_activation_epoch_{0};
   std::unordered_map<cudaStream_t, PlanCursor> plan_cursors_;
   std::vector<std::vector<size_t>> plan_stream_pos_;
   std::vector<size_t> plan_rank_;
   std::vector<bool> plan_stream_bound_;
   uint64_t plan_requests_{0};
+  // Step (epoch) of the last cache release that left a piece unmappable; reset
+  // when a piece is unmapped.
+  uint64_t map_denied_epoch_{std::numeric_limits<uint64_t>::max()};
   std::map<std::pair<size_t, const Rec*>, size_t> plan_live_;
   std::unordered_map<void*, Rec*> recs_;
   std::vector<Pending> deferred_;
 
+  void release_cache() {
+    if (release_cache_fn) {
+      ++release_calls;
+      release_cache_fn();
+    }
+  }
+
   void retire(Rec* block) {
     const size_t lo = block->plan_offset;
-    plan_live_.erase({lo, block});
+    // The mapped range is the slot, which can be larger than the block.
+    const auto it = plan_live_.find({lo, block});
+    size_t hi = lo + block->size;
+    if (it != plan_live_.end()) {
+      hi = it->second;
+      plan_live_.erase(it);
+    }
     delete block;
+    if (plan_disabled_) {
+      drain(lo, hi);
+      maybe_release_arena();
+    }
+  }
+
+  // A turned-off arena: unmaps the pieces of [lo, hi) that nothing uses now.
+  void drain(size_t lo, size_t hi) {
+    if (!plan_has_arena() || hi <= lo) {
+      return;
+    }
+    unmap_idle_pieces(
+        lo / kPlanArenaChunk,
+        std::min(
+            plan_arena_mapped_.size(),
+            (hi + kPlanArenaChunk - 1) / kPlanArenaChunk));
+  }
+
+  // Unmaps the mapped pieces in [first, last) with no live planned tensor (one
+  // device sync before the first), and tells the wrapper the footprint changed.
+  size_t unmap_idle_pieces(size_t first, size_t last) {
+    if (capturing_now()) {
+      unmap_after_capture_ = true; // see retire_finished
+      return 0;
+    }
+    c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    size_t released = 0;
+    for (size_t c = first; c < last; ++c) {
+      const size_t mapped = plan_arena_mapped_[c];
+      if (mapped == 0 ||
+          !plan_range_free(c * kPlanArenaChunk, c * kPlanArenaChunk + mapped)) {
+        continue;
+      }
+      if (released == 0 && !sync_before_unmap()) {
+        break;
+      }
+      vmm_.unmapRange(c * kPlanArenaChunk, mapped);
+      plan_arena_mapped_[c] = 0;
+      counters.arena_mapped -= mapped;
+      released += mapped;
+      map_denied_epoch_ = std::numeric_limits<uint64_t>::max();
+    }
+    note_footprint(released != 0);
+    return released;
+  }
+
+  // The wrapper re-applies a requested memory fraction (it covers the arena)
+  // whenever the mapped bytes change. While turned off, what is still mapped
+  // is held by planned tensors that outlived the plan (orphaned pages).
+  void note_footprint(bool changed) {
+    counters.orphan_mapped = plan_disabled_ ? counters.arena_mapped : 0;
+    if (changed && on_mapped) {
+      on_mapped();
+    }
   }
 
   // Deferred frees run in tensor deleters, which must not throw: a failed
@@ -354,13 +460,21 @@ class Arena {
     return true;
   }
 
-  // Event queries are illegal while a capture is underway: deferred frees are
-  // done by the next call after it.
+  // Event queries and unmapping are illegal while a capture is underway:
+  // deferred frees, and the unmapping a turned-off arena skipped, are done by
+  // the next call after it.
   void retire_finished() {
-    if (deferred_.empty() || capturing_now()) {
+    if (capturing_now()) {
+      return;
+    }
+    const bool unmap = std::exchange(unmap_after_capture_, false);
+    if (deferred_.empty() && !unmap) {
       return;
     }
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    if (unmap && plan_disabled_ && plan_has_arena()) {
+      unmap_idle_pieces(0, plan_arena_mapped_.size());
+    }
     auto keep =
         std::remove_if(deferred_.begin(), deferred_.end(), [&](auto& p) {
           if (!events_done(p)) {
@@ -370,6 +484,44 @@ class Arena {
           return true;
         });
     deferred_.erase(keep, deferred_.end());
+    // retire() could not release while the entries were still in deferred_.
+    maybe_release_arena();
+  }
+
+  c10::CachingDeviceAllocator::SegmentInfo segment_of(size_t c) const {
+    c10::CachingDeviceAllocator::SegmentInfo seg;
+    const size_t lo = c * kPlanArenaChunk;
+    const size_t hi = lo + plan_arena_mapped_[c];
+    seg.device = static_cast<c10::DeviceIndex>(device_);
+    seg.address = reinterpret_cast<size_t>(arena_base_) + lo;
+    seg.total_size = hi - lo;
+    seg.is_large = true;
+    seg.is_expandable = true;
+    size_t at = lo;
+    for (const auto& [key, end] : plan_live_) {
+      const size_t blo = std::max(key.first, lo);
+      const size_t bhi = std::min(end, hi);
+      if (blo >= bhi) {
+        continue;
+      }
+      if (blo > at) {
+        seg.blocks.push_back({.size = blo - at});
+      }
+      const bool live = recs_.count(arena_base_ + key.first) != 0;
+      seg.blocks.push_back(
+          {.size = bhi - blo,
+           .requested_size = bhi - blo,
+           .allocated = live,
+           .active = true});
+      seg.allocated_size += live ? bhi - blo : 0;
+      seg.active_size += bhi - blo;
+      at = bhi;
+    }
+    if (at < hi) {
+      seg.blocks.push_back({.size = hi - at});
+    }
+    seg.requested_size = seg.allocated_size;
+    return seg;
   }
 
   bool plan_has_arena() const {
@@ -400,28 +552,41 @@ class Arena {
     return capture_active && capture_active();
   }
 
-  // Runs when a new plan is picked up, outside any capture.
+  void maybe_release_arena() {
+    if (plan_disabled_ && recs_.empty() && deferred_.empty()) {
+      release_arena();
+    }
+  }
+
   void release_arena() {
     if (!plan_has_arena()) {
+      return;
+    }
+    if (capturing_now()) {
+      unmap_after_capture_ = true; // see retire_finished
       return;
     }
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     if (counters.arena_mapped != 0 && !sync_before_unmap()) {
       return;
     }
+    const bool changed = counters.arena_mapped != 0;
     vmm_.release();
     arena_base_ = nullptr;
     plan_arena_mapped_.clear();
     counters.arena_mapped = 0;
     counters.arena_bytes = 0;
+    map_denied_epoch_ = std::numeric_limits<uint64_t>::max();
+    note_footprint(changed);
   }
 
-  // plan_activate + plan_activate_lazy: reserve the arena's virtual range;
-  // pieces are mapped as planned tensors reach them.
+  // plan_activate + plan_activate_lazy: release the cache, then reserve the
+  // arena's virtual range; pieces are mapped as planned tensors reach them.
   bool plan_activate() {
     if (plan_has_arena()) {
       return true;
     }
+    release_cache();
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     if (!vmm_.reserve(device_, plan_->arena_bytes)) {
       LOG(WARNING)
@@ -430,6 +595,7 @@ class Arena {
       return false;
     }
     arena_base_ = vmm_.base();
+    plan_activation_epoch_ = epoch;
     plan_arena_mapped_.assign(
         (plan_->arena_bytes + kPlanArenaChunk - 1) / kPlanArenaChunk, 0);
     counters.arena_bytes = plan_->arena_bytes;
@@ -445,12 +611,17 @@ class Arena {
     const size_t bytes = vmm_.mapExtent(
         c * kPlanArenaChunk,
         (extent + kGranularity - 1) / kGranularity * kGranularity);
+    if (may_map && !may_map(bytes)) {
+      return false;
+    }
     const size_t mapped = vmm_.map(c * kPlanArenaChunk, bytes);
     if (mapped == 0) {
+      note_footprint(true); // gives back the cap reserved by may_map
       return false;
     }
     plan_arena_mapped_[c] = mapped;
     counters.arena_mapped += mapped;
+    note_footprint(true);
     return true;
   }
 
@@ -460,13 +631,29 @@ class Arena {
       if (plan_arena_mapped_[c]) {
         continue;
       }
+      // In the first period after switch-on, hand the default pool's cached
+      // memory back before the arena maps more; on failure, release the cache
+      // and retry once.
+      if (plan_activation_epoch_ == epoch) {
+        release_cache();
+      }
       if (!map_piece(c)) {
-        if (!plan_arena_map_failed_) {
-          plan_arena_map_failed_ = true;
-          LOG(WARNING) << "planned arena: out of memory mapping an arena piece;"
-                          " such requests use the default pool";
+        // One cache release per step while pieces can't be mapped: retrying
+        // the release for every request costs a full flush each time.
+        const bool retry = map_denied_epoch_ != epoch;
+        if (retry) {
+          release_cache();
         }
-        return false;
+        if (!retry || !map_piece(c)) {
+          map_denied_epoch_ = epoch;
+          if (!plan_arena_map_failed_) {
+            plan_arena_map_failed_ = true;
+            LOG(WARNING)
+                << "planned arena: out of memory mapping an arena piece;"
+                   " such requests use the default pool";
+          }
+          return false;
+        }
       }
     }
     return true;
@@ -888,6 +1075,16 @@ bool PlannedArena::sizeOf(const void* ptr, size_t* size) const {
   return a.size_of(ptr, size);
 }
 
+size_t PlannedArena::releaseIdle() {
+  ARENA_LOCKED;
+  return a.release_idle();
+}
+
+void PlannedArena::setReleaseCache(std::function<void()> fn) {
+  ARENA_LOCKED;
+  a.release_cache_fn = std::move(fn);
+}
+
 size_t PlannedArena::largeHandles() const {
   ARENA_LOCKED;
   return a.large_handles();
@@ -898,11 +1095,26 @@ void PlannedArena::setCaptureActive(std::function<bool()> fn) {
   a.capture_active = std::move(fn);
 }
 
+void PlannedArena::setMayMap(std::function<bool(size_t)> fn) {
+  ARENA_LOCKED;
+  a.may_map = std::move(fn);
+}
+
+void PlannedArena::setOnMapped(std::function<void()> fn) {
+  ARENA_LOCKED;
+  a.on_mapped = std::move(fn);
+}
+
 std::vector<int64_t> PlannedArena::stats() const {
   ARENA_LOCKED;
   constexpr size_t kCount = sizeof(Counters) / sizeof(uint64_t);
   const auto* c = reinterpret_cast<const uint64_t*>(&a.counters);
   return std::vector<int64_t>(c, c + kCount);
+}
+
+uint64_t PlannedArena::releaseCalls() const {
+  ARENA_LOCKED;
+  return a.release_calls;
 }
 
 int PlannedArena::device() const {
@@ -941,6 +1153,12 @@ size_t PlannedArena::dumpLog(const std::string& path) const {
   }
   std::fclose(f);
   return a.log.size();
+}
+
+std::vector<c10::CachingDeviceAllocator::SegmentInfo> PlannedArena::segments()
+    const {
+  ARENA_LOCKED;
+  return a.segments();
 }
 
 #undef ARENA_LOCKED
