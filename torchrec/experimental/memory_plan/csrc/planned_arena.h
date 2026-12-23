@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <c10/core/CachingDeviceAllocator.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime_api.h>
 
@@ -56,13 +57,26 @@ class PlannedArena {
   bool recordStream(void* ptr, c10::cuda::CUDAStream stream);
   bool sizeOf(const void* ptr, size_t* size) const;
 
-  // Whether a CUDA graph capture is underway on any device; nothing is
+  // Unmaps arena pieces that hold no live or pending allocation; returns the
+  // bytes unmapped.
+  size_t releaseIdle();
+
+  // Releases the wrapped allocator's cache before the arena maps memory at
+  // switch-on, and before a retry when mapping runs out of memory.
+  void setReleaseCache(std::function<void()> fn);
+  // Called after the arena maps or unmaps memory.
+  void setOnMapped(std::function<void()> fn);
+  // Whether a CUDA graph capture is underway on the arena's device; nothing is
   // unmapped and no event queried then.
   void setCaptureActive(std::function<bool()> fn);
+  // Whether the arena may map this many more bytes; a piece it may not map is
+  // treated as out of memory.
+  void setMayMap(std::function<bool(size_t)> fn);
 
   // Counters, in planned.STATS order, then requests, live_bytes and
   // deferred_frees.
   std::vector<int64_t> stats() const;
+  uint64_t releaseCalls() const;
   int device() const;
   size_t liveBytes() const;
   size_t mappedBytes() const;
@@ -72,6 +86,8 @@ class PlannedArena {
   void enableLog(bool enabled);
   // One "request size stream position offset" line per matched request.
   size_t dumpLog(const std::string& path) const;
+
+  std::vector<c10::CachingDeviceAllocator::SegmentInfo> segments() const;
 
  private:
   struct Impl;
