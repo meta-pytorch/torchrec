@@ -15,6 +15,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 
 namespace torchrec::memory_plan {
 
@@ -180,6 +182,13 @@ class ForwardingAllocator final : public cca::CUDAAllocator {
   bool outsidePoolScopes(c10::DeviceIndex device) const;
   bool anyCaptureActive() const;
   static void decrementToZero(std::atomic<int>& count);
+  template <typename Fn>
+  auto forwardWithRetry(Fn&& fn) -> decltype(fn());
+  void onArenaMapped();
+  void applyMemoryFraction(c10::DeviceIndex device);
+  bool fitsMemoryFraction(c10::DeviceIndex device, size_t bytes);
+  int64_t arenaReserved(c10::DeviceIndex device) const;
+  void notePeak(c10::DeviceIndex device, size_t stat, int64_t combined);
 
   cca::CUDAAllocator* inner_;
   mutable ForwardingCounters counters_;
@@ -188,6 +197,14 @@ class ForwardingAllocator final : public cca::CUDAAllocator {
   std::atomic<size_t> plan_min_size_{SIZE_MAX};
   std::array<std::atomic<int>, kMaxDevices> pool_scopes_{};
   std::array<std::atomic<int>, kMaxDevices> captures_{};
+  // Combined (wrapped plus planned) peaks: reserved, allocated, active,
+  // requested.
+  static constexpr size_t kPeakStats = 4;
+  std::array<std::array<std::atomic<int64_t>, kPeakStats>, kMaxDevices>
+      combined_peaks_{};
+  std::mutex fraction_mutex_;
+  std::array<std::optional<double>, kMaxDevices> requested_fraction_{};
+  std::array<int64_t, kMaxDevices> fraction_arena_bytes_{};
 };
 
 enum class InstallResult : int64_t {
