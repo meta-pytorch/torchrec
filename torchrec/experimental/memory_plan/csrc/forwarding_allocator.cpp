@@ -9,8 +9,11 @@
 #include "torchrec/experimental/memory_plan/csrc/forwarding_allocator.h"
 
 #include <c10/core/Allocator.h>
+#include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/Exception.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 #include <string_view>
@@ -23,13 +26,88 @@ constexpr auto kRelaxed = std::memory_order_relaxed;
 void bump(std::atomic<int64_t>& counter) {
   counter.fetch_add(1, kRelaxed);
 }
+
+constexpr size_t kPlanRounding = 512;
+
+void plannedDelete(void* ptr) {
+  if (auto* wrapper = installedForwardingAllocator()) {
+    wrapper->freePlanned(ptr);
+  }
+}
 } // namespace
+
+ForwardingAllocator::ForwardingAllocator(cca::CUDAAllocator* inner)
+    : inner_{inner} {
+  planner_.setCaptureActive([this] { return anyCaptureActive(); });
+}
+
+void ForwardingAllocator::loadPlan(
+    const PlanSpec& spec,
+    bool aligned,
+    bool oob_fit,
+    bool verify_only) {
+  planner_.load(spec, aligned, oob_fit, verify_only);
+  plan_min_size_.store(planner_.minSize());
+  plan_loaded_.store(true);
+}
+
+void ForwardingAllocator::freePlanned(void* ptr) {
+  planner_.free(ptr);
+}
+
+bool ForwardingAllocator::inRange(c10::DeviceIndex device) {
+  return device >= 0 && static_cast<size_t>(device) < kMaxDevices;
+}
+
+bool ForwardingAllocator::plannable(size_t n) const {
+  const size_t rounded =
+      (n + kPlanRounding - 1) / kPlanRounding * kPlanRounding;
+  return plan_loaded_.load(kRelaxed) &&
+      rounded >= plan_min_size_.load(kRelaxed);
+}
+
+// A scope opened before a late install ends here without a matching begin.
+void ForwardingAllocator::decrementToZero(std::atomic<int>& count) {
+  int n = count.load();
+  while (n > 0 && !count.compare_exchange_weak(n, n - 1)) {
+  }
+}
+
+bool ForwardingAllocator::outsidePoolScopes(c10::DeviceIndex device) const {
+  return inRange(device) && pool_scopes_[device].load() == 0 &&
+      captures_[device].load() == 0;
+}
+
+// A capture on any device counts: the arena's device sync and unmap can
+// invalidate a global-mode capture on another device.
+bool ForwardingAllocator::anyCaptureActive() const {
+  return std::any_of(captures_.begin(), captures_.end(), [](const auto& n) {
+    return n.load() > 0;
+  });
+}
 
 c10::DataPtr ForwardingAllocator::allocate(size_t n) {
   bump(counters_.allocate);
+  if (plannable(n)) {
+    const auto device = c10::cuda::current_device();
+    if (outsidePoolScopes(device)) {
+      const auto stream = c10::cuda::getCurrentCUDAStream(device).stream();
+      if (void* ptr = planner_.alloc(n, device, stream)) {
+        return {
+            ptr,
+            ptr,
+            &plannedDelete,
+            c10::Device(c10::DeviceType::CUDA, device)};
+      }
+    }
+  }
   return inner_->allocate(n);
 }
 
+// The wrapped allocator's own deleter: PyTorch compares storages' deleters with
+// it (record_stream, CUDA graph trees). Allocator::raw_allocate could take a
+// planned block and free it here, but on CUDA only raw_alloc is used, which is
+// never planned.
 c10::DeleterFnPtr ForwardingAllocator::raw_deleter() const {
   return inner_->raw_deleter();
 }
@@ -87,6 +165,9 @@ void* ForwardingAllocator::raw_alloc_with_stream(
 
 void ForwardingAllocator::raw_delete(void* ptr) {
   bump(counters_.raw_delete);
+  if (plan_loaded_.load(kRelaxed) && planner_.free(ptr)) {
+    return;
+  }
   inner_->raw_delete(ptr);
 }
 
@@ -124,6 +205,9 @@ void ForwardingAllocator::cacheInfo(
 }
 
 void* ForwardingAllocator::getBaseAllocation(void* ptr, size_t* size) {
+  if (plan_loaded_.load(kRelaxed) && planner_.sizeOf(ptr, size)) {
+    return ptr;
+  }
   return inner_->getBaseAllocation(ptr, size);
 }
 
@@ -131,6 +215,10 @@ void ForwardingAllocator::recordStream(
     const c10::DataPtr& ptr,
     c10::cuda::CUDAStream stream) {
   bump(counters_.record_stream);
+  if (ptr.get_deleter() == &plannedDelete) {
+    planner_.recordStream(ptr.get(), stream);
+    return;
+  }
   inner_->recordStream(ptr, stream);
 }
 
@@ -140,11 +228,16 @@ cca::SnapshotInfo ForwardingAllocator::snapshot(
   return inner_->snapshot(mempool_id, include_traces);
 }
 
+// Allocations inside a private-pool scope (MemPool, graph capture) belong to
+// that pool: the planner stays out of them on the scope's device.
 void ForwardingAllocator::beginAllocateToPool(
     c10::DeviceIndex device,
     c10::MempoolId_t mempool_id,
     std::function<bool(cudaStream_t)> filter) {
   bump(counters_.begin_allocate_to_pool);
+  if (inRange(device)) {
+    ++pool_scopes_[device];
+  }
   inner_->beginAllocateToPool(device, mempool_id, std::move(filter));
 }
 
@@ -153,6 +246,9 @@ void ForwardingAllocator::beginAllocateToPoolNoGrow(
     c10::MempoolId_t mempool_id,
     std::function<bool(cudaStream_t)> filter) {
   bump(counters_.begin_allocate_to_pool);
+  if (inRange(device)) {
+    ++pool_scopes_[device];
+  }
   inner_->beginAllocateToPoolNoGrow(device, mempool_id, std::move(filter));
 }
 
@@ -160,14 +256,23 @@ void ForwardingAllocator::endAllocateToPool(
     c10::DeviceIndex device,
     c10::MempoolId_t mempool_id) {
   inner_->endAllocateToPool(device, mempool_id);
+  if (inRange(device)) {
+    decrementToZero(pool_scopes_[device]);
+  }
 }
 
 void ForwardingAllocator::markCaptureBegin(c10::DeviceIndex device) {
+  if (inRange(device)) {
+    ++captures_[device];
+  }
   inner_->markCaptureBegin(device);
 }
 
 void ForwardingAllocator::markCaptureEnd(c10::DeviceIndex device) {
   inner_->markCaptureEnd(device);
+  if (inRange(device)) {
+    decrementToZero(captures_[device]);
+  }
 }
 
 bool ForwardingAllocator::isCaptureContext(c10::DeviceIndex device) {
