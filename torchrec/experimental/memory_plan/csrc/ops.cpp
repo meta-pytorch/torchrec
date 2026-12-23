@@ -7,7 +7,8 @@
  */
 
 // Python bindings (torch.ops.torchrec_memory_plan_fwd) of the forwarding
-// allocator. Kept out of the allocator core, which depends on c10 only.
+// allocator and its planned arena. Kept out of the allocator core, which
+// depends on c10 only.
 
 #include "torchrec/experimental/memory_plan/csrc/forwarding_allocator.h"
 #include "torchrec/experimental/memory_plan/csrc/virtual_arena.h"
@@ -118,7 +119,66 @@ std::vector<int64_t> testVirtualArenaOp(int64_t bytes) {
 }
 } // namespace
 
+namespace {
+ForwardingAllocator& requireInstalled() {
+  auto* wrapper = installedForwardingAllocator();
+  TORCH_CHECK(
+      wrapper != nullptr,
+      "torchrec memory plan: install the forwarding allocator first");
+  return *wrapper;
+}
+
+void planLoadOp(
+    c10::IntArrayRef sizes,
+    c10::IntArrayRef slots,
+    c10::IntArrayRef offsets,
+    c10::IntArrayRef lives,
+    int64_t arena_bytes,
+    int64_t min_size,
+    double tolerance,
+    bool aligned,
+    bool oob_fit,
+    bool verify_only,
+    bool log) {
+  const PlanSpec spec{
+      sizes.vec(),
+      slots.vec(),
+      offsets.vec(),
+      lives.vec(),
+      arena_bytes,
+      min_size,
+      tolerance};
+  auto& wrapper = requireInstalled();
+  wrapper.planner().enableLog(log);
+  wrapper.loadPlan(spec, aligned, oob_fit, verify_only);
+}
+
+std::vector<int64_t> planStatsOp() {
+  auto& wrapper = requireInstalled();
+  return wrapper.planner().stats();
+}
+} // namespace
+
 TORCH_LIBRARY(torchrec_memory_plan_fwd, m) {
+  m.def(
+      "plan_load(int[] sizes, int[] slots, int[] offsets, int[] lives, "
+      "int arena_bytes, int min_size, float tolerance, bool aligned=True, "
+      "bool oob_fit=False, bool verify_only=False, bool log=False) -> ()",
+      &planLoadOp);
+  m.def("plan_disable() -> ()", [] { requireInstalled().planner().disable(); });
+  m.def(
+      "plan_boundary() -> ()", [] { requireInstalled().planner().boundary(); });
+  // Counters (see PlannedArena::stats).
+  m.def("plan_stats() -> int[]", &planStatsOp);
+  m.def("plan_min_size() -> int", [] {
+    return static_cast<int64_t>(requireInstalled().planner().minSize());
+  });
+  m.def("plan_log_dump(str path) -> int", [](const std::string& path) {
+    return static_cast<int64_t>(requireInstalled().planner().dumpLog(path));
+  });
+  m.def("plan_large_handles() -> int", [] {
+    return static_cast<int64_t>(requireInstalled().planner().largeHandles());
+  });
   m.def("test_virtual_arena(int bytes) -> int[]", &testVirtualArenaOp);
   m.def("test_reject_large_access(int mode) -> ()", [](int64_t mode) {
     setTestRejectLargeAccess(static_cast<int>(mode));
