@@ -105,8 +105,14 @@ if [[ ${MATRIX_GPU_ARCH_TYPE} = 'cuda' ]]; then
         export CUDA_VERSION="cu129"
     elif [[ ${MATRIX_GPU_ARCH_VERSION} = '13.0' ]]; then
         export CUDA_VERSION="cu130"
+    elif [[ ${MATRIX_GPU_ARCH_VERSION} = '13.2' ]]; then
+        export CUDA_VERSION="cu132"
+    elif [[ ${MATRIX_GPU_ARCH_VERSION} = '13.4' ]]; then
+        export CUDA_VERSION="cu134"
+    elif [[ ${MATRIX_GPU_ARCH_VERSION} = '13.5' ]]; then
+        export CUDA_VERSION="cu135"
     else
-        export CUDA_VERSION="cu126"
+        export CUDA_VERSION="cu132"
     fi
 else
     export CUDA_VERSION="cpu"
@@ -144,7 +150,7 @@ conda env config vars set -n ${CONDA_ENV}  \
 #     export PYTORCH_CUDA_PKG="pytorch-cuda=${MATRIX_GPU_ARCH_VERSION}"
 # fi
 
-conda run -n "${CONDA_ENV}" pip install torch --index-url "$PYTORCH_URL"
+conda run -n "${CONDA_ENV}" pip install torch==2.16.0 --index-url "$PYTORCH_URL"
 
 # install fbgemm
 conda run -n "${CONDA_ENV}" pip install fbgemm-gpu --index-url "$PYTORCH_URL"
@@ -209,13 +215,13 @@ fi
 
 conda run -n "${CONDA_ENV}" python --version
 
-# we only have one cuda version for pypi build
-if [[ ${MATRIX_GPU_ARCH_VERSION} != '12.6' ]]; then
+# we only have one cuda version for pypi build: torch 2.16's PyPI wheels are CUDA 13.2
+if [[ ${MATRIX_GPU_ARCH_VERSION} != '13.2' ]]; then
     exit 0
 fi
 
 echo "checking pypi release"
-conda run -n "${CONDA_ENV}" pip install torch
+conda run -n "${CONDA_ENV}" pip install torch==2.16.0
 conda run -n "${CONDA_ENV}" pip install fbgemm-gpu
 conda run -n "${CONDA_ENV}" pip install torchrec
 

@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda-tag: ["cu126", "cu130"]
+        cuda-tag: ["cu132", "cu134", "cu135"]
         os:
           - mt-l-x86aavx2-45-167-a10g-4
         python:
@@ -70,89 +70,6 @@ jobs:
           - ${{ github.event_name == 'pull_request' }}
         is_main_push:  # for main branch
           - ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        exclude:
-          - is_pr: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.12"
-          - is_pr: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.13"
-          - is_pr: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.14"
-              free_threaded: false
-          - is_pr: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.14"
-              free_threaded: true
-          - is_pr: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.15"
-              free_threaded: false
-          - is_pr: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.15"
-              free_threaded: true
-          - is_pr: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.11"
-          - is_pr: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.12"
-          - is_pr: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.13"
-          - is_pr: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.15"
-              free_threaded: false
-          - is_pr: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.14"
-              free_threaded: true
-          - is_main_push: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.13"
-          - is_main_push: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.14"
-              free_threaded: false
-          - is_main_push: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.15"
-              free_threaded: false
-          - is_main_push: true
-            cuda-tag: "cu126"
-            python:
-              version: "3.15"
-              free_threaded: true
-          - is_main_push: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.11"
-          - is_main_push: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.12"
-          - is_main_push: true
-            cuda-tag: "cu130"
-            python:
-              version: "3.14"
-              free_threaded: true
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
       id-token: write
@@ -186,14 +103,14 @@ jobs:
         fi
         echo "index_url: $index_url"
         conda run -n build_binary \
-          pip install torch --index-url $index_url
+          pip install torch==2.16.0 --index-url $index_url
         conda run -n build_binary \
           python -c "import torch; print(torch.__version__)"
         echo "torch succeeded"
         conda run -n build_binary \
           python -c "import torch.distributed"
         conda run -n build_binary \
-          pip install fbgemm-gpu --index-url $index_url
+          pip install fbgemm-gpu==1.11.0 --index-url $index_url
         conda run -n build_binary \
           python -c "import fbgemm_gpu; print(fbgemm_gpu.__version__)"
         echo "fbgemm_gpu succeeded"

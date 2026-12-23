@@ -26,23 +26,23 @@ jobs:
           - os: mt-l-x86iavx512-8-64
             python-version: '3.11'
             python-tag: "py311"
-            cuda-tag: "cu126"
+            cuda-tag: "cu132"
           - os: mt-l-x86iavx512-8-64
             python-version: '3.12'
             python-tag: "py312"
-            cuda-tag: "cu126"
+            cuda-tag: "cu132"
           - os: mt-l-x86iavx512-8-64
             python-version: '3.13'
             python-tag: "py313"
-            cuda-tag: "cu126"
+            cuda-tag: "cu132"
           - os: mt-l-x86iavx512-8-64
             python-version: '3.14'
             python-tag: "py314"
-            cuda-tag: "cu126"
+            cuda-tag: "cu132"
           - os: mt-l-x86iavx512-8-64
             python-version: '3.15'
             python-tag: "py315"
-            cuda-tag: "cu126"
+            cuda-tag: "cu132"
     steps:
       # Checkout the repository to the GitHub Actions runner
       - name: Check ldd --version
@@ -66,12 +66,12 @@ jobs:
       - name: Install PyTorch and CUDA
         shell: bash
         run: |
-          conda run -n build_binary pip install torch
+          conda run -n build_binary pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cu132
       - name: Install fbgemm
         shell: bash
         run: |
           conda run -n build_binary pip install numpy
-          conda run -n build_binary pip install fbgemm-gpu
+          conda run -n build_binary pip install fbgemm-gpu==1.11.0 --index-url https://download.pytorch.org/whl/cu132
       - name: Install Dependencies
         shell: bash
         run: |
@@ -118,7 +118,7 @@ jobs:
           - "3.14"
           - "3.15"
         cuda-tag:
-          - "cu126"
+          - "cu132"
     needs: build_on_cpu
     # the glibc version should match the version of the one we used to build the binary
     steps:
@@ -156,13 +156,13 @@ jobs:
       - name: Install PyTorch and CUDA
         shell: bash
         run: |
-          conda run -n build_binary pip install torch
+          conda run -n build_binary pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cu132
       # download wheel from GHA
       - name: Install fbgemm
         shell: bash
         run: |
           conda run -n build_binary pip install numpy
-          conda run -n build_binary pip install fbgemm-gpu
+          conda run -n build_binary pip install fbgemm-gpu==1.11.0 --index-url https://download.pytorch.org/whl/cu132
       - name: Install torchmetrics
         shell: bash
         run: |

@@ -126,8 +126,8 @@ jobs:
           index_url=https://download.pytorch.org/whl/${{ inputs.channel }}/cpu
         fi
         echo "index_url: $index_url"
-        torch_spec=torch
-        fbgemm_spec=fbgemm-gpu
+        torch_spec=torch==2.16.0
+        fbgemm_spec=fbgemm-gpu==1.11.0
         pip_index="--index-url $index_url"
         if [ -z "${{ inputs.channel }}" ]; then
           # TODO(T<TBD>): temporary pin to the last nightly with torch.jit.script.
