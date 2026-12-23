@@ -34,10 +34,29 @@ void plannedDelete(void* ptr) {
     wrapper->freePlanned(ptr);
   }
 }
+
+constexpr auto kAggregate =
+    static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
 } // namespace
 
 ForwardingAllocator::ForwardingAllocator(cca::CUDAAllocator* inner)
     : inner_{inner} {
+  // The wrapped allocator, not this one: the arena's cache release must not
+  // recurse into the planner. It runs under the arena's lock, and while memory
+  // history is recorded the wrapped emptyCache may take the GIL to gather a
+  // stack; a thread holding the GIL and waiting for the arena (freeing a
+  // planned tensor, reading stats) would then deadlock. So the cache is not
+  // released while history is recorded.
+  planner_.setReleaseCache([this] {
+    if (!inner_->isHistoryEnabled()) {
+      inner_->emptyCache({0, 0});
+    }
+  });
+  planner_.setOnMapped([this] { onArenaMapped(); });
+  planner_.setMayMap([this](size_t bytes) {
+    return fitsMemoryFraction(
+        static_cast<c10::DeviceIndex>(planner_.device()), bytes);
+  });
   planner_.setCaptureActive([this] { return anyCaptureActive(); });
 }
 
@@ -86,6 +105,20 @@ bool ForwardingAllocator::anyCaptureActive() const {
   });
 }
 
+// On an out-of-memory from the wrapped allocator, unmap idle arena pieces and
+// retry once.
+template <typename Fn>
+auto ForwardingAllocator::forwardWithRetry(Fn&& fn) -> decltype(fn()) {
+  try {
+    return fn();
+  } catch (const c10::OutOfMemoryError&) {
+    if (!plan_loaded_.load(kRelaxed) || planner_.releaseIdle() == 0) {
+      throw;
+    }
+  }
+  return fn();
+}
+
 c10::DataPtr ForwardingAllocator::allocate(size_t n) {
   bump(counters_.allocate);
   if (plannable(n)) {
@@ -101,7 +134,7 @@ c10::DataPtr ForwardingAllocator::allocate(size_t n) {
       }
     }
   }
-  return inner_->allocate(n);
+  return forwardWithRetry([&] { return inner_->allocate(n); });
 }
 
 // The wrapped allocator's own deleter: PyTorch compares storages' deleters with
@@ -133,9 +166,60 @@ void ForwardingAllocator::emptyCache(c10::MempoolId_t mempool_id) {
   inner_->emptyCache(mempool_id);
 }
 
+int64_t ForwardingAllocator::arenaReserved(c10::DeviceIndex device) const {
+  if (!plan_loaded_.load(kRelaxed) || planner_.device() != device) {
+    return 0;
+  }
+  return static_cast<int64_t>(planner_.mappedBytes());
+}
+
+void ForwardingAllocator::notePeak(
+    c10::DeviceIndex device,
+    size_t stat,
+    int64_t combined) {
+  if (!inRange(device)) {
+    return;
+  }
+  auto& peak = combined_peaks_[device][stat];
+  int64_t seen = peak.load();
+  while (combined > seen && !peak.compare_exchange_weak(seen, combined)) {
+  }
+}
+
+// Planned memory is added to the wrapped allocator's numbers: the arena's
+// mapped bytes to reserved, live planned bytes to allocated and active.
+// Combined peaks are sampled, not tracked per event: the reserved peak at each
+// stats read and arena growth, the allocated and active peaks at each stats
+// read only, so a planned peak between reads (e.g. mid-backward) is missed.
+// The combined peaks outlive the arena, until resetPeakStats.
 c10::CachingDeviceAllocator::DeviceStats ForwardingAllocator::getDeviceStats(
     c10::DeviceIndex device) {
-  return inner_->getDeviceStats(device);
+  auto stats = inner_->getDeviceStats(device);
+  const std::array<decltype(&stats.reserved_bytes[kAggregate]), kPeakStats>
+      combined{
+          &stats.reserved_bytes[kAggregate],
+          &stats.allocated_bytes[kAggregate],
+          &stats.active_bytes[kAggregate],
+          &stats.requested_bytes[kAggregate]};
+  const int64_t arena = arenaReserved(device);
+  if (arena != 0) {
+    const auto live = static_cast<int64_t>(planner_.liveBytes());
+    combined[0]->current += arena;
+    for (size_t k = 1; k < kPeakStats; ++k) {
+      combined[k]->current += live;
+    }
+  }
+  if (!inRange(device)) {
+    return stats;
+  }
+  for (size_t k = 0; k < kPeakStats; ++k) {
+    if (arena != 0) {
+      notePeak(device, k, combined[k]->current);
+    }
+    combined[k]->peak =
+        std::max(combined[k]->peak, combined_peaks_[device][k].load());
+  }
+  return stats;
 }
 
 void ForwardingAllocator::resetAccumulatedStats(c10::DeviceIndex device) {
@@ -144,6 +228,78 @@ void ForwardingAllocator::resetAccumulatedStats(c10::DeviceIndex device) {
 
 void ForwardingAllocator::resetPeakStats(c10::DeviceIndex device) {
   inner_->resetPeakStats(device);
+  if (inRange(device)) {
+    for (auto& peak : combined_peaks_[device]) {
+      peak.store(0);
+    }
+  }
+}
+
+// Called by the arena under its own lock whenever its mapped bytes change.
+void ForwardingAllocator::onArenaMapped() {
+  const auto device = static_cast<c10::DeviceIndex>(planner_.device());
+  const int64_t arena = arenaReserved(device);
+  notePeak(
+      device,
+      0,
+      inner_->getDeviceStats(device).reserved_bytes[kAggregate].current +
+          arena);
+  if (!inRange(device)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(fraction_mutex_);
+  fraction_arena_bytes_[device] = arena;
+  applyMemoryFraction(device);
+}
+
+// A requested memory fraction covers the arena too: the wrapped allocator
+// gets what is left after the arena's mapped bytes, as the arena last
+// reported them (reading the arena here would take its lock under
+// fraction_mutex_, inverting the order). Called with fraction_mutex_ held.
+void ForwardingAllocator::applyMemoryFraction(c10::DeviceIndex device) {
+  const auto& requested = requested_fraction_[device];
+  if (!requested) {
+    return;
+  }
+  const auto total = static_cast<double>(inner_->getMemoryInfo(device).second);
+  inner_->setMemoryFraction(
+      std::max(
+          0.0,
+          *requested -
+              static_cast<double>(fraction_arena_bytes_[device]) / total),
+      device);
+}
+
+// Under a requested memory fraction, the arena maps only what fits next to the
+// wrapped allocator's reserved memory. The wrapped allocator's cap is lowered
+// for the piece before its reserved memory is read, so it can't grow into the
+// piece meanwhile; a piece that doesn't fit (or fails to map, see
+// PlannedArena) puts the cap back. Called under the arena's lock, so the arena
+// is read before fraction_mutex_ is taken.
+bool ForwardingAllocator::fitsMemoryFraction(
+    c10::DeviceIndex device,
+    size_t bytes) {
+  if (!inRange(device)) {
+    return true;
+  }
+  const int64_t arena = arenaReserved(device);
+  std::lock_guard<std::mutex> lock(fraction_mutex_);
+  const auto& requested = requested_fraction_[device];
+  if (!requested) {
+    return true;
+  }
+  fraction_arena_bytes_[device] = arena + static_cast<int64_t>(bytes);
+  applyMemoryFraction(device);
+  const auto total = static_cast<double>(inner_->getMemoryInfo(device).second);
+  const auto inner_reserved = static_cast<double>(
+      inner_->getDeviceStats(device).reserved_bytes[kAggregate].current);
+  if (inner_reserved + static_cast<double>(fraction_arena_bytes_[device]) <=
+      *requested * total) {
+    return true;
+  }
+  fraction_arena_bytes_[device] = arena;
+  applyMemoryFraction(device);
+  return false;
 }
 
 std::pair<size_t, size_t> ForwardingAllocator::getMemoryInfo(
@@ -153,14 +309,15 @@ std::pair<size_t, size_t> ForwardingAllocator::getMemoryInfo(
 
 void* ForwardingAllocator::raw_alloc(size_t nbytes) {
   bump(counters_.raw_alloc);
-  return inner_->raw_alloc(nbytes);
+  return forwardWithRetry([&] { return inner_->raw_alloc(nbytes); });
 }
 
 void* ForwardingAllocator::raw_alloc_with_stream(
     size_t nbytes,
     cudaStream_t stream) {
   bump(counters_.raw_alloc);
-  return inner_->raw_alloc_with_stream(nbytes, stream);
+  return forwardWithRetry(
+      [&] { return inner_->raw_alloc_with_stream(nbytes, stream); });
 }
 
 void ForwardingAllocator::raw_delete(void* ptr) {
@@ -176,13 +333,25 @@ void ForwardingAllocator::init(int device_count) {
 }
 
 double ForwardingAllocator::getMemoryFraction(c10::DeviceIndex device) {
+  if (inRange(device)) {
+    std::lock_guard<std::mutex> lock(fraction_mutex_);
+    if (requested_fraction_[device]) {
+      return *requested_fraction_[device];
+    }
+  }
   return inner_->getMemoryFraction(device);
 }
 
 void ForwardingAllocator::setMemoryFraction(
     double fraction,
     c10::DeviceIndex device) {
-  inner_->setMemoryFraction(fraction, device);
+  if (!inRange(device)) {
+    inner_->setMemoryFraction(fraction, device);
+    return;
+  }
+  std::lock_guard<std::mutex> lock(fraction_mutex_);
+  requested_fraction_[device] = fraction;
+  applyMemoryFraction(device);
 }
 
 std::vector<cca::StreamSegmentSize>
@@ -225,7 +394,12 @@ void ForwardingAllocator::recordStream(
 cca::SnapshotInfo ForwardingAllocator::snapshot(
     c10::MempoolId_t mempool_id,
     bool include_traces) {
-  return inner_->snapshot(mempool_id, include_traces);
+  auto info = inner_->snapshot(mempool_id, include_traces);
+  if (plan_loaded_.load(kRelaxed) && mempool_id == c10::MempoolId_t{0, 0}) {
+    auto arena = planner_.segments();
+    info.segments.insert(info.segments.end(), arena.begin(), arena.end());
+  }
+  return info;
 }
 
 // Allocations inside a private-pool scope (MemPool, graph capture) belong to
