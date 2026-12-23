@@ -266,6 +266,14 @@ class GradientClippingOptimizer(OptimizerWrapper):
             all_grads.extend(grads)
         all_grads.extend(replicate_grads)
 
+        # Empty local buckets must still participate in every norm reduction.
+        for pgs, grads in sharded_grads.items():
+            if not grads:
+                param = self._sharded_params[pgs][0]
+                sharded_grads[pgs] = [
+                    torch.zeros((), device=param.device, dtype=param.dtype)
+                ]
+
         if fast_clip:
             bucket_reduce_specs = {
                 pgs: (_bucket_reduce_dtype(dist_params), dist_params[0].device)
