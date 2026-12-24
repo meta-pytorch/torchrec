@@ -45,7 +45,6 @@ class DpFp32GradDenseLookup(torch.autograd.Function):
     """
 
     @staticmethod
-    # pyre-ignore[14]
     def forward(
         ctx: Any,
         weights: torch.Tensor,
@@ -73,7 +72,7 @@ class DpFp32GradDenseLookup(torch.autograd.Function):
             return _dense_lookup(weights, emb_module, indices, offsets, psw, vbe)
 
     @staticmethod
-    # pyre-ignore[14]
+    # pyrefly: ignore[bad-override]
     def backward(
         ctx: Any, grad_out: torch.Tensor
     ) -> tuple[Optional[torch.Tensor], None, None, None, None, None]:
