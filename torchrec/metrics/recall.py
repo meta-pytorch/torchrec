@@ -49,7 +49,7 @@ def compute_false_neg_sum(
     threshold: float = 0.5,
 ) -> torch.Tensor:
     predictions = predictions.double()
-    return torch.sum(weights * ((predictions <= threshold) * labels), dim=-1)
+    return torch.sum(weights * ((predictions < threshold) * labels), dim=-1)
 
 
 def get_recall_states(
