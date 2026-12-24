@@ -9,10 +9,12 @@
 import dataclasses
 import tempfile
 import unittest
+from datetime import timedelta
 from typing import cast, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torchrec import EmbeddingBagCollection, EmbeddingConfig
 from torchrec.distributed.batched_embedding_kernel import (
@@ -73,6 +75,7 @@ from torchrec.distributed.planner.types import (
     Topology,
 )
 from torchrec.distributed.sharding_plan import get_default_sharders
+from torchrec.distributed.test_utils.multi_process import MultiProcessTestBase
 from torchrec.distributed.test_utils.test_model import TestSparseNN
 from torchrec.distributed.types import (
     BoundsCheckMode,
@@ -92,6 +95,13 @@ from torchrec.distributed.utils import none_throws
 from torchrec.modules.embedding_configs import EmbeddingBagConfig
 from torchrec.modules.feature_processor_ import PositionWeightedModuleCollection
 from torchrec.modules.fp_embedding_modules import FeatureProcessedEmbeddingBagCollection
+
+
+def _single_table_model() -> EmbeddingBagCollection:
+    return EmbeddingBagCollection(
+        tables=[EmbeddingBagConfig(name="table", num_embeddings=100, embedding_dim=64)],
+        device=torch.device("meta"),
+    )
 
 
 class TWvsRWSharder(EmbeddingBagCollectionSharder):
@@ -244,6 +254,48 @@ class TestEmbeddingShardingPlanner(unittest.TestCase):
 
         self.assertEqual(sorted(expected_ranks), sorted(ranks))
 
+    def test_empty_plan_clears_previous_selection(self) -> None:
+        model = _single_table_model()
+        self.planner.plan(model, get_default_sharders())
+        self.assertTrue(self.planner.get_selected_options())
+
+        plan = self.planner.plan(model, [])
+        self.assertEqual(plan, ShardingPlan({}))
+        self.assertEqual(self.planner.get_search_space(), [])
+        self.assertEqual(self.planner.get_selected_options(), [])
+
+    def test_reservation_failure_clears_previous_results(self) -> None:
+        model = _single_table_model()
+        sharders = get_default_sharders()
+        self.planner.plan(model, sharders)
+        self.assertTrue(self.planner.get_selected_options())
+        self.assertTrue(self.planner.get_search_space())
+
+        with (
+            patch.object(
+                self.planner._storage_reservation,
+                "reserve",
+                side_effect=PlannerError("no space"),
+            ),
+            self.assertRaises(PlannerError),
+        ):
+            self.planner.plan(model, sharders)
+        self.assertEqual(self.planner.get_selected_options(), [])
+        self.assertIsNone(self.planner.get_search_space())
+
+    def test_failed_validation_does_not_publish_options(self) -> None:
+        model = _single_table_model()
+        with (
+            patch(
+                "torchrec.distributed.planner.planners.validate_rank_assignment",
+                side_effect=PlannerError("invalid placement"),
+            ),
+            self.assertRaises(PlannerError),
+        ):
+            self.planner.plan(model, get_default_sharders())
+        self.assertTrue(self.planner.get_search_space())
+        self.assertEqual(self.planner.get_selected_options(), [])
+
     def test_no_sharders(self) -> None:
         tables = [
             EmbeddingBagConfig(
@@ -259,6 +311,33 @@ class TestEmbeddingShardingPlanner(unittest.TestCase):
         sharding_plan = self.planner.plan(module=model, sharders=[])
 
         self.assertEqual(sharding_plan, ShardingPlan({}))
+
+
+class TestPlannerReuse(MultiProcessTestBase):
+    def test_collective_peer_drops_local_result(self) -> None:
+        self._run_multi_process_test(callable=self._check_peer, world_size=2)
+
+    @staticmethod
+    def _check_peer(rank: int, world_size: int) -> None:
+        dist.init_process_group(
+            "gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
+        )
+        try:
+            planner = EmbeddingShardingPlanner(
+                topology=Topology(world_size=world_size, compute_device="cuda"),
+                stats=[],
+            )
+            model = _single_table_model()
+            sharders = get_default_sharders()
+            planner.plan(model, sharders)
+            assert planner.get_selected_options()
+
+            shared = planner.collective_plan(model, sharders)
+            assert "table" in cast(EmbeddingModuleShardingPlan, shared.plan[""])
+            assert bool(planner.get_selected_options()) == (rank == 0)
+            assert (planner.get_search_space() is not None) == (rank == 0)
+        finally:
+            dist.destroy_process_group()
 
 
 class TestNoPlanDiagnostic(unittest.TestCase):
