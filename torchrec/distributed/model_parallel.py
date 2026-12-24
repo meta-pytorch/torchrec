@@ -15,6 +15,7 @@ from typing import Any, Callable, cast, Dict, Iterator, List, Optional, Set, Tup
 
 import torch
 import torch.distributed as dist
+from fbgemm_gpu.split_embedding_configs import EmbOptimType
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
     SplitTableBatchedEmbeddingBagsCodegen,
 )
@@ -82,6 +83,10 @@ from torchrec.distributed.utils import (
 from torchrec.modules.embedding_modules import mark_data_parallel_skip_grad_sync
 from torchrec.optim.fused import FusedOptimizerModule
 from torchrec.optim.keyed import CombinedOptimizer, KeyedOptimizer
+from torchrec.optim.replica_aware_rowwise_adagrad import (
+    ReplicaAwareTBEOptimizer,
+    ReplicaGradientReduction,
+)
 
 try:
     torch.ops.load_library("//deeplearning/fbgemm/fbgemm_gpu:sparse_ops")
@@ -1415,6 +1420,7 @@ class DMPCollection(DistributedModelParallel):
         self._all_reduce_hook: Optional[
             Callable[[dist.ProcessGroup, List[torch.Tensor]], None]
         ] = None
+        self._replica_gradient_sync_enabled = False
 
         if sharders is None:
             sharders = get_default_sharders()
@@ -1657,6 +1663,10 @@ class DMPCollection(DistributedModelParallel):
         Args:
             include_optimizer_state (bool): Flag to include optimizer state syncing upon call
         """
+        if self._replica_gradient_sync_enabled:
+            raise RuntimeError(
+                "DMPCollection.sync() cannot run with replica gradient sync enabled"
+            )
         # We sync per context to use the right all reduce process group.
         for ctx in self._ctxs:
             # Contexts flagged excluded_from_sync reconcile their replica weights by other
@@ -1669,6 +1679,93 @@ class DMPCollection(DistributedModelParallel):
                 self._sync_mcc_modules(ctx, include_optimizer_state)
 
             self._sync(ctx, include_optimizer_state)
+
+    def enable_replica_gradient_sync(
+        self,
+        *,
+        lr: float,
+        eps: float,
+        reduction: ReplicaGradientReduction | str = ReplicaGradientReduction.SUM,
+    ) -> None:
+        """Install pre-update gradient synchronization for FBGEMM TBE shards.
+
+        Every physical TBE must use ``OptimType.NONE`` so backward exposes its
+        sparse flat-buffer gradient without updating weights. One adapter per
+        TBE all-reduces that full physical buffer over the matching replica
+        process group, then applies RowWise Adagrad to table-shaped weight views.
+        Conventional post-update weight/state synchronization becomes invalid
+        after this method is enabled.
+        """
+        if self._replica_gradient_sync_enabled:
+            raise RuntimeError("replica gradient sync is already enabled")
+
+        optimizers: List[KeyedOptimizer | Tuple[str, KeyedOptimizer]] = []
+        for context_index, context in enumerate(self._ctxs):
+            replica_pg = context.replica_pg
+            assert replica_pg is not None, "replica_pg is not initialized"
+            for kernel_index, (kernel, _) in enumerate(context.modules_to_sync):
+                if not isinstance(kernel, SplitTableBatchedEmbeddingBagsCodegen):
+                    raise ValueError(
+                        "replica gradient sync supports only FBGEMM "
+                        "SplitTableBatchedEmbeddingBagsCodegen kernels"
+                    )
+                if kernel.optimizer != EmbOptimType.NONE:
+                    raise ValueError(
+                        "replica gradient sync requires FBGEMM OptimType.NONE"
+                    )
+                dynamic_kernel = cast(Any, kernel)
+                flat_weight = cast(torch.Tensor, dynamic_kernel.weights_dev)
+                table_weights = cast(
+                    List[torch.Tensor], list(dynamic_kernel.split_embedding_weights())
+                )
+                table_names = cast(Optional[List[str]], dynamic_kernel.table_names)
+                if table_names is None or len(table_weights) != len(table_names):
+                    raise ValueError("TBE table names and weight views must align")
+                weights_physical_offsets = cast(
+                    List[int], dynamic_kernel.weights_physical_offsets
+                )
+
+                params: Dict[str, torch.Tensor] = {}
+                gradient_offsets: Dict[str, int] = {}
+                for table_index, (table_name, table_weight) in enumerate(
+                    zip(table_names, table_weights)
+                ):
+                    if (
+                        table_weight.untyped_storage().data_ptr()
+                        != flat_weight.untyped_storage().data_ptr()
+                    ):
+                        raise ValueError(
+                            "replica gradient sync requires device-resident TBE weights"
+                        )
+                    param_name = f"{table_name}.{table_index}"
+                    params[param_name] = table_weight.detach().requires_grad_(True)
+                    gradient_offsets[param_name] = weights_physical_offsets[table_index]
+
+                optimizers.append(
+                    (
+                        f"context_{context_index}.tbe_{kernel_index}",
+                        ReplicaAwareTBEOptimizer(
+                            params=params,
+                            gradient_offsets=gradient_offsets,
+                            flat_weight=flat_weight,
+                            process_group=replica_pg,
+                            gradient_reduction=reduction,
+                            lr=lr,
+                            eps=eps,
+                        ),
+                    )
+                )
+
+        if not optimizers:
+            raise ValueError("DMPCollection has no FBGEMM TBE kernels to optimize")
+        replica_gradient_optimizer = CombinedOptimizer(optimizers)
+        self._optim = CombinedOptimizer(
+            [
+                ("fused", self._optim),
+                ("replica_gradient", replica_gradient_optimizer),
+            ]
+        )
+        self._replica_gradient_sync_enabled = True
 
     def _sync_mcc_modules(
         self,
