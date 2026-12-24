@@ -11,7 +11,19 @@ import copy
 import logging as logger
 from collections import defaultdict, OrderedDict
 from functools import wraps
-from typing import Any, Callable, cast, Dict, Iterator, List, Optional, Set, Tuple, Type
+from typing import (
+    Any,
+    Callable,
+    cast,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+)
 
 import torch
 import torch.distributed as dist
@@ -101,6 +113,55 @@ def _is_embedding_kernel_with_sync_tensors(module: nn.Module) -> bool:
     return isinstance(module, SplitTableBatchedEmbeddingBagsCodegen) or _is_triton_tbe(
         module
     )
+
+
+_TensorsByDtype = Dict[torch.dtype, List[torch.Tensor]]
+
+
+def _sync_tensors_by_dtype(
+    modules_to_sync: List[Tuple[nn.Module, nn.Module]],
+) -> Tuple[_TensorsByDtype, _TensorsByDtype]:
+    """Weights and ``sum`` optimizer states, by dtype, of the embedding kernels
+    among ``modules_to_sync`` (``(kernel, parent)`` pairs, as in
+    ``DMPCollectionContext.modules_to_sync``)."""
+    weights_by_dtype: _TensorsByDtype = defaultdict(list)
+    optimizer_by_dtype: _TensorsByDtype = defaultdict(list)
+    for emb_kernel, parent_module in modules_to_sync:
+        if not _is_embedding_kernel_with_sync_tensors(emb_kernel):
+            continue
+        sync_kernel = cast(Any, emb_kernel)
+        get_sync_weight_tensors = getattr(
+            parent_module, "get_sync_weight_tensors", None
+        )
+        sync_weights = (
+            # pyrefly: ignore [not-callable]
+            get_sync_weight_tensors()
+            if get_sync_weight_tensors is not None
+            else sync_kernel.split_embedding_weights()
+        )
+        for w in sync_weights:
+            weights_by_dtype[w.dtype].append(w)
+        for state in sync_kernel.get_optimizer_state():
+            opt_tensor = state.get("sum")
+            if opt_tensor is not None:
+                optimizer_by_dtype[opt_tensor.dtype].append(opt_tensor)
+    return dict(weights_by_dtype), dict(optimizer_by_dtype)
+
+
+def _selected_sync_tensors(
+    ctx: DMPCollectionContext,
+    group: Optional[str] = None,
+    exclude_group: Optional[str] = None,
+) -> Optional[Tuple[_TensorsByDtype, _TensorsByDtype]]:
+    """The tensors a sync all-reduces in ``ctx``: those of the kernels in
+    ``group``, of the kernels outside ``exclude_group``, or of all kernels when
+    both are None; None when ``ctx`` has none of ``group``'s kernels."""
+    if group is not None:
+        return ctx.sync_group_tensors.get(group)
+    all_tensors = (ctx.weights_by_dtype, ctx.optimizer_tensors_by_dtype)
+    if exclude_group is not None:
+        return ctx.sync_tensors_outside_group.get(exclude_group, all_tensors)
+    return all_tensors
 
 
 def _populate_updatable_modules(
@@ -1415,6 +1476,8 @@ class DMPCollection(DistributedModelParallel):
         self._all_reduce_hook: Optional[
             Callable[[dist.ProcessGroup, List[torch.Tensor]], None]
         ] = None
+        # Names of the sync groups set_sync_groups() created.
+        self._sync_group_names: Set[str] = set()
 
         if sharders is None:
             sharders = get_default_sharders()
@@ -1646,7 +1709,12 @@ class DMPCollection(DistributedModelParallel):
 
         return module
 
-    def sync(self, include_optimizer_state: bool = True) -> None:
+    def sync(
+        self,
+        include_optimizer_state: bool = True,
+        group: Optional[str] = None,
+        exclude_group: Optional[str] = None,
+    ) -> None:
         """
         Syncs the DMP weights across the allreduce (inter) process group
 
@@ -1656,7 +1724,25 @@ class DMPCollection(DistributedModelParallel):
 
         Args:
             include_optimizer_state (bool): Flag to include optimizer state syncing upon call
+            group (Optional[str]): sync only the embedding kernels of this group
+                (see :meth:`set_sync_groups`).
+            exclude_group (Optional[str]): sync everything except the embedding
+                kernels of this group. With neither ``group`` nor
+                ``exclude_group``, sync everything: all embedding kernels and
+                the managed-collision modules.
+
+        Raises:
+            ValueError: if both ``group`` and ``exclude_group`` are given, or
+                either is not a group set_sync_groups() created.
         """
+        if group is not None and exclude_group is not None:
+            raise ValueError("sync() takes group or exclude_group, not both")
+        for name in (group, exclude_group):
+            if name is not None and name not in self._sync_group_names:
+                raise ValueError(
+                    f"Unknown sync group {name!r}; set_sync_groups() created "
+                    f"{sorted(self._sync_group_names)}"
+                )
         # We sync per context to use the right all reduce process group.
         for ctx in self._ctxs:
             # Contexts flagged excluded_from_sync reconcile their replica weights by other
@@ -1664,11 +1750,11 @@ class DMPCollection(DistributedModelParallel):
             if ctx.excluded_from_sync:
                 continue
 
-            if len(ctx.hash_zch_modules) > 0:
+            if group is None and len(ctx.hash_zch_modules) > 0:
                 # Do syncing of managed collision modules.
                 self._sync_mcc_modules(ctx, include_optimizer_state)
 
-            self._sync(ctx, include_optimizer_state)
+            self._sync(ctx, include_optimizer_state, group, exclude_group)
 
     def _sync_mcc_modules(
         self,
@@ -1725,6 +1811,8 @@ class DMPCollection(DistributedModelParallel):
         self,
         ctx: DMPCollectionContext,
         include_optimizer_state: bool = True,
+        group: Optional[str] = None,
+        exclude_group: Optional[str] = None,
     ) -> None:
         """Restore memory-stashed sync tensors to HBM before the 2D allreduce.
 
@@ -1747,6 +1835,10 @@ class DMPCollection(DistributedModelParallel):
 
         if not MemoryStashingManager.is_enabled():
             return
+        tensors = _selected_sync_tensors(ctx, group, exclude_group)
+        if tensors is None:
+            return
+        weights_by_dtype, optimizer_tensors_by_dtype = tensors
 
         def _count_stashed(
             tensors_by_dtype: Dict[torch.dtype, List[torch.Tensor]],
@@ -1758,10 +1850,10 @@ class DMPCollection(DistributedModelParallel):
                 if t.is_cuda and t.untyped_storage().size() == 0
             )
 
-        num_weights_stashed = _count_stashed(ctx.weights_by_dtype)
+        num_weights_stashed = _count_stashed(weights_by_dtype)
         num_optimizer_stashed = (
-            _count_stashed(ctx.optimizer_tensors_by_dtype)
-            if include_optimizer_state and ctx.optimizer_tensors_by_dtype
+            _count_stashed(optimizer_tensors_by_dtype)
+            if include_optimizer_state and optimizer_tensors_by_dtype
             else 0
         )
 
@@ -1792,9 +1884,13 @@ class DMPCollection(DistributedModelParallel):
         self,
         ctx: DMPCollectionContext,
         include_optimizer_state: bool = True,
+        group: Optional[str] = None,
+        exclude_group: Optional[str] = None,
     ) -> None:
         """
-        Sync weights and optimizer states for a given context.
+        Sync weights and optimizer states for a given context: of the embedding
+        kernels in ``group``, of those outside ``exclude_group`` (see
+        :meth:`set_sync_groups`), or of all of them when both are None.
 
         Collective Communications:
             - allreduce_coalesced (ReduceOp.AVG) on replica_pg for weights
@@ -1813,25 +1909,39 @@ class DMPCollection(DistributedModelParallel):
             )
         ):
             return
+        tensors = _selected_sync_tensors(ctx, group, exclude_group)
+        if tensors is None:
+            return
+        weights_by_dtype, optimizer_tensors_by_dtype = tensors
 
         # Memory stashing (e.g. EMS) may have freed the HBM of the TBE weight /
         # fused-optimizer tensors this sync allreduces. Restore any that are
         # currently stashed before the collective to avoid cudaErrorIllegalAddress.
         # No-op when stashing is off or the tensors are already resident.
-        self._restore_stashed_sync_tensors(ctx, include_optimizer_state)
+        self._restore_stashed_sync_tensors(
+            ctx, include_optimizer_state, group, exclude_group
+        )
 
         opts = None
         if self._custom_all_reduce is None and self._all_reduce_hook is None:
             opts = dist.AllreduceCoalescedOptions()
             opts.reduceOp = dist.ReduceOp.AVG
 
-        self._allreduce_tensors(ctx, ctx.weights_by_dtype, "## 2d_weight_sync ##", opts)
+        if group is not None:
+            suffix = f" {group}"
+        elif exclude_group is not None:
+            suffix = f" without {exclude_group}"
+        else:
+            suffix = ""
+        self._allreduce_tensors(
+            ctx, weights_by_dtype, f"## 2d_weight_sync{suffix} ##", opts
+        )
 
-        if include_optimizer_state and ctx.optimizer_tensors_by_dtype:
+        if include_optimizer_state and optimizer_tensors_by_dtype:
             self._allreduce_tensors(
                 ctx,
-                ctx.optimizer_tensors_by_dtype,
-                "## 2d_optimizer_sync ##",
+                optimizer_tensors_by_dtype,
+                f"## 2d_optimizer_sync{suffix} ##",
                 opts,
             )
 
@@ -1898,6 +2008,94 @@ class DMPCollection(DistributedModelParallel):
             )
         self._custom_all_reduce = None
         self._all_reduce_hook = reduce_hook
+
+    def set_sync_groups(self, groups: Mapping[str, Type[nn.Module]]) -> Dict[str, int]:
+        """
+        Names groups of embedding kernels that ``sync(group=name)`` syncs on
+        their own and ``sync(exclude_group=name)`` leaves out, e.g. to sync some
+        kernels right after an update that lands later in the step than the
+        others. :meth:`sync` with neither argument still syncs everything. A
+        group sync takes the same path as a full one: the replica process group
+        of each context, the all-reduce hook or custom all-reduce, and the
+        restore of memory-stashed tensors. Calling it again replaces the previous
+        groups, and an empty mapping removes them. Call it between steps, when no
+        sync is in flight.
+
+        Every rank of a replica process group must set the same groups and make
+        the same sync calls in the same order: peers match the all-reduces of a
+        sync by their order, so their tensors must agree in dtype and shape.
+
+        Args:
+            groups: group name -> sharded module type (e.g.
+                ``ShardedEmbeddingCollection``); a group holds the embedding
+                kernels inside the sharded modules of that type.
+
+        Returns:
+            Dict[str, int]: number of weight tensors in each group.
+
+        Raises:
+            ValueError: if two groups share an embedding kernel.
+        """
+        group_kernel_ids = {
+            name: self._embedding_kernel_ids_in(module_type)
+            for name, module_type in groups.items()
+        }
+        names = list(group_kernel_ids)
+        for i, name in enumerate(names):
+            for other in names[i + 1 :]:
+                if group_kernel_ids[name] & group_kernel_ids[other]:
+                    raise ValueError(
+                        f"Sync groups {name!r} and {other!r} share embedding "
+                        "kernels; a kernel can be in one group only"
+                    )
+        num_weights = dict.fromkeys(groups, 0)
+        for ctx in self._ctxs:
+            if ctx.excluded_from_sync:
+                continue
+            ctx.sync_group_tensors = {}
+            ctx.sync_tensors_outside_group = {}
+            for name, kernel_ids in group_kernel_ids.items():
+                members = [m for m in ctx.modules_to_sync if id(m[0]) in kernel_ids]
+                if not members:
+                    continue
+                others = [m for m in ctx.modules_to_sync if id(m[0]) not in kernel_ids]
+                weights, optimizer_tensors = _sync_tensors_by_dtype(members)
+                ctx.sync_group_tensors[name] = (weights, optimizer_tensors)
+                ctx.sync_tensors_outside_group[name] = _sync_tensors_by_dtype(others)
+                num_weights[name] += sum(len(t) for t in weights.values())
+        self._sync_group_names = set(groups)
+        logger.info(
+            f"[TorchRec 2D Parallel] sync groups, weight tensors: {num_weights}"
+        )
+        return num_weights
+
+    def _embedding_kernel_ids_in(self, sharded_module: Type[nn.Module]) -> Set[int]:
+        """ids of the embedding kernels inside the sharded modules of a type:
+        those reached from them through submodules or ``_lookups`` at any
+        depth, so also the lookups of a sharded module nested in a selected one
+        (e.g. the ``ShardedEmbeddingBagCollection`` of a
+        ``ShardedEmbeddingTower``), which are often a plain list. Unlike
+        ``_group_sharded_module``, it skips kernels reachable only from other
+        modules, e.g. a sibling that registers its lookup as a submodule."""
+        kernel_ids: Set[int] = set()
+        visited_module_ids: Set[int] = set()
+
+        def _collect(module: nn.Module) -> None:
+            if id(module) in visited_module_ids:
+                return
+            visited_module_ids.add(id(module))
+            if _is_embedding_kernel_with_sync_tensors(module):
+                kernel_ids.add(id(module))
+            if hasattr(module, "_lookups"):
+                for lookup in cast(List[nn.Module], module._lookups):
+                    _collect(lookup)
+            for child in module.children():
+                _collect(child)
+
+        for module in self._dmp_wrapped_module.modules():
+            if isinstance(module, sharded_module):
+                _collect(module)
+        return kernel_ids
 
     def ensure_reduce_scatter_complete(self) -> None:
         """
@@ -2177,7 +2375,7 @@ class DMPCollection(DistributedModelParallel):
 
     def _group_sharded_module(
         self,
-        sharded_module: nn.Module,
+        sharded_module: Type[nn.Module],
     ) -> List[Tuple[nn.Module, nn.Module]]:
         # Traverse module and find all sharded module kernels matching the sharded module
         # Post init DMP, save the embedding kernels
@@ -2229,12 +2427,8 @@ class DMPCollection(DistributedModelParallel):
                             "periodic replica sync"
                         )
                 continue
-            weights_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = defaultdict(list)
-            optimizer_by_dtype: Dict[torch.dtype, List[torch.Tensor]] = defaultdict(
-                list
-            )
             hash_zch_modules: List[Tuple[nn.Module, str]] = []
-            for emb_kernel, parent_module in context.modules_to_sync:
+            for emb_kernel, _ in context.modules_to_sync:
                 if isinstance(
                     emb_kernel, BaseShardedManagedCollisionEmbeddingCollection
                 ):
@@ -2243,26 +2437,9 @@ class DMPCollection(DistributedModelParallel):
                     for table_name in emb_kernel._table_to_tbe_and_index.keys():
                         hash_zch_modules.append((emb_kernel, table_name))
 
-                elif _is_embedding_kernel_with_sync_tensors(emb_kernel):
-                    sync_kernel = cast(Any, emb_kernel)
-                    get_sync_weight_tensors = getattr(
-                        parent_module, "get_sync_weight_tensors", None
-                    )
-                    sync_weights = (
-                        # pyrefly: ignore [not-callable]
-                        get_sync_weight_tensors()
-                        if get_sync_weight_tensors is not None
-                        else sync_kernel.split_embedding_weights()
-                    )
-                    for w in sync_weights:
-                        weights_by_dtype[w.dtype].append(w)
-                    for state in sync_kernel.get_optimizer_state():
-                        opt_tensor = state.get("sum")
-                        if opt_tensor is not None:
-                            optimizer_by_dtype[opt_tensor.dtype].append(opt_tensor)
-
-            context.weights_by_dtype = dict(weights_by_dtype)
-            context.optimizer_tensors_by_dtype = dict(optimizer_by_dtype)
+            context.weights_by_dtype, context.optimizer_tensors_by_dtype = (
+                _sync_tensors_by_dtype(context.modules_to_sync)
+            )
             context.hash_zch_modules = hash_zch_modules
 
     @property
