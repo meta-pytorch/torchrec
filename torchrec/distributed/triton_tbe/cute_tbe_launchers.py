@@ -184,6 +184,87 @@ def _has_rest(dims) -> bool:
     )
 
 
+def _psw_grad_spec(meta) -> Tuple[bool, int, int]:
+    """Lane group and elements per lane for cute_tbe.tbe_psw_grad: the widest
+    loads every feature's D and table offset allow, up to 32 lanes per row. Its
+    row IDs are int32."""
+    key = ("psw_grad_spec", _key(meta))
+    if key not in _spec_cache:
+        m = meta.cpu()
+        dims = m[:, cute_tbe.META_D].tolist()
+        offsets = m[:, cute_tbe.META_TABLE_OFFSET].tolist()
+        rows = m[:, cute_tbe.META_NUM_ROWS].tolist()
+        spec = (False, 0, 0)
+        for vec in (8, 4):
+            if all(x % vec == 0 for x in dims + offsets):
+                lanes = max(dims) // vec
+                if lanes <= 32 and max(rows) <= 1 << 31:
+                    spec = (True, 1 << (lanes - 1).bit_length(), vec)
+                break
+        _spec_cache[key] = spec
+    return _spec_cache[key]
+
+
+def psw_grad(
+    grad,
+    dout,
+    indices,
+    offsets,
+    weight,
+    table_offsets,
+    embedding_dims,
+    embedding_offsets,
+    feature_table_map,
+    rows_cumsum,
+    total_D: int,
+    B: int,
+    vbe_B_offsets=None,
+    vbe_brpf=None,
+    vbe_oofr=None,
+) -> bool:
+    """Write the per-sample-weight gradient to grad with the CuTe kernel, which
+    needs no per-bag VBE tables. False, having done nothing, if it does not cover
+    the call: what the CuTe forward does not, rows wider than 32 lanes, tables of
+    more than 2^31 rows, or VBE without the per-rank tables."""
+    vbe = vbe_B_offsets is not None
+    if vbe and (vbe_brpf is None or vbe_oofr is None):
+        return False
+    meta = _meta(
+        table_offsets,
+        embedding_dims,
+        embedding_offsets,
+        feature_table_map,
+        None,
+        rows_cumsum,
+    )
+    if (
+        grad.dtype != torch.float32
+        or dout.data_ptr() % 16 != 0
+        or indices.numel() >= 1 << 30
+        or not _fwd_ok(weight, dout, meta, total_D, vbe)
+    ):
+        return False
+    ok, G, vec = _psw_grad_spec(meta)
+    if not ok or weight.data_ptr() % (vec * weight.element_size()) != 0:
+        return False
+    cute_tbe.tbe_psw_grad(
+        dout,
+        weight,
+        indices,
+        offsets,
+        grad,
+        meta,
+        B,
+        total_D,
+        vec,
+        G,
+        vbe_B_offsets=vbe_B_offsets,
+        vbe_brpf=vbe_brpf,
+        vbe_oofr=vbe_oofr,
+    )
+    return True
+
+
 class _Launcher:
     """Stands in for one Triton kernel (``self.triton``, the fallback).
     ``specialized``: whether Triton launches it through _specialize_weight_ptrs

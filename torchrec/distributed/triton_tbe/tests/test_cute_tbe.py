@@ -7,6 +7,7 @@
 
 import os
 import unittest
+from itertools import product
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING or _BLACKWELL:
     import torchrec.distributed.triton_tbe.triton_table_batched_embeddings as ttbe
     from fbgemm_gpu.split_embedding_configs import EmbOptimType as OptimType
     from fbgemm_gpu.tbe.utils import generate_requests_for_grouped_tables
+    from torchrec.distributed.triton_tbe import cute_tbe_launchers
 
 
 def _forward(Es, Ds, Ls, B, weighted, cute, bad_index=False, vbe=False):
@@ -381,29 +383,181 @@ class CuteTbeBackwardTest(unittest.TestCase):
                 torch.testing.assert_close(got_w, ref_w, rtol=0, atol=1e-3)
                 torch.testing.assert_close(got_m, ref_m, rtol=1e-4, atol=1e-8)
 
-    def _check_per_sample_weight_grad(self, specs, bag_lens, batch_sizes, hot_row):
+    def _check_per_sample_weight_grad(
+        self, specs, bag_lens, batch_sizes, hot_row, triton_grad
+    ):
         args = (specs, bag_lens, batch_sizes)
         ref = _per_sample_weight_grad_step(*args, False, hot_row)
-        got = _per_sample_weight_grad_step(*args, True, hot_row)
+        # triton_grad: whether the gradient is expected to fall back to Triton.
+        name = "table_batched_embedding_bag_grad_per_sample_weights_kernel"
+        kernel = getattr(ttbe, name) if triton_grad else None
+        with mock.patch.object(ttbe, name, kernel):
+            got = _per_sample_weight_grad_step(*args, True, hot_row)
         torch.testing.assert_close(got[0], ref[0], rtol=1e-5, atol=1e-4)
         torch.testing.assert_close(got[1], ref[1], rtol=0, atol=2e-3)
         torch.testing.assert_close(got[2], ref[2], rtol=1e-4, atol=1e-6)
         torch.testing.assert_close(got[3], ref[3], rtol=1e-5, atol=1e-5)
 
-    def test_vbe_per_sample_weight_grad_matches_triton(self):
-        # The forward skips the per-bag VBE tables when the CuTe kernels serve
-        # it; the per-sample-weight gradient must not read them unbuilt.
+    def test_per_sample_weight_grad_matches_triton(self):
         specs = [(2000, 8), (3000, 32), (500, 128)]
+        batches = {"dense": 200}
         for ranks in (1, 4):
-            with self.subTest(ranks=ranks):
-                bs = [[64 + 13 * ((t + r) % 3) for r in range(ranks)] for t in range(3)]
-                self._check_per_sample_weight_grad(specs, [3, 3, 9], bs, 7)
+            batches[f"vbe{ranks}"] = [
+                [64 + 13 * ((t + r) % 3) for r in range(ranks)] for t in range(3)
+            ]
+        for name, batch in batches.items():
+            with self.subTest(batch=name):
+                self._check_per_sample_weight_grad(specs, [3, 3, 9], batch, 7, False)
+
+    def test_vbe_per_sample_weight_grad_falls_back(self):
+        # D = 12 and 256 together: the CuTe gradient kernel would need 64 lanes per
+        # row, so Triton's runs, on tables the forward did not build.
+        self._check_per_sample_weight_grad(
+            [(2, 12), (900, 256)], [1, 4], [[70, 50], [90, 40]], None, True
+        )
+
+    def _launch_psw_grad(self, n, rows=10, brpf=True, oofr=True):
+        """cute_tbe_launchers.psw_grad on n indices, the first four in two VBE bags
+        of one feature, D = 8, all weights and dout 1: (served, gradient)."""
+        dev = torch.device("cuda")
+        zero = torch.zeros(1, dtype=torch.int64, device=dev)
+        grad = torch.full((n,), 7.0, device=dev)
+        served = cute_tbe_launchers.psw_grad(
+            grad,
+            torch.ones(16, device=dev),
+            torch.arange(n, device=dev) % 10,
+            torch.tensor([0, 2, 4], device=dev),
+            torch.ones(10 * 8, dtype=torch.float16, device=dev),
+            zero,
+            torch.tensor([8], dtype=torch.int32, device=dev),
+            zero.int(),
+            zero.int(),
+            torch.tensor([0, rows], device=dev),
+            8,
+            2,
+            torch.tensor([0, 2], dtype=torch.int32, device=dev),
+            torch.tensor([[0, 2]], dtype=torch.int32, device=dev) if brpf else None,
+            torch.tensor([0, 16], device=dev) if oofr else None,
+        )
+        return served, grad.tolist()
+
+    def test_psw_grad_declines_unsupported_calls(self):
+        # A VBE call without both per-rank tables, or a table with row IDs past
+        # int32: the launcher declines, so that the backward falls back to Triton,
+        # and leaves the gradient alone.
+        for kw in ({"brpf": False}, {"oofr": False}, {"rows": (1 << 31) + 1}):
+            with self.subTest(**kw):
+                self.assertEqual(self._launch_psw_grad(4, **kw), (False, [7.0] * 4))
+
+    def test_psw_grad_indices_past_the_last_bag(self):
+        # They get 0, in the last bag's chunk and in chunks of their own.
+        for extra in (0, 1, 300):
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    self._launch_psw_grad(4 + extra),
+                    (True, [8.0] * 4 + [0.0] * extra),
+                )
+
+    def test_per_sample_weight_grad_matches_fp64(self):
+        # Lane groups of 1 to 32 lanes of 8 or 4 elements, windows inside one bag
+        # and across many (empty features included), pruned lookups.
+        cases = {  # name: (specs, mean bag length per feature)
+            "wide": ([(3000, 8), (900, 24), (900, 64), (500, 256)], [2, 0, 40, 3]),
+            "wide_long": ([(900, 128), (900, 128)], [90, 70]),
+            "d144": ([(900, 144)], [1]),
+            "vec4": ([(3000, 4), (2000, 12), (900, 124)], [1, 9, 3]),
+            "one_lookup": ([(3000, 128)], [0]),
+        }
+        dtypes = (torch.float16, torch.bfloat16)
+        for (name, (specs, means)), ranks, dtype in product(
+            cases.items(), (0, 1, 3), dtypes
+        ):
+            with self.subTest(case=name, ranks=ranks, dtype=dtype):
+                self._check_psw_grad_fp64(specs, means, ranks, dtype)
+
+    def _check_psw_grad_fp64(self, specs, means, ranks, dtype):
+        dev = torch.device("cuda")
+        gen = torch.Generator(device=dev).manual_seed(3)
+        bags = [600 + 40 * t if ranks else 600 for t in range(len(specs))]
+        lengths = torch.cat(
+            [
+                torch.randint(0, 2 * mean + 1, (b,), device=dev, generator=gen)
+                for b, mean in zip(bags, means)
+            ]
+        )
+        lengths[-1] += 1
+        offsets = torch.zeros(lengths.numel() + 1, dtype=torch.int64, device=dev)
+        offsets[1:] = lengths.cumsum(0)
+        feature = torch.repeat_interleave(
+            torch.arange(len(specs), device=dev), torch.tensor(bags, device=dev)
+        ).repeat_interleave(lengths)
+        rows = torch.tensor([r for r, _ in specs], device=dev)[feature]
+        n = int(offsets[-1])
+        indices = (torch.rand(n, device=dev, generator=gen) * rows).long()
+        indices[::7] = -1
+        psw = torch.rand(n, device=dev, generator=gen).requires_grad_(True)
+        m = ttbe.TritonTableBatchedEmbeddingBags(
+            embedding_specs=specs,
+            weights_precision=dtype,
+            output_dtype=torch.float32,
+            stochastic_rounding=False,
+            optimizer=OptimType.EXACT_ROWWISE_ADAGRAD,
+            fused_bounds_check=True,
+            enable_triton_tbe_optimizations=True,
+            device=dev,
+            cute_kernels=True,
+        )
+        m.weight.data.normal_(0.0, 0.1, generator=gen)
+        tables = [w.double().clone() for w in m.split_embedding_weights()]
+        per_rank = [[b // ranks] * (ranks - 1) for b in bags] if ranks else None
+        for b, split in zip(bags, per_rank or []):
+            split.append(b - sum(split))
+        out = m(indices, offsets, psw, batch_size_per_feature_per_rank=per_rank)
+        dout = torch.randn(out.shape, device=dev, generator=gen)
+        grad = torch.zeros(n, device=dev)
+        # Only the gradient kernel: the row updates do not take pruned lookups.
+        served = ttbe._cute_psw_grad(
+            out.grad_fn,
+            grad,
+            dout,
+            indices,
+            offsets,
+            (m.weight.detach(),),
+            m.table_offsets,
+            m.embedding_dims,
+            m.embedding_offsets,
+            torch.tensor([0, *bags], device=dev).cumsum(0).int(),
+        )
+        self.assertTrue(served)
+        # Each bag's dout row, from the output layout: samples x features, or
+        # rank-major features (VBE).
+        if per_rank is None:
+            columns = dout.split([d for _, d in specs], dim=1)
+        else:
+            shapes = [
+                (per_rank[t][r], t) for r in range(ranks) for t in range(len(bags))
+            ]
+            pieces = dout.split([b * specs[t][1] for b, t in shapes])
+            columns = [
+                torch.cat(
+                    [p.view(b, -1) for p, (b, u) in zip(pieces, shapes) if u == t]
+                )
+                for t in range(len(bags))
+            ]
+        bag = torch.repeat_interleave(
+            torch.cat([torch.arange(b, device=dev) for b in bags]), lengths
+        )
+        expected = torch.zeros(n, device=dev, dtype=torch.float64)
+        for t, (table, column) in enumerate(zip(tables, columns)):
+            mine = ((feature == t) & (indices >= 0)).nonzero().squeeze(1)
+            expected[mine] = (table[indices[mine]] * column[bag[mine]].double()).sum(1)
+        torch.testing.assert_close(grad.double(), expected, rtol=1e-5, atol=2e-6)
 
     def test_vbe_wide_table_off_8_elements_matches_triton(self):
         # A table of D > 128 at an offset of 36 elements: the short-run backward
         # takes Triton's kernel, which reads the per-bag VBE tables.
         self._check_per_sample_weight_grad(
-            [(3, 12), (2000, 256)], [1, 4], [[70, 50], [90, 40]], None
+            [(3, 12), (2000, 256)], [1, 4], [[70, 50], [90, 40]], None, True
         )
 
     def test_launch_scratch_does_not_alias_across_streams(self):
