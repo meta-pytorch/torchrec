@@ -561,11 +561,20 @@ def _prefetch_and_cached(
 
 def _all_tables_are_quant_kernel(
     tables: List[ShardedEmbeddingTable],
+    include_quant_uvm: bool = False,
 ) -> bool:
     """
     Return if all tables have quant compute kernel.
     """
-    return all(table.compute_kernel == EmbeddingComputeKernel.QUANT for table in tables)
+    if not include_quant_uvm:
+        return all(
+            table.compute_kernel == EmbeddingComputeKernel.QUANT for table in tables
+        )
+    return all(
+        table.compute_kernel
+        in {EmbeddingComputeKernel.QUANT, EmbeddingComputeKernel.QUANT_UVM}
+        for table in tables
+    )
 
 
 def _get_grouped_bag_size_hints(
@@ -590,6 +599,7 @@ def _get_grouped_bag_size_hints(
 # group tables by `DataType`, `PoolingType`, and `EmbeddingComputeKernel`.
 def group_tables(
     tables_per_rank: List[List[ShardedEmbeddingTable]],
+    include_quant_uvm: bool = False,
 ) -> List[List[GroupedEmbeddingConfig]]:
     """
     Groups tables by `DataType`, `PoolingType`, and `EmbeddingComputeKernel`.
@@ -597,6 +607,8 @@ def group_tables(
     Args:
         tables_per_rank (List[List[ShardedEmbeddingTable]]): list of sharded embedding
             tables per rank with consistent weightedness.
+        include_quant_uvm (bool): explicitly allow quant UVM inference grouping.
+            The default preserves dtype groups for existing quant UVM callers.
 
     Returns:
         List[List[GroupedEmbeddingConfig]]: per rank list of GroupedEmbeddingConfig for features.
@@ -631,7 +643,7 @@ def group_tables(
         groups = defaultdict(list)
         grouping_keys = []
         # Assumes all compute kernels within tables are the same
-        is_inference = _all_tables_are_quant_kernel(embedding_tables)
+        is_inference = _all_tables_are_quant_kernel(embedding_tables, include_quant_uvm)
         for table in embedding_tables:
             bucketer = (
                 prefetch_cached_dim_bucketer
@@ -721,6 +733,17 @@ def group_tables(
         table.is_weighted for tables in tables_per_rank for table in tables
     ]
     assert all(table_weightedness) or not any(table_weightedness)
+
+    include_quant_uvm = include_quant_uvm and (
+        not any(
+            table.compute_kernel == EmbeddingComputeKernel.QUANT_UVM
+            for tables in tables_per_rank
+            for table in tables
+        )
+        or torch._utils_internal.justknobs_check(
+            "pytorch/torchrec:enable_quant_uvm_inference_grouping"
+        )
+    )
 
     _tbe_technique = detect_technique([t for tables in tables_per_rank for t in tables])
 
