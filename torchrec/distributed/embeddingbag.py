@@ -2849,13 +2849,13 @@ class ShardedEmbeddingBag(
     ) -> _IncompatibleKeys:
         missing_keys = []
         unexpected_keys = []
-        # update key to match  embeddingBag state_dict key
-        for key, value in state_dict.items():
-            new_key = ".".join([self._dummy_embedding_table_name, key])
-            state_dict[new_key] = value
-            state_dict.pop(key)
+        # update key to match embeddingBag state_dict key without mutating caller input
+        remapped_state_dict = OrderedDict(
+            (".".join([self._dummy_embedding_table_name, key]), value)
+            for key, value in state_dict.items()
+        )
         missing, unexpected = self._lookup.load_state_dict(
-            state_dict,
+            remapped_state_dict,
             strict,
         )
         missing_keys.extend(missing)
