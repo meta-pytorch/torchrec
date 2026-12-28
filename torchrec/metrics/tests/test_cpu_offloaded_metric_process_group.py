@@ -139,7 +139,6 @@ def _construct_with_divergent_process_group_counters(
 
     module: CPUOffloadedRecMetricModule | None = None
     shared_cpu_pg: dist.ProcessGroup | None = None
-    rank_local_process_groups: list[dist.ProcessGroup] = []
     try:
         shared_cpu_pg = cast(
             dist.ProcessGroup,
@@ -150,17 +149,9 @@ def _construct_with_divergent_process_group_counters(
             ),
         )
         if rank == 0:
-            for _ in range(5):
-                rank_local_process_groups.append(
-                    cast(
-                        dist.ProcessGroup,
-                        dist.new_group(
-                            ranks=[0],
-                            backend="gloo",
-                            use_local_synchronization=True,
-                        ),
-                    )
-                )
+            # Simulate ranks whose group counters diverged, e.g. after
+            # creating groups the other ranks did not.
+            dist.distributed_c10d._world.group_count += 5
 
         process_group_counts = [0] * world_size
         dist.all_gather_object(
@@ -197,10 +188,6 @@ def _construct_with_divergent_process_group_counters(
         if module is not None:
             with patch.object(module, "_process_metric_compute_job", return_value={}):
                 module.shutdown()
-        if shared_cpu_pg is not None:
-            dist.barrier(group=shared_cpu_pg)
-        for process_group in reversed(rank_local_process_groups):
-            dist.destroy_process_group(process_group)
         if shared_cpu_pg is not None:
             dist.barrier(group=shared_cpu_pg)
             dist.destroy_process_group(shared_cpu_pg)
