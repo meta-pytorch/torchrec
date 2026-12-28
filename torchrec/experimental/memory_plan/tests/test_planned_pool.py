@@ -159,6 +159,7 @@ def _plan_places_every_step_at_its_offsets() -> None:
     _run(1)
     stats = pool.stats()
     _check(stats["hits"] == 5 * len(sizes), f"planned after disable: {stats}")
+    _check(stats["arena_mapped"] == 0, f"arena kept after disable: {stats}")
 
 
 def _no_planning_inside_pool_scope_or_capture() -> None:
@@ -222,6 +223,92 @@ def _arena_mapped(sizes: list[int], large: bool = True) -> int:
     return total
 
 
+def _stats_and_snapshot_include_the_arena() -> None:
+    sizes, offsets = _distinct_offsets()
+    pool = planned.PlannedPool()
+    _load(pool, sizes, offsets)
+    ptrs: list[int] = []
+    _run(2, ptrs)
+    mapped = pool.stats()["arena_mapped"]
+    # 656 MiB: whole 64 MiB handles, then 2 MiB handles for the 16 MiB tail.
+    _check(
+        mapped == _arena_mapped(sizes), f"mapped {mapped} for an arena of {sum(sizes)}"
+    )
+    segments = torch.cuda.memory._snapshot()["segments"]
+    _check(
+        torch.cuda.memory_reserved() == sum(s["total_size"] for s in segments),
+        "reserved != sum of snapshot segments",
+    )
+    base = ptrs[0] - offsets[0]
+    arena = [s for s in segments if base <= s["address"] < base + sum(sizes)]
+    _check(sum(s["total_size"] for s in arena) == mapped, "arena segments")
+    before = torch.cuda.memory_reserved()
+    released = pool.release_idle()
+    _check(released == mapped, f"released {released} of {mapped}")
+    _check(torch.cuda.memory_reserved() == before - mapped, "reserved after release")
+
+
+def _release_waits_for_unrecorded_streams() -> None:
+    """A planned tensor used on another stream without record_stream (as FSDP2
+    does with its reduce-scatter outputs) is free in the arena once deleted;
+    releasing its pages must still wait for that stream."""
+    # As in production: with expandable segments the wrapped allocator's own
+    # cache release doesn't wait for the whole device either.
+    torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+    # Load the kernels first: a kernel's first (lazy) load waits for the device.
+    torch.cuda._sleep(1)
+    torch.zeros(1, dtype=torch.uint8, device="cuda").fill_(1)
+    torch.cuda.synchronize()
+    pool = planned.PlannedPool()
+    user = torch.cuda.Stream()
+    _load(pool, [64 * MIB] * 2, [0, 0])
+    a = torch.empty(64 * MIB, dtype=torch.uint8, device="cuda").zero_()
+    a_ptr = a.data_ptr()
+    _check(pool.stats()["hits"] == 1, f"a not planned: {pool.stats()}")
+    user.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(user):
+        torch.cuda._sleep(500_000_000)
+        a.fill_(1)
+    del a  # no record_stream: the arena treats the range as free
+    _check(pool.release_idle() > 0, "nothing released")
+    b = torch.full((64 * MIB,), 2, dtype=torch.uint8, device="cuda")
+    _check(b.data_ptr() == a_ptr, "b not at a's offset")
+    torch.cuda.current_stream().wait_stream(user)
+    torch.cuda.synchronize()
+    _check(int(b.min()) == 2, "a late write from the other stream landed in b")
+
+
+def _load_chunk_plan(pool: planned.PlannedPool, n: int) -> list[torch.Tensor]:
+    """Loads a plan of n positions of one 512 MiB arena piece each and
+    allocates them (all planned)."""
+    _load(pool, [512 * MIB] * n, [k * 512 * MIB for k in range(n)])
+    tensors = [
+        torch.empty(512 * MIB, dtype=torch.uint8, device="cuda") for _ in range(n)
+    ]
+    _check(pool.stats()["hits"] == n, f"not all planned: {pool.stats()}")
+    return tensors
+
+
+def _disable_unmaps_pieces_as_they_drain() -> None:
+    """Turned off, the arena unmaps each piece once its last planned tensor is
+    freed, before the normal pool needs that memory, not when the last of all
+    of them goes."""
+    pool = planned.PlannedPool()
+    a, b, c = _load_chunk_plan(pool, 3)
+    del a
+    pool.disable()
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 1024 * MIB, f"after disable: {stats}")
+    _check(stats["orphan_mapped"] == 1024 * MIB, f"after disable: {stats}")
+    del b
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 512 * MIB, f"after freeing b: {stats}")
+    del c
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 0 and stats["arena_bytes"] == 0, f"{stats}")
+    _check(stats["orphan_mapped"] == 0, f"orphaned pages left: {stats}")
+
+
 def _turned_off_plan_stays_off_until_the_new_one_starts() -> None:
     """A plan loaded after a turn-off waits for the old plan's tensors; the old
     plan doesn't serve in the meantime."""
@@ -252,6 +339,32 @@ def _active_plan_keeps_its_min_size_until_the_switch() -> None:
     del held, small
 
 
+def _denied_piece_releases_the_cache_once_per_step() -> None:
+    """While the memory fraction denies an arena piece, the cache is released
+    once per step, not for every request that reaches the piece."""
+    total = torch.cuda.get_device_properties(0).total_memory
+    held = torch.empty(200 * MIB, dtype=torch.uint8, device="cuda")
+    torch.cuda.set_per_process_memory_fraction(250 * MIB / total)
+    pool = planned.PlannedPool()
+    _load(pool, [32 * MIB] * 2, [0, 32 * MIB])
+
+    def requests(n: int) -> int:
+        before = pool.stats()["release_calls"]
+        for _ in range(n):
+            torch.empty(32 * MIB, dtype=torch.uint8, device="cuda")
+        return pool.stats()["release_calls"] - before
+
+    requests(2)  # switch-on step: releases the cache to activate the plan
+    forwarding.ops().plan_boundary()
+    _check(requests(2) == 1, f"released per request: {pool.stats()}")
+    forwarding.ops().plan_boundary()
+    _check(requests(1) == 1, f"no release in the next step: {pool.stats()}")
+    _check(
+        pool.stats()["arena_mapped"] == 0, f"mapped past the fraction: {pool.stats()}"
+    )
+    del held
+
+
 def _invalid_plans_are_rejected() -> None:
     """The load op checks a plan before the arena takes it."""
     pool = planned.PlannedPool()
@@ -278,6 +391,22 @@ def _invalid_plans_are_rejected() -> None:
             continue
         raise AssertionError(f"{message}: an invalid plan was loaded")
     _check(pool.stats()["requests"] == 0, f"stats {pool.stats()}")
+
+
+def _drain_covers_the_whole_slot() -> None:
+    """A block whose slot is larger than its size maps into the next piece; once
+    it is freed after a turn-off, both pieces are unmapped."""
+    pool = planned.PlannedPool()
+    plan = _plan([500 * MIB, 512 * MIB], [0, 1024 * MIB], slots=[600 * MIB, 512 * MIB])
+    pool.load_plan(plan, 0.1)
+    a = torch.empty(500 * MIB, dtype=torch.uint8, device="cuda")
+    c = torch.empty(512 * MIB, dtype=torch.uint8, device="cuda")
+    _check(pool.stats()["hits"] == 2, f"not all planned: {pool.stats()}")
+    pool.disable()
+    del a
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 512 * MIB, f"after freeing a: {stats}")
+    del c
 
 
 def _side_stream_misses_a_default_stream_plan() -> None:
@@ -319,6 +448,36 @@ def _unplanned_storages_keep_the_standard_deleter() -> None:
     _check(torch._C._has_Standard_Deleter(t.untyped_storage()._cdata), "deleter")
 
 
+def _deferred_free_releases_a_turned_off_arena() -> None:
+    """A turned-off plan whose last tensor was freed with record_stream gives
+    its arena back once the other stream is done."""
+    pool = planned.PlannedPool()
+    side = torch.cuda.Stream()
+    _load(pool, [64 * MIB], [0])
+    a = torch.empty(64 * MIB, dtype=torch.uint8, device="cuda")
+    _check(pool.stats()["hits"] == 1, f"not planned: {pool.stats()}")
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        torch.cuda._sleep(1_000_000_000)
+    a.record_stream(side)
+    pool.disable()
+    del a
+    _check(pool.stats()["deferred_frees"] == 1, f"not deferred: {pool.stats()}")
+    side.synchronize()
+    pool.release_idle()
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 0 and stats["arena_bytes"] == 0, f"{stats}")
+
+
+def _record_stream_on_another_device_is_retired() -> None:
+    _retired_after_a_stream_of_device_1(torch.cuda.Stream(device=1))
+
+
+def _record_stream_on_another_devices_default_stream_is_retired() -> None:
+    # Its handle is null, like the default stream the arena allocates on.
+    _retired_after_a_stream_of_device_1(torch.cuda.default_stream(1))
+
+
 def _plan_serves_the_device_it_was_loaded_on() -> None:
     """A request on another device before the first planned one doesn't take
     the plan there."""
@@ -329,6 +488,114 @@ def _plan_serves_the_device_it_was_loaded_on() -> None:
     a = torch.empty(64 * MIB, dtype=torch.uint8, device="cuda:0")
     _check(pool.stats()["hits"] == 1, f"device 0 not served: {pool.stats()}")
     del a, other
+
+
+def _retired_after_a_stream_of_device_1(side: torch.cuda.Stream) -> None:
+    """A planned tensor recorded on a stream of another device is retired once
+    that stream is done: its event is recorded on the stream's own device."""
+    pool = planned.PlannedPool()
+    _load(pool, [64 * MIB], [0])
+    a = torch.empty(64 * MIB, dtype=torch.uint8, device="cuda:0")
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        torch.cuda._sleep(1_000_000_000)
+    a.record_stream(side)
+    pool.disable()
+    del a
+    _check(pool.stats()["deferred_frees"] == 1, f"not deferred: {pool.stats()}")
+    side.synchronize()
+    pool.release_idle()
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 0 and stats["arena_bytes"] == 0, f"{stats}")
+
+
+def _arena_freed_during_a_capture_is_released_after_it() -> None:
+    _released_after_a_capture_on(0)
+
+
+def _arena_freed_during_a_capture_on_another_device_is_released_after_it() -> None:
+    # A device sync on device 0 would invalidate device 1's global capture.
+    _released_after_a_capture_on(1)
+
+
+def _released_after_a_capture_on(device: int) -> None:
+    """A turned-off plan (on device 0) whose last tensor is freed while a CUDA
+    graph is captured can't unmap then; its arena is released by the first
+    request after the capture."""
+    pool = planned.PlannedPool()
+    a, b = _load_chunk_plan(pool, 2)
+    pool.disable()
+    del a
+    x = torch.ones(1024, device=f"cuda:{device}")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.device(device), torch.cuda.graph(graph):
+        x.add_(1)
+        del b
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 512 * MIB, f"unmapped in capture: {stats}")
+    after = torch.empty(512 * MIB, dtype=torch.uint8, device="cuda")
+    stats = pool.stats()
+    _check(stats["arena_mapped"] == 0 and stats["arena_bytes"] == 0, f"{stats}")
+    del after, graph
+
+
+def _peaks_outlive_the_arena() -> None:
+    """The combined peaks stay after a turned-off arena is released, until the
+    peak stats are reset."""
+    pool = planned.PlannedPool()
+    planned_tensors = _load_chunk_plan(pool, 2)
+    reserved = torch.cuda.max_memory_reserved()
+    allocated = torch.cuda.max_memory_allocated()
+    _check(reserved >= 1024 * MIB and allocated >= 1024 * MIB, "arena not counted")
+    pool.disable()
+    del planned_tensors
+    _check(pool.stats()["arena_bytes"] == 0, f"arena kept: {pool.stats()}")
+    _check(torch.cuda.max_memory_reserved() == reserved, "reserved peak dropped")
+    _check(torch.cuda.max_memory_allocated() == allocated, "allocated peak dropped")
+    torch.cuda.reset_peak_memory_stats()
+    _check(torch.cuda.max_memory_reserved() < 1024 * MIB, "peak not reset")
+
+
+def _memory_fraction_caps_the_arena() -> None:
+    """Under a per-process memory fraction the arena maps only what fits; a
+    piece that doesn't fit is out of memory like any other allocation."""
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(700 * MIB / total)
+    pool = planned.PlannedPool()
+    _load(pool, [512 * MIB] * 2, [0, 512 * MIB])
+    a = torch.empty(512 * MIB, dtype=torch.uint8, device="cuda")
+    try:
+        b = torch.empty(512 * MIB, dtype=torch.uint8, device="cuda")
+    except torch.OutOfMemoryError:
+        b = None
+    stats = pool.stats()
+    _check(b is None, f"allocated past the memory fraction: {stats}")
+    _check(stats["arena_mapped"] == 512 * MIB, f"arena past the fraction: {stats}")
+    # The denied piece gives back the cap it reserved: the wrapped allocator
+    # still has the 188 MiB the arena doesn't use.
+    c = torch.empty(150 * MIB, dtype=torch.uint8, device="cuda")
+    del a, c
+
+
+def _memory_fraction_follows_the_arena_back() -> None:
+    """With a per-process memory fraction, the wrapped allocator gets what the
+    arena doesn't use; once a turned-off arena drains, it gets that memory back
+    without flushing its cache."""
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(2560 * MIB / total)
+    pool = planned.PlannedPool()
+    planned_tensors = _load_chunk_plan(pool, 2)
+    held = torch.empty(1200 * MIB, dtype=torch.uint8, device="cuda")
+    pool.disable()
+    del planned_tensors
+    _check(pool.stats()["arena_bytes"] == 0, f"arena kept: {pool.stats()}")
+    retries = torch.cuda.memory_stats()["num_alloc_retries"]
+    more = torch.empty(1000 * MIB, dtype=torch.uint8, device="cuda")
+    _check(
+        torch.cuda.memory_stats()["num_alloc_retries"] == retries,
+        "the wrapped allocator flushed its cache for memory the arena gave back",
+    )
+    del held, more
 
 
 def _maps_with(reject: int) -> None:
@@ -381,6 +648,18 @@ class PlannedPoolTest(unittest.TestCase):
     def test_record_stream_defers_reuse(self) -> None:
         self.assertEqual(_in_fresh_process(_record_stream_defers_reuse), "")
 
+    def test_stats_and_snapshot_include_the_arena(self) -> None:
+        self.assertEqual(_in_fresh_process(_stats_and_snapshot_include_the_arena), "")
+
+    def test_release_waits_for_unrecorded_streams(self) -> None:
+        self.assertEqual(_in_fresh_process(_release_waits_for_unrecorded_streams), "")
+
+    def test_disable_unmaps_pieces_as_they_drain(self) -> None:
+        self.assertEqual(_in_fresh_process(_disable_unmaps_pieces_as_they_drain), "")
+
+    def test_memory_fraction_follows_the_arena_back(self) -> None:
+        self.assertEqual(_in_fresh_process(_memory_fraction_follows_the_arena_back), "")
+
     def test_turned_off_plan_stays_off_until_the_new_one_starts(self) -> None:
         self.assertEqual(
             _in_fresh_process(_turned_off_plan_stays_off_until_the_new_one_starts),
@@ -392,8 +671,16 @@ class PlannedPoolTest(unittest.TestCase):
             _in_fresh_process(_active_plan_keeps_its_min_size_until_the_switch), ""
         )
 
+    def test_denied_piece_releases_the_cache_once_per_step(self) -> None:
+        self.assertEqual(
+            _in_fresh_process(_denied_piece_releases_the_cache_once_per_step), ""
+        )
+
     def test_invalid_plans_are_rejected(self) -> None:
         self.assertEqual(_in_fresh_process(_invalid_plans_are_rejected), "")
+
+    def test_drain_covers_the_whole_slot(self) -> None:
+        self.assertEqual(_in_fresh_process(_drain_covers_the_whole_slot), "")
 
     def test_side_stream_misses_a_default_stream_plan(self) -> None:
         self.assertEqual(
@@ -411,11 +698,50 @@ class PlannedPoolTest(unittest.TestCase):
             _in_fresh_process(_unplanned_storages_keep_the_standard_deleter), ""
         )
 
+    def test_deferred_free_releases_a_turned_off_arena(self) -> None:
+        self.assertEqual(
+            _in_fresh_process(_deferred_free_releases_a_turned_off_arena), ""
+        )
+
     @unittest.skipIf(torch.cuda.device_count() < 2, "needs two GPUs")
     def test_plan_serves_the_device_it_was_loaded_on(self) -> None:
         self.assertEqual(
             _in_fresh_process(_plan_serves_the_device_it_was_loaded_on), ""
         )
+
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs two GPUs")
+    def test_record_stream_on_another_device_is_retired(self) -> None:
+        self.assertEqual(
+            _in_fresh_process(_record_stream_on_another_device_is_retired), ""
+        )
+        self.assertEqual(
+            _in_fresh_process(
+                _record_stream_on_another_devices_default_stream_is_retired
+            ),
+            "",
+        )
+
+    def test_arena_freed_during_a_capture_is_released_after_it(self) -> None:
+        self.assertEqual(
+            _in_fresh_process(_arena_freed_during_a_capture_is_released_after_it), ""
+        )
+
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs two GPUs")
+    def test_arena_freed_during_a_capture_on_another_device_is_released_after_it(
+        self,
+    ) -> None:
+        self.assertEqual(
+            _in_fresh_process(
+                _arena_freed_during_a_capture_on_another_device_is_released_after_it
+            ),
+            "",
+        )
+
+    def test_peaks_outlive_the_arena(self) -> None:
+        self.assertEqual(_in_fresh_process(_peaks_outlive_the_arena), "")
+
+    def test_memory_fraction_caps_the_arena(self) -> None:
+        self.assertEqual(_in_fresh_process(_memory_fraction_caps_the_arena), "")
 
     def test_maps_64_mib_handles(self) -> None:
         self.assertEqual(_in_fresh_process(_maps_64_mib_handles), "")
