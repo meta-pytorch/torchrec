@@ -28,7 +28,7 @@ from torchrec.distributed.embeddingbag import EmbeddingBagCollectionSharder
 from torchrec.distributed.fp_embeddingbag import (
     FeatureProcessedEmbeddingBagCollectionSharder,
 )
-from torchrec.distributed.planner.constants import BATCH_SIZE
+from torchrec.distributed.planner.constants import BATCH_SIZE, HBM_CAP
 from torchrec.distributed.planner.enumerators import EmbeddingEnumerator
 from torchrec.distributed.planner.estimator.types import (
     HardwarePerfConfig,
@@ -298,6 +298,108 @@ class TestNoPlanDiagnostic(unittest.TestCase):
         self.assertEqual(
             context.exception.error_type, PlannerErrorType.INSUFFICIENT_STORAGE
         )
+
+
+class TestDefaultTopology(unittest.TestCase):
+    """Without a topology, the planner uses the memory of the CUDA device as
+    the HBM capacity instead of the 32 GB HBM_CAP default."""
+
+    @patch("torch.cuda.get_device_properties")
+    @patch("torch.cuda.is_available", return_value=True)
+    @patch("torchrec.distributed.planner.planners.get_device_type", return_value="cuda")
+    @patch("torch.distributed.get_world_size", return_value=2)
+    def test_hbm_cap_from_cuda_device(
+        self,
+        _get_world_size: MagicMock,
+        _get_device_type: MagicMock,
+        _is_available: MagicMock,
+        get_device_properties: MagicMock,
+    ) -> None:
+        get_device_properties.return_value = MagicMock(total_memory=141 << 30)
+        planner = EmbeddingShardingPlanner()
+        self.assertEqual(
+            [device.storage.hbm for device in planner._topology.devices],
+            [141 << 30, 141 << 30],
+        )
+
+    @patch("torchrec.distributed.planner.planners.get_device_type", return_value="cuda")
+    @patch("torch.distributed.get_world_size", return_value=2)
+    @patch("torch.cuda.is_available", return_value=True)
+    @patch("torch.cuda.get_device_properties")
+    def test_collective_capacity(
+        self,
+        props: MagicMock,
+        available: MagicMock,
+        _world: MagicMock,
+        device_type: MagicMock,
+    ) -> None:
+        props.return_value = MagicMock(total_memory=80 << 30)
+        pg = MagicMock(spec=torch.distributed.ProcessGroup)
+        pg.rank.return_value = 0
+        pg.size.return_value = 2
+
+        def peer_limit(
+            tensor: torch.Tensor, op: object, group: object, group_dst: int
+        ) -> None:
+            self.assertEqual(group_dst, 0)
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            self.assertIs(group, pg)
+            tensor.clamp_max_(24 << 30)
+
+        def check(planner: EmbeddingShardingPlanner, expected: int) -> None:
+            def record(*args: object) -> None:
+                self.assertEqual(
+                    [d.storage.hbm for d in planner._topology.devices], [expected] * 2
+                )
+
+            with patch.object(planner, "plan", side_effect=record) as plan:
+                planner.collective_plan(nn.Identity(), [], pg)
+                plan.assert_called_once()
+
+        with (
+            patch("torch.distributed.reduce", side_effect=peer_limit) as reduce,
+            patch("torch.distributed.broadcast_object_list"),
+            patch.object(pg, "_device_types", [torch.device("cpu")]),
+        ):
+            planner = EmbeddingShardingPlanner()
+            reduce.assert_not_called()
+            check(planner, 24 << 30)
+            self.assertEqual(
+                [d.storage.hbm for d in planner._topology.devices], [80 << 30] * 2
+            )
+            # A CUDA dry run may have only the fallback budget on rank 0.
+            # A smaller peer should still constrain the collective plan.
+            available.return_value = False
+            fallback = EmbeddingShardingPlanner()
+            check(fallback, 24 << 30)
+            self.assertEqual(
+                [d.storage.hbm for d in fallback._topology.devices], [HBM_CAP] * 2
+            )
+            device_type.return_value = "cpu"
+            check(EmbeddingShardingPlanner(), 0)
+            override = Topology(world_size=2, compute_device="cuda", hbm_cap=48 << 30)
+            check(EmbeddingShardingPlanner(topology=override), 48 << 30)
+            with patch.object(planner, "plan", side_effect=RuntimeError("plan failed")):
+                with self.assertRaisesRegex(RuntimeError, "plan failed"):
+                    planner.collective_plan(nn.Identity(), [], pg)
+            self.assertEqual(
+                [d.storage.hbm for d in planner._topology.devices], [80 << 30] * 2
+            )
+            pg.rank.return_value = 1
+            reduce.reset_mock()
+            with (
+                patch.object(planner, "plan") as plan,
+                patch.object(torch.Tensor, "item") as read_capacity,
+            ):
+                planner.collective_plan(nn.Identity(), [], pg)
+                plan.assert_not_called()
+                reduce.assert_called_once()
+                read_capacity.assert_not_called()
+            pg.rank.return_value = 0
+            pg.size.return_value = 1
+            reduce.reset_mock()
+            check(planner, 80 << 30)
+            reduce.assert_not_called()
 
 
 class TestEmbeddingShardingPlannerWithConstraints(unittest.TestCase):

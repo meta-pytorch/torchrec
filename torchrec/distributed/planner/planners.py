@@ -13,13 +13,14 @@ import time
 from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import reduce, wraps
 from time import perf_counter
-from typing import Callable, cast, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Callable, cast, Dict, Iterator, List, Optional, Tuple, TypeVar, Union
 
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.distributed.distributed_c10d import _get_object_coll_device
 from torchrec.distributed.collective_utils import invoke_on_rank_and_broadcast_result
 from torchrec.distributed.comm import get_local_size, get_topology_domain_multiple
 from torchrec.distributed.embedding_types import (
@@ -31,7 +32,7 @@ from torchrec.distributed.logging_handlers import (
     OptimizationTechnique,
     TorchrecComponent,
 )
-from torchrec.distributed.planner.constants import BATCH_SIZE, MAX_SIZE
+from torchrec.distributed.planner.constants import BATCH_SIZE, HBM_CAP, MAX_SIZE
 from torchrec.distributed.planner.enumerators import EmbeddingEnumerator
 from torchrec.distributed.planner.partitioners import GreedyPerfPartitioner
 from torchrec.distributed.planner.perf_models import NoopPerfModel
@@ -85,7 +86,7 @@ from torchrec.distributed.types import (
     ShardingType,
     ShardMetadata,
 )
-from torchrec.distributed.utils import get_device_type, none_throws
+from torchrec.distributed.utils import get_device_hbm_cap, get_device_type, none_throws
 
 try:
     # This is a safety measure against torch package issues for when
@@ -593,6 +594,65 @@ def _add_back_key_value_l1(
                 )
 
 
+class _DefaultTopology(Topology):
+    """A homogeneous topology inferred from this rank's selected device."""
+
+    def __init__(self, device: torch.device, world_size: int) -> None:
+        super().__init__(
+            local_world_size=get_local_size(world_size),
+            world_size=world_size,
+            compute_device=device.type,
+            hbm_cap=get_device_hbm_cap(device),
+            pod_size=get_topology_domain_multiple(),
+        )
+
+
+_CollectivePlan = TypeVar("_CollectivePlan", bound=Callable[..., ShardingPlan])
+
+
+def _with_collective_hbm(plan: _CollectivePlan) -> _CollectivePlan:
+    """Limit a default CUDA topology to the smallest device while rank 0 plans."""
+
+    @wraps(plan)
+    def wrapped(
+        self: "EmbeddingPlannerBase",
+        module: nn.Module,
+        sharders: Optional[List[ModuleSharder[nn.Module]]] = None,
+        pg: Optional[dist.ProcessGroup] = None,
+    ) -> ShardingPlan:
+        group = dist.group.WORLD if pg is None else pg
+        if group is None or group.size() == 1:
+            return plan(self, module, sharders, pg)
+
+        # All ranks must participate even when only the leader has an
+        # explicit topology. Use the same fallback as an offline CUDA plan.
+        topology = self._topology
+        inferred = (
+            isinstance(topology, _DefaultTopology) and topology.compute_device == "cuda"
+        )
+        local_cap = topology.devices[0].storage.hbm if inferred else HBM_CAP
+        capacity = torch.tensor(
+            local_cap, dtype=torch.int64, device=_get_object_coll_device(group)
+        )
+        dist.reduce(capacity, op=dist.ReduceOp.MIN, group=group, group_dst=0)
+
+        # Peers only receive the plan. They need neither a device-to-host
+        # read of the capacity nor changes to their own topology.
+        if group.rank() != 0 or not inferred:
+            return plan(self, module, sharders, pg)
+
+        shared_cap = int(capacity.item())
+        try:
+            for device in topology.devices:
+                device.storage.hbm = shared_cap
+            return plan(self, module, sharders, pg)
+        finally:
+            for device in topology.devices:
+                device.storage.hbm = local_cap
+
+    return cast(_CollectivePlan, wrapped)
+
+
 class EmbeddingPlannerBase(ShardingPlanner):
     """
     Base class for embedding sharding planners that provides common initialization
@@ -600,6 +660,9 @@ class EmbeddingPlannerBase(ShardingPlanner):
 
     Args:
         topology (Optional[Topology]): the topology of the current process group.
+            By default CUDA planning uses local device memory, or the group
+            minimum during collective planning. An explicit topology on the
+            planning rank takes precedence.
         batch_size (Optional[int]): the batch size of the model.
         enumerator (Optional[Enumerator]): the enumerator to use
         storage_reservation (Optional[StorageReservation]): the storage reservation to use
@@ -629,12 +692,8 @@ class EmbeddingPlannerBase(ShardingPlanner):
         heuristical_storage_reservation_percentage: float = 0.15,
     ) -> None:
         if topology is None:
-            compute_device = get_device_type()
-            topology = Topology(
-                local_world_size=get_local_size(),
-                world_size=dist.get_world_size(),
-                compute_device=compute_device,
-                pod_size=get_topology_domain_multiple(),
+            topology = _DefaultTopology(
+                torch.device(get_device_type()), dist.get_world_size()
             )
         self._topology: Topology = topology
         self._batch_size: int = batch_size if batch_size else BATCH_SIZE
@@ -672,6 +731,7 @@ class EmbeddingPlannerBase(ShardingPlanner):
         self._key_value_l1_booking: KeyValueL1Booking = KeyValueL1Booking.PER_SHARD
 
     @EventLoggingHandler.event_logger(TorchrecComponent.PLANNER)
+    @_with_collective_hbm
     def collective_plan(
         self,
         module: nn.Module,
@@ -777,6 +837,9 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
 
     Args:
         topology (Optional[Topology]): the topology of the current process group.
+            By default CUDA planning uses local device memory, or the group
+            minimum during collective planning. An explicit topology on the
+            planning rank takes precedence.
         batch_size (Optional[int]): the batch size of the model.
         enumerator (Optional[Enumerator]): the enumerator to use
         storage_reservation (Optional[StorageReservation]): the storage reservation to use
@@ -892,6 +955,7 @@ class EmbeddingShardingPlanner(EmbeddingPlannerBase):
         return self._key_value_l1_per_rank
 
     @EventLoggingHandler.event_logger(TorchrecComponent.PLANNER)
+    @_with_collective_hbm
     def collective_plan(
         self,
         module: nn.Module,

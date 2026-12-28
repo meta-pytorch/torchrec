@@ -13,10 +13,11 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed._composable.contract import contract
-from torchrec.distributed.comm import get_local_size, get_topology_domain_multiple
+from torchrec.distributed.comm import get_local_size
 from torchrec.distributed.global_settings import get_propogate_device
 from torchrec.distributed.model_parallel import get_default_sharders
-from torchrec.distributed.planner import EmbeddingShardingPlanner, Topology
+from torchrec.distributed.planner import EmbeddingShardingPlanner
+from torchrec.distributed.planner.planners import _DefaultTopology
 from torchrec.distributed.sharding_plan import (
     get_module_to_default_sharders,
     ParameterShardingGenerator,
@@ -260,12 +261,7 @@ def _shard_modules(  # noqa: C901
         ), "Currently hybrid sharding only support use manual sharding plan"
         if planner is None:
             planner = EmbeddingShardingPlanner(
-                topology=Topology(
-                    local_world_size=get_local_size(env.world_size),
-                    world_size=env.world_size,
-                    compute_device=device.type,
-                    pod_size=get_topology_domain_multiple(),
-                )
+                topology=_DefaultTopology(device, env.world_size)
             )
         pg = env.process_group
         if pg is not None:
