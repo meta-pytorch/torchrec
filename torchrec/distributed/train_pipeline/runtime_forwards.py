@@ -46,6 +46,21 @@ except ImportError:
         return torch.tensor(data, device=device, dtype=dtype)
 
 
+# Same torch package safety measure as `_check_int_overflow` above.
+try:
+    from torchrec.distributed.dist_data import _get_kjt_input_split_tensors
+except ImportError:
+    torch._C._log_api_usage_once(
+        "torchrec.distributed.train_pipeline.import_failure._get_kjt_input_split_tensors"
+    )
+
+    def _get_kjt_input_split_tensors(  # type: ignore[misc]
+        input: object,
+        splits: List[int],
+    ) -> Optional[List[torch.Tensor]]:
+        return None
+
+
 from torchrec.distributed.embedding_sharding import KJTSplitsAllToAllMeta
 from torchrec.distributed.model_parallel import ShardedModule
 
@@ -530,11 +545,16 @@ class KJTAllToAllForward:
             local_keys = input.keys()[
                 self._splits_cumsum[rank] : self._splits_cumsum[rank + 1]
             ]
-            input_splits = input.dist_splits(self._splits)
             device = input.values().device
-            splits_tensors = [
-                _list_to_device(splits, device) for splits in input_splits
-            ]
+            input_split_tensors = _get_kjt_input_split_tensors(input, self._splits)
+            input_splits = (
+                input.dist_splits(self._splits) if input_split_tensors is None else []
+            )
+            splits_tensors = (
+                [_list_to_device(splits, device) for splits in input_splits]
+                if input_split_tensors is None
+                else list(input_split_tensors)
+            )
             if not input.variable_stride_per_key():
                 input_stride = input.stride()
                 splits_tensors.append(
@@ -564,7 +584,7 @@ class KJTAllToAllForward:
                     local_keys=local_keys,
                 )
 
-            return KJTSplitsAllToAllMeta(
+            meta = KJTSplitsAllToAllMeta(
                 pg=self._pg,
                 _input=input,
                 splits=self._splits,
@@ -576,3 +596,9 @@ class KJTAllToAllForward:
                 device=device,
                 stagger=self._stagger,
             )
+            # Set only on the device path: a torch package from before this field
+            # resolves the fallback above, so it never takes that path, and its
+            # `KJTSplitsAllToAllMeta` would reject the field as a keyword.
+            if input_split_tensors is not None:
+                meta.input_splits_are_tensors = True
+            return meta
