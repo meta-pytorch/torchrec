@@ -56,6 +56,15 @@ except ImportError:
         return False
 
 
+# Same for packages that predate `_prefetch_kjt_length_per_key`, which is opt-in.
+try:
+    from torchrec.distributed.dist_data import _prefetch_kjt_length_per_key
+except ImportError:
+
+    def _prefetch_kjt_length_per_key(*args: object, **kwargs: object) -> None:  # type: ignore[misc]
+        return None
+
+
 from torchrec.distributed.embedding_dim_bucketer import (
     EmbDimBucketer,
     EmbDimBucketerPolicy,
@@ -1161,6 +1170,8 @@ class FusedKJTListSplitsAwaitable(Awaitable[List[KJTListAwaitable]]):
                         stride_per_rank=stride_per_rank,
                     )
                 )
+        # After every AlltoAll above is issued, so that none waits behind a recat.
+        _prefetch_kjt_length_per_key(tensors_awaitables)
         output = []
         awaitables_per_output = _split(tensors_awaitables, self._output_lengths)
         for awaitables, ctx in zip(awaitables_per_output, self._contexts):
