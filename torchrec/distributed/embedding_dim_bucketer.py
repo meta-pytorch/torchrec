@@ -81,7 +81,7 @@ class EmbDimBucketer:
                 embedding_tables
             )
         else:
-            AssertionError(f"Invalid bucketization config {cfg}")
+            raise AssertionError(f"Invalid bucketization config {cfg}")
 
     def bucket_count(self) -> int:
         return self.num_buckets
