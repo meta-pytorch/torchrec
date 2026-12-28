@@ -136,6 +136,13 @@ class MultiProcessContext:
         return self
 
     def __exit__(self, exc_type, exc_instance, traceback) -> None:
+        if exc_type is not None:
+            # Teardown below can hang when peers are stuck in a collective, which
+            # would hide this rank's error, so log it first.
+            logging.error(
+                f"Rank {self.rank} raised before process-group teardown",
+                exc_info=(exc_type, exc_instance, traceback),
+            )
         # Access via `_comm.X`, not `from comm import X`: a `from`-import snapshots
         # the value at import time, so a re-entered context would see the stale handle.
         if _comm._INTRA_PG is not None:
@@ -186,6 +193,10 @@ class MultiProcessTestBase(unittest.TestCase):
         os.environ["NCCL_NET"] = "Socket"
         os.environ["NCCL_SOCKET_IFNAME"] = "lo"
         os.environ["NCCL_DEBUG"] = "WARN"
+        # Some GPU pairs on a host have no peer-to-peer path, and the host NCCL
+        # config may disable shared memory, leaving those pairs with no transport.
+        # Shared memory is then used only for those pairs.
+        os.environ["NCCL_SHM_DISABLE"] = "0"
 
         torch.use_deterministic_algorithms(True)
         if torch.cuda.is_available():
@@ -198,6 +209,7 @@ class MultiProcessTestBase(unittest.TestCase):
         del os.environ["GLOO_DEVICE_TRANSPORT"]
         del os.environ["NCCL_NET"]
         del os.environ["NCCL_SOCKET_IFNAME"]
+        del os.environ["NCCL_SHM_DISABLE"]
         if torch.cuda.is_available():
             os.unsetenv("CUBLAS_WORKSPACE_CONFIG")
         super().tearDown()
@@ -296,6 +308,7 @@ def run_multi_process_func(
     os.environ["GLOO_DEVICE_TRANSPORT"] = "TCP"
     os.environ["NCCL_NET"] = "Socket"
     os.environ["NCCL_SOCKET_IFNAME"] = "lo"
+    os.environ["NCCL_SHM_DISABLE"] = "0"
 
     torch.use_deterministic_algorithms(use_deterministic_algorithms)
     if torch.cuda.is_available():
