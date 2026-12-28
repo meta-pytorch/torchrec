@@ -10,7 +10,7 @@ import itertools
 import logging
 import os
 from functools import lru_cache
-from typing import Callable, cast, Dict, List, Optional, Tuple
+from typing import Callable, cast, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -54,8 +54,8 @@ from torchrec.distributed.types import (
     rank_device,
 )
 from torchrec.fx.utils import fx_marker
-from torchrec.pt2.checks import is_torchdynamo_compiling
-from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
+from torchrec.pt2.checks import is_pt2_compiling, is_torchdynamo_compiling
+from torchrec.sparse.jagged_tensor import _pin_and_move, JaggedTensor, KeyedJaggedTensor
 from torchrec.streamable import Multistreamable
 
 # _safe_tolist and _cuda_to_cpu_safe were added in D101235037 / D101269943.
@@ -166,6 +166,37 @@ _DTYPE_MAX: Dict[torch.dtype, int] = {
 
 _TORCHREC_OVERFLOW_DEBUG: bool = os.environ.get("TORCHREC_OVERFLOW_DEBUG", "0") == "1"
 
+PINNED_LIST_COPY_ENV: str = "TORCHREC_PINNED_LIST_COPY"
+
+
+def _pinned_list_copy_enabled() -> bool:
+    """TORCHREC_PINNED_LIST_COPY=1: see `_list_to_device`. Default off."""
+    return os.environ.get(PINNED_LIST_COPY_ENV, "0") == "1"
+
+
+def _list_to_device(
+    data: Sequence[int],
+    device: Optional[torch.device],
+    dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """
+    Returns `torch.tensor(data, device=device, dtype=dtype)`.
+
+    With TORCHREC_PINNED_LIST_COPY=1 and a CUDA device, `data` is staged in pinned
+    memory and copied without blocking the host; a copy from pageable memory makes
+    the host wait until the work queued on the current stream drains. The copy is
+    still issued on the current stream, so work on that stream, or on a stream
+    that waits on it like the all-to-all, sees the data.
+    """
+    if (
+        device is None
+        or device.type != "cuda"
+        or is_pt2_compiling()
+        or not _pinned_list_copy_enabled()
+    ):
+        return torch.tensor(data, device=device, dtype=dtype)
+    return _pin_and_move(torch.tensor(data, device="cpu", dtype=dtype), device)
+
 
 def _safe_tolist_2d(tensor: torch.Tensor) -> List[List[int]]:
     """2D analog of _safe_tolist. Avoids the device-wide sync from .tolist().
@@ -257,7 +288,7 @@ def _get_recat_data(
         i + j * local_split for i in range(local_split) for j in feature_order
     )
     try:
-        recat_tensor = torch.tensor(recat, device=device, dtype=torch.int32)
+        recat_tensor = _list_to_device(recat, device, torch.int32)
     except RuntimeError as e:
         recat_sample = recat if len(recat) <= 16 else recat[:8] + recat[-8:]
         logger.error(
@@ -367,15 +398,11 @@ def _apply_variable_batch_per_rank_if_needed(
     )
 
     try:
-        input_offset_tensor = torch.tensor(
-            input_offset,
-            device=recat_tensor.device,
-            dtype=torch.int32,
+        input_offset_tensor = _list_to_device(
+            input_offset, recat_tensor.device, torch.int32
         )
-        output_offset_tensor = torch.tensor(
-            output_offset,
-            device=recat_tensor.device,
-            dtype=torch.int32,
+        output_offset_tensor = _list_to_device(
+            output_offset, recat_tensor.device, torch.int32
         )
     except RuntimeError as e:
         logger.error(
@@ -429,10 +456,10 @@ def _apply_variable_batch_per_rank_tensor_if_needed(
         local_split=local_split,
         num_splits=num_splits,
     )
-    batch_size_per_feature = torch.tensor(
+    batch_size_per_feature = _list_to_device(
         batch_size_per_rank,
-        device=recat_tensor.device,
-        dtype=torch.int32,
+        recat_tensor.device,
+        torch.int32,
     ).repeat_interleave(
         local_split,
         output_size=num_splits * local_split,
@@ -657,10 +684,8 @@ class SplitsAllToAllAwaitable(Awaitable[List[List[int]]]):
                     f"(max={torch.iinfo(dtype).max}). "
                     f"Splits tensors should be int32 or int64."
                 )
-            tag_tensor = torch.tensor(
-                [collective_tag] * self.num_workers,
-                device=input_tensors[0].device,
-                dtype=dtype,
+            tag_tensor = _list_to_device(
+                [collective_tag] * self.num_workers, input_tensors[0].device, dtype
             )
             input_tensors = input_tensors + [tag_tensor]
             self._tag_appended = True
@@ -1185,11 +1210,11 @@ class KJTAllToAllSplitsAwaitable(Awaitable[KJTAllToAllTensorsAwaitable]):
             return
 
         input_tensors = [
-            torch.tensor(splits, device=device) for splits in self._input_splits
+            _list_to_device(splits, device) for splits in self._input_splits
         ]
         if not self._input.variable_stride_per_key():
             input_tensors.append(
-                torch.tensor([input.stride()] * self._workers, device=device)
+                _list_to_device([input.stride()] * self._workers, device)
             )
 
         # Log all input split tensors being sent into the AllToAll.
