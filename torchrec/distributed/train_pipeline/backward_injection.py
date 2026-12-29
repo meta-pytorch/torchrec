@@ -66,16 +66,13 @@ Example usage:
     )
 """
 
-import itertools
 import logging
-import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum, unique
 from typing import (
     Any,
     Callable,
-    cast,
     Iterator,
     Optional,
     Protocol,
@@ -90,6 +87,7 @@ from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 from torchrec.distributed.comm_ops import Request
 from torchrec.distributed.embedding import EmbeddingCollectionAwaitable
 from torchrec.distributed.embeddingbag import EmbeddingBagCollectionAwaitable
+from torchrec.distributed.train_pipeline.injection_utils import InjectionRegistry
 from torchrec.distributed.types import NoWait, ShardingType
 from torchrec.sparse.jagged_tensor import JaggedTensor, KeyedJaggedTensor
 
@@ -434,25 +432,9 @@ def _select_param_index(
     return chosen_idx, requested_idx
 
 
-class _MarkerOwner(Protocol):
-    """Structural type for the marker state attached to a marker's owning module."""
-
-    # Stable for the module's lifetime, so a compiled graph that baked it in
-    # still resolves after detach/attach. Never reused, unlike ``id()``.
-    _backward_marker_key: int
-    # handle id -> callback, in registration order. ``RemovableHandle`` ids are
-    # never reused and its ``remove()`` is idempotent, so a stale or repeated
-    # ``remove()`` can only drop that handle's own callback.
-    _backward_marker_callbacks: "OrderedDict[int, Callable[[torch.Tensor], None]]"
-
-
-# Weak so an un-removed registration cannot pin the pipeline: the callbacks live
-# on the owner, and owner -> callback -> pipeline -> model -> owner is a plain
-# collectible cycle, as with ``PARAM_GRAD``'s parameter hooks.
-_MARKER_OWNERS: "weakref.WeakValueDictionary[int, nn.Module]" = (
-    weakref.WeakValueDictionary()
+_BACKWARD_MARKERS: InjectionRegistry[Callable[[torch.Tensor], None]] = (
+    InjectionRegistry("_backward_marker_callbacks")
 )
-_next_marker_key: Iterator[int] = itertools.count()
 
 
 @torch.library.custom_op("torchrec_sdd::marker", mutates_args=())
@@ -468,10 +450,7 @@ def _marker_fake(x: torch.Tensor, key: int) -> torch.Tensor:
 
 @torch.library.custom_op("torchrec_sdd::marker_trigger", mutates_args=())
 def _marker_trigger(grad: torch.Tensor, key: int) -> None:
-    owner = _MARKER_OWNERS.get(key)
-    if owner is None:
-        return
-    for callback in list(cast(_MarkerOwner, owner)._backward_marker_callbacks.values()):
+    for callback in _BACKWARD_MARKERS.callbacks(key):
         callback(grad)
 
 
@@ -543,23 +522,22 @@ def _register_forward_marker_hook(
         site.fqn,
     )
 
-    if "_backward_marker_key" not in owner.__dict__:
-        _install_marker(owner, f"{site.fqn}.{owner_fqn}")
-    callbacks = cast(_MarkerOwner, owner)._backward_marker_callbacks
-    handle = torch.utils.hooks.RemovableHandle(callbacks)
-    callbacks[handle.id] = hook_fn
-    return handle
+    return _BACKWARD_MARKERS.register(
+        owner,
+        hook_fn,
+        lambda key, callbacks: _install_marker(
+            owner, f"{site.fqn}.{owner_fqn}", key, callbacks
+        ),
+    )
 
 
-def _install_marker(owner: nn.Module, owner_name: str) -> None:
-    """Give ``owner`` a marker key, an empty callback table and the forward
-    pre-hook that splices the marker into its input. Runs once per module."""
-    key = next(_next_marker_key)
-    callbacks: "OrderedDict[int, Callable[[torch.Tensor], None]]" = OrderedDict()
-    marker_owner = cast(_MarkerOwner, owner)
-    marker_owner._backward_marker_key = key
-    marker_owner._backward_marker_callbacks = callbacks
-    _MARKER_OWNERS[key] = owner
+def _install_marker(
+    owner: nn.Module,
+    owner_name: str,
+    key: int,
+    callbacks: OrderedDict[int, Callable[[torch.Tensor], None]],
+) -> None:
+    """Splice one backward marker into the owning module's forward input."""
 
     # This file lives under ``torchrec/distributed``, which Dynamo skips
     # (``FBCODE_SKIP_TORCHREC_DIRS``). Without this the hook is a skipped
