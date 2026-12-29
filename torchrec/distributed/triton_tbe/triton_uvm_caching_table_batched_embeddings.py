@@ -1213,6 +1213,10 @@ class TritonUVMCachingTableBatchedEmbeddingBags(TritonUVMTableBatchedEmbeddingBa
             raise ValueError("uvm_cache_populate_block_limit must be non-negative")
         if uvm_cache_materialize_block_limit < 0:
             raise ValueError("uvm_cache_materialize_block_limit must be non-negative")
+        if kwargs.get("table_alignment_bytes", 0):
+            raise ValueError(
+                "Triton UVM caching does not support table_alignment_bytes"
+            )
         super().__init__(*args, **kwargs)
 
         if isinstance(cache_algorithm, str):

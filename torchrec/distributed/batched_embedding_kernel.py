@@ -4953,6 +4953,7 @@ class TritonBatchedFusedEmbeddingBag(
         cute_kernels: bool = fused_params.get("cute_kernels", False)
         forward_block_limit: int = fused_params.get("forward_block_limit", 0)
         vbe_forward_block_limit: int = fused_params.get("vbe_forward_block_limit", 0)
+        table_alignment_bytes: int = fused_params.get("table_alignment_bytes", 0)
         cache_load_factor: Optional[float] = fused_params.get("cache_load_factor")
         cache_sets_configured = "cache_sets" in fused_params
         cache_sets: int = fused_params.get("cache_sets", 0)
@@ -5005,6 +5006,13 @@ class TritonBatchedFusedEmbeddingBag(
                 else TritonTableBatchedEmbeddingBags
             )
             triton_tbe_kwargs = {}
+        if table_alignment_bytes and uses_uvm and not cached_uvm:
+            triton_tbe_kwargs["table_alignment_bytes"] = table_alignment_bytes
+            # _param_per_table views the local shards of a table as one slice.
+            names = [table.name for table in config.embedding_tables]
+            triton_tbe_kwargs["aligned_tables"] = [
+                t == 0 or name != names[t - 1] for t, name in enumerate(names)
+            ]
         if cute_kernels:
             # CuTe DSL kernels (Blackwell): HBM weights only.
             if uses_uvm:

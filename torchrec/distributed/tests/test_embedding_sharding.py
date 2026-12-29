@@ -222,6 +222,7 @@ class TestGroupTablesPerRank(unittest.TestCase):
         fused_params = {
             "learning_rate": 0.1,
             "forward_block_limit": 48,
+            "table_alignment_bytes": 128,
             "uvm_cache_materialize_block_limit": 96,
             "vbe_forward_block_limit": 24,
         }

@@ -246,6 +246,53 @@ def lengths_to_offsets(lengths: List[int], keep_last: bool = False) -> List[int]
     return offsets
 
 
+def _table_strides(
+    embedding_specs: Sequence[Tuple[int, int]],
+    weights_precision: torch.dtype,
+    table_alignment_bytes: int,
+    aligned_tables: Optional[Sequence[bool]],
+) -> List[int]:
+    """Distance between consecutive table starts in the flat weight buffer."""
+    element_size = torch.empty((), dtype=weights_precision).element_size()
+    if table_alignment_bytes < 0 or table_alignment_bytes % element_size:
+        raise ValueError(
+            "table_alignment_bytes must be a non-negative multiple of the "
+            f"weight element size {element_size}, got {table_alignment_bytes}"
+        )
+    if aligned_tables is None:
+        aligned_tables = [True] * len(embedding_specs)
+    if len(aligned_tables) != len(embedding_specs):
+        raise ValueError(
+            f"aligned_tables has {len(aligned_tables)} entries for "
+            f"{len(embedding_specs)} tables"
+        )
+    alignment = max(1, table_alignment_bytes // element_size)
+    strides = []
+    start = 0
+    for t, (rows, dim) in enumerate(embedding_specs):
+        end = start + rows * dim
+        if t + 1 == len(embedding_specs) or aligned_tables[t + 1]:
+            end = triton.cdiv(end, alignment) * alignment
+        strides.append(end - start)
+        start = end
+    return strides
+
+
+def _zero_table_padding(
+    weight: torch.Tensor,
+    table_offsets: Sequence[int],
+    table_strides: Sequence[int],
+    embedding_specs: Sequence[Tuple[int, int]],
+) -> None:
+    """Padding is never read; zero it so whole-buffer reductions stay finite."""
+    with torch.no_grad():
+        for start, stride, (rows, dim) in zip(
+            table_offsets, table_strides, embedding_specs
+        ):
+            if stride > rows * dim:
+                weight[start + rows * dim : start + stride].zero_()
+
+
 def _feature_weight_chunk_metadata(
     table_sizes: Sequence[int],
     feature_table_map: Sequence[int],
@@ -5011,11 +5058,23 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
         fused_bounds_check: bool = False,
         enable_triton_tbe_optimizations: bool = False,
         cute_kernels: bool = False,
+        table_alignment_bytes: int = 0,
+        aligned_tables: Optional[Sequence[bool]] = None,
     ) -> None:
         """cute_kernels: run the pooled forward and the backward (exact row-wise
         Adagrad) with the CuTe DSL kernels in cute_tbe (Blackwell only; the binary
         must depend on //torchrec/distributed/triton_tbe:cute_tbe). Launches they
-        don't cover fall back to the Triton kernels (cute_tbe_launchers)."""
+        don't cover fall back to the Triton kernels (cute_tbe_launchers).
+
+        table_alignment_bytes: start every table in the flat weight buffer at a
+        multiple of this many bytes; 0 packs tables back to back. A table whose
+        byte size is not a multiple of 64 shifts every later table off 64-byte
+        boundaries, and each row read of those tables from host memory (Triton
+        UVM) then costs an extra PCIe transfer.
+
+        aligned_tables: per table, whether table_alignment_bytes applies to its
+        start (default: all). A False table directly follows the previous one,
+        which keeps the local shards of one table contiguous."""
         super().__init__()
         logging.info("TritonTableBatchedEmbeddingBags init args: %s", locals())
         self.embedding_specs = embedding_specs
@@ -5045,14 +5104,17 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
         # Physical table properties (unchanged for weight storage)
         table_embedding_dims = [spec[1] for spec in embedding_specs]
         self.max_embedding_dim = max(table_embedding_dims)
-        table_sizes = [spec[0] * spec[1] for spec in embedding_specs]
+        self.table_alignment_bytes = table_alignment_bytes
+        table_strides = _table_strides(
+            embedding_specs, weights_precision, table_alignment_bytes, aligned_tables
+        )
 
         # Feature-level properties (indexed by feature_table_map)
         # These are used for forward pass and output shape calculation
         feature_dims = [table_embedding_dims[t] for t in feature_table_map]
         feature_embedding_offsets = lengths_to_offsets(feature_dims)
         self.total_embedding_dim = sum(feature_dims)
-        table_offsets_cpu = lengths_to_offsets(table_sizes)
+        table_offsets_cpu = lengths_to_offsets(table_strides)
         self.table_offsets = torch.tensor(
             table_offsets_cpu, dtype=torch.int64, device=device
         )
@@ -5099,7 +5161,7 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
             _vbe_forward_launch_groups(
                 feature_dims,
                 feature_table_map,
-                lengths_to_offsets(table_sizes),
+                lengths_to_offsets(table_strides),
             )
         )
         # VBE output rows start at sums of B * D over features, so they share
@@ -5138,12 +5200,12 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
             dtype=torch.int64,
             device=device,
         )
-        total_weight_size = sum(table_sizes)
+        total_weight_size = sum(table_strides)
         (
             self._feature_weight_chunk_ids,
             self._feature_chunk_relative_table_offsets,
         ) = _feature_weight_chunk_metadata(
-            table_sizes,
+            table_strides,
             feature_table_map,
             (0,),
             (total_weight_size,),
@@ -5152,6 +5214,9 @@ class TritonTableBatchedEmbeddingBags(torch.nn.Module):
             total_weight_size,
             weights_precision,
             device,
+        )
+        _zero_table_padding(
+            self.weight, table_offsets_cpu, table_strides, embedding_specs
         )
         self._weight_chunk_starts_tensor = torch.tensor(
             (0,), dtype=torch.int64, device=device
