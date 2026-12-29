@@ -30,6 +30,10 @@ Drop-in replacements for the Triton TBE kernels in this directory, enabled with
   compact copy of their dout columns. shard A accumulate 2.5 -> 2.15 ms (incl.
   the copy; ~86% of the L2 gather floor for its 16 B-aligned dout rows), apply
   0.59 -> 0.04 ms. Only D % 4 != 0 chunks are left to Triton.
+* ``TbePswGrad``: gradient of trainable per-sample weights, with VBE, replacing
+  ``table_batched_embedding_bag_grad_per_sample_weights_kernel``. Rows of one bag at
+  a time against the bag's dout row held in registers, whichever bags a warp's
+  share of the lookups falls in.
 * ``TbeBackwardTiled`` (CUTE_TBE_BWD_TILE_B): regroups lookups by (batch tile,
   row) so a tile's dout stays in L2 (shard D DRAM reads 8.2 -> 2.8 GB; rows
   spanning tiles are summed per tile and combined in tile order).
@@ -1521,6 +1525,51 @@ def _sq_sum_f32x8(g: cute.Tensor, *, loc=None, ip=None):
         asm_dialect=llvm.AsmDialect.AD_ATT,
     )
     return Float32(res)
+
+
+@dsl_user_op
+def _dot_f32(a: cute.Tensor, b: cute.Tensor, n: int, *, loc=None, ip=None):
+    """sum(a[i] * b[i] for i < n) (n even) via n / 2 packed f32x2 ops + 1 fadd."""
+    ins = [Float32(a[i]).ir_value(loc=loc, ip=ip) for i in range(n)]
+    ins += [Float32(b[i]).ir_value(loc=loc, ip=ip) for i in range(n)]
+    asm = "{\n.reg .b64 va, vb, vs;\n.reg .f32 s0, s1;\n"
+    for i in range(0, n, 2):
+        asm += f"mov.b64 va, {{${1 + i}, ${2 + i}}};\n"
+        asm += f"mov.b64 vb, {{${1 + n + i}, ${2 + n + i}}};\n"
+        asm += "fma.rn.f32x2 vs, va, vb, vs;\n" if i else "mul.rn.f32x2 vs, va, vb;\n"
+    asm += "mov.b64 {s0, s1}, vs;\nadd.rn.f32 $0, s0, s1;\n}\n"
+    res = llvm.inline_asm(
+        T.f32(),
+        ins,
+        asm,
+        "=f," + ",".join(["f"] * (2 * n)),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+    return Float32(res)
+
+
+@dsl_user_op
+def _group_sums(vals, lane, log2_lanes: int, *, loc=None, ip=None):
+    """Sums of n = len(vals) values (a power of 2) over a butterfly group of
+    2^log2_lanes >= n lanes: lane c of the group returns the sum of vals[c % n].
+    The first log2(n) steps halve the values a lane still carries, so n sums take
+    n - 1 + log2_lanes - log2(n) shuffles rather than n * log2_lanes."""
+    for sh in range(log2_lanes):
+
+        def bfly(v, sh=sh):
+            return cute.arch.shuffle_sync_bfly(v, 1 << sh, loc=loc, ip=ip)
+
+        if len(vals) == 1:
+            vals = [vals[0] + bfly(vals[0])]
+            continue
+        odd = ((lane >> sh) & 1) != 0
+        vals = [
+            cutlass.select_(odd, y, x) + bfly(cutlass.select_(odd, x, y))
+            for x, y in zip(vals[::2], vals[1::2])
+        ]
+    return vals[0]
 
 
 @dsl_user_op
@@ -3825,6 +3874,258 @@ class TbeLongRunAccum:
             i = cute.arch.shuffle_sync(nxt, 0)
 
 
+class TbePswGrad:
+    """Per-sample-weight gradient in input order: grad[i] = dot(weight row of
+    index i, dout row of its bag), replacing
+    ``table_batched_embedding_bag_grad_per_sample_weights_kernel``.
+
+    Warps take ``chunk`` consecutive lookups off an atomic queue, whatever bags they
+    belong to, so long and short bags balance alike, and walk them in windows of up
+    to 32 lookups of one bag, whose dout row stays in registers. Each lane owns one
+    lookup of the window: it loads the index (a window ahead) and stores the
+    gradient. Rows are split over groups of G lanes, ``vec`` elements per lane; a
+    group keeps ``unroll`` rows in flight and reduces them together (_group_sums).
+    Pruned lookups (index -1) and indices past the last bag get 0.
+    """
+
+    # Caps the kernel at 48 registers. 32 warps with 8 rows in flight each are 12-20%
+    # slower (B200, D = 128 and 256, bags of 26 to 107 lookups).
+    WARPS_PER_SM = 40
+
+    def __init__(
+        self,
+        w_dtype,
+        idx_dtype,
+        G: int,
+        vec: int,
+        vbe: bool,
+        one_rank: bool = False,
+        warps: int = 4,
+        unroll: int = 4,
+    ):
+        self.w_dtype = w_dtype
+        self.idx_dtype = idx_dtype
+        self.G = G
+        self.log2_G = G.bit_length() - 1
+        self.vec = vec
+        self.vbe = vbe
+        self.one_rank = one_rank
+        self.warps = warps
+        self.unroll = min(unroll, G)
+        self.min_blocks = self.WARPS_PER_SM // warps
+
+    @cute.jit
+    def __call__(
+        self,
+        dout_ptr: cute.Pointer,
+        w_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        off_ptr: cute.Pointer,
+        grad_ptr: cute.Pointer,
+        rofs_ptr: cute.Pointer,
+        brpf_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        meta_ptr: cute.Pointer,
+        counter_ptr: cute.Pointer,
+        T: Int32,
+        vbe_R: Int32,
+        total_D: Int32,
+        B: Int32,
+        total_B: Int32,
+        N: Int32,
+        chunk: Int32,
+        grid: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            dout_ptr,
+            w_ptr,
+            idx_ptr,
+            off_ptr,
+            grad_ptr,
+            rofs_ptr,
+            brpf_ptr,
+            bofs_ptr,
+            meta_ptr,
+            counter_ptr,
+            T,
+            vbe_R,
+            total_D,
+            B,
+            total_B,
+            N,
+            chunk,
+        ).launch(
+            grid=[grid, 1, 1],
+            block=[WARP * self.warps, 1, 1],
+            min_blocks_per_mp=self.min_blocks,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        dout_ptr: cute.Pointer,
+        w_ptr: cute.Pointer,
+        idx_ptr: cute.Pointer,
+        off_ptr: cute.Pointer,
+        grad_ptr: cute.Pointer,
+        rofs_ptr: cute.Pointer,
+        brpf_ptr: cute.Pointer,
+        bofs_ptr: cute.Pointer,
+        meta_ptr: cute.Pointer,
+        counter_ptr: cute.Pointer,
+        T: Int32,
+        vbe_R: Int32,
+        total_D: Int32,
+        B: Int32,
+        total_B: Int32,
+        N: Int32,
+        chunk: Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        lane = tidx % WARP
+        big = cute.make_layout(1 << 30)
+        mIdx = cute.make_tensor(idx_ptr, big)
+        mOff = cute.make_tensor(off_ptr, big)
+        tables = (
+            cute.make_tensor(
+                meta_ptr, cute.make_layout((T, META_COLS), stride=(META_COLS, 1))
+            ),
+            cute.make_tensor(rofs_ptr, big),
+            cute.make_tensor(brpf_ptr, cute.make_layout(1 << 20)),
+            cute.make_tensor(bofs_ptr, cute.make_layout(1 << 20)),
+        )
+        sizes = (T, vbe_R, total_D, B)
+        d_row = cute.make_rmem_tensor((self.vec,), Float32)
+        # The lookup of a window this lane owns: group 0's first unroll rows, group
+        # 1's, ..., then group 0's next ones, so short windows take fewer passes.
+        c = lane & (self.G - 1)
+        c_u = c & (self.unroll - 1)
+        slot = (c - c_u) * (WARP // self.G) + (lane >> self.log2_G) * self.unroll + c_u
+
+        last = cutlass.min(Int32(mOff[total_B]), N)
+        p0 = Int32(0)
+        if lane == 0:
+            p0 = Int32(cute.arch.atomic_add(counter_ptr, chunk))
+        p0 = cute.arch.shuffle_sync(p0, 0)
+        while p0 < N:
+            nxt = Int32(0)
+            if lane == 0:
+                nxt = Int32(cute.arch.atomic_add(counter_ptr, chunk))
+            stop = cutlass.min(p0 + chunk, N)
+            end = cutlass.min(stop, last)
+            my_next = Int32(-1)
+            if p0 + slot < end:
+                my_next = Int32(mIdx[p0 + slot])
+            # Lane l holds the end of bag block + l.
+            block = self._find_bag(mOff, p0, total_B, lane)
+            my_end = Int32(mOff[cutlass.min(block + 1 + lane, total_B)])
+            cur = Int32(-1)  # the bag whose dout row is in d_row
+            w_col = Int64(0)  # this lane's column of row 0 of the bag's table
+            row_bytes = Int32(0)
+            while p0 < end:
+                live = cutlass.Uint32(cute.arch.vote_ballot_sync(my_end > p0))
+                if live == cutlass.Uint32(0):
+                    block = self._find_bag(mOff, p0, total_B, lane)
+                    my_end = Int32(mOff[cutlass.min(block + 1 + lane, total_B)])
+                    live = cutlass.Uint32(cute.arch.vote_ballot_sync(my_end > p0))
+                first = _lowest(live)
+                left = cutlass.min(cute.arch.shuffle_sync(my_end, first), end) - p0
+                n = cutlass.min(left, WARP)
+                if block + first != cur:
+                    cur = block + first
+                    w_col, d_col, D = self._bag_rows(cur, tables, sizes)
+                    d_row.fill(0.0)
+                    row_bytes = Int32(0)
+                    if c < D // self.vec:
+                        col = Int64(c * self.vec)
+                        w_col = _addr(w_ptr, w_col + col, self.w_dtype)
+                        row_bytes = D * (self.w_dtype.width // 8)
+                        addr = _addr(dout_ptr, d_col + col, Float32)
+                        _loadn(addr, d_row, Float32, self.vec)
+                my_idx = cutlass.select_(slot < n, my_next, Int32(-1))
+                my_next = Int32(-1)
+                if p0 + n + slot < end:
+                    my_next = Int32(mIdx[p0 + n + slot])
+                my_dot = self._dots(w_col, row_bytes, d_row, my_idx, n, lane, c)
+                if slot < n:
+                    if my_idx == -1:
+                        my_dot = Float32(0.0)
+                    _st_cs_f32(_addr(grad_ptr, Int64(p0 + slot), Float32), my_dot)
+                p0 = p0 + n
+            while p0 < stop:  # past the last bag
+                if p0 + lane < stop:
+                    _st_cs_f32(_addr(grad_ptr, Int64(p0 + lane), Float32), Float32(0.0))
+                p0 = p0 + WARP
+            p0 = cute.arch.shuffle_sync(nxt, 0)
+
+    @cute.jit
+    def _find_bag(self, mOff, p, total_B, lane):
+        """The bag holding position p: 33-way search of the offsets."""
+        lo = Int32(0)
+        hi = total_B
+        while hi - lo > 1:
+            step = (hi - lo + WARP) // (WARP + 1)
+            probe = lo + (lane + 1) * step
+            below = False
+            if probe < hi:
+                below = Int32(mOff[probe]) <= p
+            lo = lo + step * cute.arch.popc(Int32(cute.arch.vote_ballot_sync(below)))
+            hi = cutlass.min(lo + step, hi)
+        return lo
+
+    @cute.jit
+    def _bag_rows(self, bag, tables, sizes):
+        """(element offset of the bag's table, element offset of its dout row, D)."""
+        mMeta, mRofs, mBrpf, mBofs = tables
+        T, vbe_R, total_D, B = sizes
+        if const_expr(self.vbe):
+            t = Int32(0)
+            hi = T
+            while t + 1 < hi:
+                mid = (t + hi) >> 1
+                if Int32(mBofs[mid]) <= bag:
+                    t = mid
+                else:
+                    hi = mid
+            D = Int32(mMeta[t, META_D])
+            b = bag - Int32(mBofs[t])
+            d_off = _dout_row_vbe_rank(t, b, D, mBrpf, mRofs, T, vbe_R, self.one_rank)
+        else:
+            t = bag // B
+            D = Int32(mMeta[t, META_D])
+            d_off = Int64(bag - t * B) * total_D + Int64(mMeta[t, META_OUT_OFFSET])
+        return Int64(mMeta[t, META_TABLE_OFFSET]), d_off, D
+
+    @cute.jit
+    def _dots(self, w_col, row_bytes, d_row, my_idx, n, lane, c):
+        """dot(weight row, dout row) of the lookup each lane owns, for a window of
+        n lookups. Lanes past the row's end have row_bytes 0."""
+        rows = [
+            cute.make_rmem_tensor((self.vec,), self.w_dtype) for _ in range(self.unroll)
+        ]
+        w_f32 = cute.make_rmem_tensor((self.vec,), Float32)
+        my_dot = Float32(0.0)
+        per_pass = const_expr(WARP // self.G * self.unroll)
+        passes = (n + per_pass - 1) // per_pass
+        for i in cutlass.range(0, passes * self.unroll, self.unroll):
+            for v in cutlass.range_constexpr(self.unroll):
+                row = cute.arch.shuffle_sync(my_idx, lane - c + i + v)
+                rows[v].fill(0.0)
+                if (row != -1) & (row_bytes != 0):
+                    addr = w_col + Int64(row) * Int64(row_bytes)
+                    _loadn(addr, rows[v], self.w_dtype, self.vec)
+            dots = []
+            for v in cutlass.range_constexpr(self.unroll):
+                w_f32.store(rows[v].load().to(Float32))
+                dots.append(_dot_f32(w_f32, d_row, self.vec))
+            tot = _group_sums(dots, lane, self.log2_G)
+            if (c >= i) & (c < i + self.unroll):
+                my_dot = tot
+        return my_dot
+
+
 class TbeLongRunApply:
     """Row-wise Adagrad for the long runs from their accumulated fp32 gradients,
     replacing ``triton_tbe_backward_long_run_apply_unweighted``, which launches
@@ -5339,5 +5640,63 @@ def tbe_long_run_apply(
             Float32(eps),
             Int32(sr_seed),
             Int32(agrid),
+        ),
+    )
+
+
+def tbe_psw_grad(
+    dout,
+    weights,
+    indices,
+    offsets,
+    grad,
+    meta,
+    B,
+    total_D,
+    vec,
+    group_lanes,
+    vbe_B_offsets=None,
+    vbe_brpf=None,
+    vbe_oofr=None,
+):
+    """TbePswGrad: per-sample-weight gradient (fp32, one per index) into ``grad``.
+    group_lanes lanes of vec elements must hold every feature's row. VBE needs all
+    of vbe_B_offsets, vbe_brpf and vbe_oofr."""
+    n = indices.numel()
+    if n == 0:
+        return
+    dev = dout.device
+    vbe = vbe_B_offsets is not None
+    vbe_R = int(vbe_brpf.shape[1] - 1) if vbe else 0
+    counter = _zero_ctr(dev)
+    rofs_t = vbe_oofr if vbe else meta
+    brpf_t = vbe_brpf if vbe else counter
+    bofs_t = vbe_B_offsets if vbe else counter
+    # One wave of CTAs; about four queue pops per warp, of 32 to 512 lookups.
+    warps = 4
+    grid = min(_sms(dev) * TbePswGrad.WARPS_PER_SM // warps, -(-n // (WARP * warps)))
+    chunk = max(min(n // (grid * warps * 4) // WARP * WARP, 512), WARP)
+    ints = (meta.shape[0], vbe_R, total_D, B, offsets.numel() - 1, n, chunk, grid)
+    tensors = (dout, weights, indices, offsets, grad)
+    tensors += (rofs_t, brpf_t, bofs_t, meta, counter)
+    key = ("psw_grad", weights.dtype, indices.dtype, offsets.dtype, group_lanes, vec)
+    key += (vbe, vbe_R == 1)
+    _launch_raw(
+        key,
+        partial(
+            TbePswGrad,
+            _TORCH_TO_CUTE[weights.dtype],
+            _TORCH_TO_CUTE[indices.dtype],
+            group_lanes,
+            vec,
+            vbe,
+            vbe_R == 1,
+            warps,
+        ),
+        dev.index,
+        (*[t.data_ptr() for t in tensors], *ints),
+        lambda: (
+            *[_ptr(t, t.element_size()) for t in tensors],
+            *[Int32(i) for i in ints],
         ),
     )

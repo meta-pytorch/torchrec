@@ -166,6 +166,42 @@ def _transpose_pooled_inputs(
     return infos, runs, num_runs, cumulative, sorted_weights
 
 
+def _cute_psw_grad(
+    ctx: Any,
+    grad: torch.Tensor,
+    dout: torch.Tensor,
+    indices: torch.Tensor,
+    offsets: torch.Tensor,
+    weight_ptrs: Tuple[torch.Tensor, ...],
+    table_offsets: torch.Tensor,
+    embedding_dims: torch.Tensor,
+    embedding_offsets: torch.Tensor,
+    vbe_B_offsets: torch.Tensor,
+) -> bool:
+    """Per-sample-weight gradient with the CuTe kernel; False if it was not run."""
+    if not ctx.cute_kernels or len(weight_ptrs) != 1:
+        return False
+    from torchrec.distributed.triton_tbe import cute_tbe_launchers  # @manual
+
+    return cute_tbe_launchers.psw_grad(
+        grad,
+        dout,
+        indices,
+        offsets,
+        weight_ptrs[0],
+        table_offsets,
+        embedding_dims,
+        embedding_offsets,
+        ctx.feature_table_map,
+        ctx.rows_cumsum,
+        ctx.total_embedding_dim,
+        ctx.B,
+        vbe_B_offsets=vbe_B_offsets if ctx.vbe else None,
+        vbe_brpf=ctx.vbe_brpf,
+        vbe_oofr=ctx.vbe_oofr,
+    )
+
+
 def _vbe_row_tables(
     ctx: Any,
     row_output_offsets: torch.Tensor,
@@ -4246,7 +4282,18 @@ class TritonTBE(torch.autograd.Function):
         if weighted and ctx.needs_input_grad[TritonTBE._PER_SAMPLE_WEIGHTS_INPUT_INDEX]:
             grad_per_sample_weights = torch.empty_like(per_sample_weights)
             total_B = offsets.numel() - 1
-            if total_B > 0:
+            if total_B > 0 and not _cute_psw_grad(
+                ctx,
+                grad_per_sample_weights,
+                dout,
+                indices,
+                offsets,
+                weight_ptrs,
+                table_offsets,
+                embedding_dims,
+                embedding_offsets,
+                vbe_B_offsets,
+            ):
                 row_output_offsets, b_t_map = vbe_row_output_offsets, vbe_b_t_map
                 if vbe:
                     row_output_offsets, b_t_map = _vbe_row_tables(
