@@ -32,7 +32,7 @@ from torchrec.distributed.fbgemm_qcomm_codec import (
     get_qcomm_codecs,
     QCommsConfig,
 )
-from torchrec.distributed.types import QuantizedCommCodecs
+from torchrec.distributed.types import QuantizedCommCodec, QuantizedCommCodecs
 from torchrec.distributed.utils import none_throws
 from torchrec.test_utils import get_free_port, seed_and_log
 
@@ -241,6 +241,44 @@ def _mx4_round_trip(codec: Any, flat: Tensor, splits: List[int]) -> Tensor:
         decoded = codec.decode(codec.encode(padded, ctx), ctx)
         chunks.append(decoded[: chunk.numel()].to(flat.dtype))
     return torch.cat(chunks)
+
+
+class _SizeRecordingCodec(QuantizedCommCodec[Any]):
+    """Wraps a real qcomm codec and records split lengths and encoded sizes."""
+
+    def __init__(self, codec: Any) -> None:
+        self._codec = codec
+        self._comm_precision = codec._comm_precision
+        self.split_lengths: List[int] = []
+        self.encoded_numels: List[int] = []
+
+    def create_context(self) -> Any:
+        return self._codec.create_context()
+
+    def padded_size(
+        self,
+        input_tensor: Tensor,
+        dim_per_rank: List[int],
+        my_rank: int,
+        qcomm_ctx: Any,
+    ) -> Tuple[int, int]:
+        return self._codec.padded_size(input_tensor, dim_per_rank, my_rank, qcomm_ctx)
+
+    def encode(self, input_tensor: Tensor, ctx: Optional[Any] = None) -> Tensor:
+        encoded = self._codec.encode(input_tensor, ctx)
+        self.encoded_numels.append(encoded.numel())
+        return encoded
+
+    def decode(self, input_grad: Tensor, ctx: Optional[Any] = None) -> Tensor:
+        return self._codec.decode(input_grad, ctx)
+
+    @property
+    def quantized_dtype(self) -> torch.dtype:
+        return self._codec.quantized_dtype
+
+    def calc_quantized_size(self, input_len: int, ctx: Optional[Any] = None) -> int:
+        self.split_lengths.append(input_len)
+        return self._codec.calc_quantized_size(input_len, ctx)
 
 
 class TestAllToAll(unittest.TestCase):
@@ -635,7 +673,7 @@ class TestAllToAll(unittest.TestCase):
             [
                 # Every B_r * D_s split unaligned to 256.
                 ([3, 5], [36, 72]),
-                # Rank 0 sends aligned splits but receives a padded one.
+                # Each rank sends one aligned and one padded split.
                 ([4, 3], [64, 64]),
                 # Aligned splits: the comm is unchanged with padding on.
                 ([4, 4], [128, 256]),
@@ -648,6 +686,141 @@ class TestAllToAll(unittest.TestCase):
                 callable=self._test_variable_batch_alltoall_pooled_fp8_fwd_padding,
                 batch_size_per_rank=batch_size_per_rank,
                 dim_sum_per_rank=dim_sum_per_rank,
+                use_sync=use_sync,
+            )
+
+    @classmethod
+    def _test_alltoall_pooled_fp8_split_padding(
+        cls,
+        rank: int,
+        world_size: int,
+        backend: str,
+        batch_size_per_rank: List[int],
+        dim_sum_per_rank: List[int],
+        variable_batch: bool,
+        use_sync: bool,
+    ) -> None:
+        dist.init_process_group(rank=rank, world_size=world_size, backend=backend)
+        pg = dist.distributed_c10d._get_default_group()
+        device = torch.device(f"cuda:{rank}")
+        torch.cuda.set_device(device)
+        comm_ops.set_use_sync_collectives(use_sync)
+
+        torch.manual_seed(rank)
+        pooled_embs = torch.randn(
+            sum(batch_size_per_rank), dim_sum_per_rank[rank], device=device
+        )
+        grad_out = torch.randn(
+            batch_size_per_rank[rank], sum(dim_sum_per_rank), device=device
+        )
+
+        def run(
+            codecs: Optional[QuantizedCommCodecs], split_padding: Optional[str]
+        ) -> Tuple[Tensor, Optional[Tensor]]:
+            os.environ.pop("TORCHREC_ENABLE_FP8_ROWWISE_PADDING", None)
+            os.environ.pop("TORCHREC_ENABLE_FP8_ROWWISE_SPLIT_PADDING", None)
+            if split_padding is not None:
+                os.environ["TORCHREC_ENABLE_FP8_ROWWISE_SPLIT_PADDING"] = split_padding
+            embs = pooled_embs.clone().requires_grad_()
+            if variable_batch:
+                # One feature per rank, each with every rank's batch size.
+                out = comm_ops.variable_batch_alltoall_pooled(
+                    embs.view(-1),
+                    batch_size_per_rank_per_feature=[[b] for b in batch_size_per_rank],
+                    batch_size_per_feature_pre_a2a=[batch_size_per_rank[rank]]
+                    * world_size,
+                    emb_dim_per_rank_per_feature=[[d] for d in dim_sum_per_rank],
+                    group=pg,
+                    codecs=codecs,
+                ).wait()
+                grad = grad_out.view(-1)
+            else:
+                out = comm_ops.alltoall_pooled(
+                    embs, batch_size_per_rank, dim_sum_per_rank, group=pg, codecs=codecs
+                ).wait()
+                grad = grad_out
+            if use_sync:
+                # Real FP8 quantization is not differentiable on the sync path.
+                return out.detach(), None
+            out.backward(grad)
+            return out.detach(), none_throws(embs.grad)
+
+        def fp8_codecs() -> QuantizedCommCodecs:
+            return get_qcomm_codecs(
+                QCommsConfig(
+                    forward_precision=CommType.FP8,
+                    backward_precision=CommType.FP8,
+                    fp8_quantize_dim=256,
+                    fp8_quantize_dim_bwd=256,
+                )
+            )
+
+        fp8 = fp8_codecs()
+        forward = _SizeRecordingCodec(fp8.forward)
+        backward = _SizeRecordingCodec(fp8.backward)
+        out, grad = run(QuantizedCommCodecs(forward, backward), split_padding="1")
+
+        # Unpadded FP8 crashes on misaligned splits, so compare to no codec.
+        ref_out, ref_grad = run(None, split_padding=None)
+        torch.testing.assert_close(out, ref_out, rtol=0.1, atol=0.1)
+        if grad is not None:
+            torch.testing.assert_close(grad, ref_grad, rtol=0.1, atol=0.1)
+
+        def aligned(splits: List[int]) -> List[int]:
+            return [split + (-split) % 256 for split in splits]
+
+        sent = [dim_sum_per_rank[rank] * b for b in batch_size_per_rank]
+        received = [batch_size_per_rank[rank] * d for d in dim_sum_per_rank]
+        # Every split TorchRec quantizes is its true split padded to 256, and the
+        # encoded buffer holds exactly the quantized sizes of the padded splits.
+        for codec, splits in ((forward, sent), (backward, received)):
+            if use_sync and codec is backward:
+                continue
+            assert sorted(codec.split_lengths) == sorted(
+                aligned(sent) + aligned(received)
+            ), (codec.split_lengths, sent, received)
+            ctx = codec.create_context()
+            assert codec.encoded_numels == [
+                sum(codec.calc_quantized_size(s, ctx) for s in aligned(splits))
+            ], (codec.encoded_numels, splits)
+
+        if all(b * d % 256 == 0 for b in batch_size_per_rank for d in dim_sum_per_rank):
+            # Aligned splits: split padding leaves the FP8 comm unchanged.
+            unpadded_out, unpadded_grad = run(fp8_codecs(), split_padding="0")
+            torch.testing.assert_close(out, unpadded_out, rtol=0, atol=0)
+            if grad is not None:
+                torch.testing.assert_close(grad, unpadded_grad, rtol=0, atol=0)
+        comm_ops.set_use_sync_collectives(False)
+        dist.destroy_process_group()
+
+    @unittest.skipIf(
+        torch.cuda.device_count() < 2, "Need at least two ranks to run this test"
+    )
+    def test_alltoall_pooled_fp8_split_padding(self) -> None:
+        for (
+            variable_batch,
+            use_sync,
+            (batch_size_per_rank, dim_sum_per_rank),
+        ) in itertools.product(
+            [False, True],
+            [False, True],
+            [
+                # Every B_r * D_s split unaligned to 256.
+                ([3, 5], [36, 72]),
+                # Each rank sends one aligned and one padded split.
+                ([4, 3], [64, 64]),
+                # Aligned splits: the comm is unchanged.
+                ([4, 4], [128, 256]),
+            ],
+        ):
+            self._run_multi_process_test(
+                world_size=self.WORLD_SIZE,
+                backend="nccl",
+                # pyrefly: ignore[bad-argument-type]
+                callable=self._test_alltoall_pooled_fp8_split_padding,
+                batch_size_per_rank=batch_size_per_rank,
+                dim_sum_per_rank=dim_sum_per_rank,
+                variable_batch=variable_batch,
                 use_sync=use_sync,
             )
 
