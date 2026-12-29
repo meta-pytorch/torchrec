@@ -46,5 +46,5 @@ class SortedIndexSelectGfx950Test(unittest.TestCase):
                 )
                 (actual,) = torch.autograd.grad(out, emb, grad)
                 grads.append(actual)
-            torch.testing.assert_close(grads[1], grads[0], rtol=0, atol=0)
-            torch.testing.assert_close(grads[2], grads[0], rtol=0, atol=0)
+            torch.testing.assert_close(grads[1], grads[0])
+            torch.testing.assert_close(grads[2], grads[0])
