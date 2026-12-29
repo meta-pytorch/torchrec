@@ -37,6 +37,10 @@ from torchrec.optim.optimizers import (  # noqa
     PartialRowWiseLAMB,
     SGD,
 )
+from torchrec.optim.replica_aware_rowwise_adagrad import (  # noqa
+    ReplicaAwareRowWiseAdagrad,
+    ReplicaGradientReduction,
+)
 from torchrec.optim.rowwise_adagrad import RowWiseAdagrad  # noqa
 from torchrec.optim.semi_sync import SemisyncOptimizer  # noqa
 from torchrec.optim.warmup import WarmupOptimizer, WarmupPolicy, WarmupStage  # noqa
@@ -47,6 +51,7 @@ from . import (  # noqa  # noqa  # noqa  # noqa
     fused,
     keyed,
     optimizers,
+    replica_aware_rowwise_adagrad,
     rowwise_adagrad,
     warmup,
 )
