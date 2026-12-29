@@ -1375,6 +1375,130 @@ def triton_tbe_batch_size_sweep(config: TritonTBEBatchSizeSweepConfig) -> None:
         print(f"{key}: {value:.3f}" if isinstance(value, float) else f"{key}: {value}")
 
 
+@dataclass
+class TritonUVMTableAlignmentConfig(BenchFuncConfig):
+    """Capped Triton UVM forward time when the busy tables start off 64-byte boundaries.
+
+    An 8-wide fp16 prefix table with no lookups shifts every later table by 16 bytes
+    per extra row, so the lookup work is identical for every shift and only the byte
+    offset of the busy tables changes. Each shift runs packed
+    (table_alignment_bytes=0) and aligned (table_alignment_bytes set).
+    """
+
+    name: str = "triton_uvm_table_alignment"
+    world_size: int = 1
+    num_profiles: int = 0
+    num_benchmarks: int = 20
+    num_warmups: int = 3
+    num_tables: int = 8
+    num_embeddings: int = 500_000
+    embedding_dim: int = 192
+    batch_size: int = 16384
+    bag_size: int = 20
+    forward_block_limit: int = 48
+    shifts_bytes: str = "0,16,32,64"
+    table_alignment_bytes: int = 128
+    uvm_host_mapped: bool = False
+    seed: int = 0
+
+
+@dataclass(frozen=True)
+class TableAlignmentResult:
+    shifts_bytes: list[int]
+    packed_ms: list[float]
+    aligned_ms: list[float]
+
+    def rows(self) -> list[str]:
+        base = self.packed_ms[self.shifts_bytes.index(0)]
+        return [
+            f"shift {shift:3d} B: packed {packed:8.2f} ms ({packed / base:4.2f}x)  "
+            f"aligned {aligned:8.2f} ms ({aligned / base:4.2f}x)"
+            for shift, packed, aligned in zip(
+                self.shifts_bytes, self.packed_ms, self.aligned_ms
+            )
+        ]
+
+
+def run_table_alignment_benchmark(
+    config: TritonUVMTableAlignmentConfig,
+) -> TableAlignmentResult:
+    device = torch.device("cuda")
+    prefix_row_bytes = 8 * 2  # 8 fp16 columns
+    shifts = [int(shift) for shift in config.shifts_bytes.split(",")]
+    if 0 not in shifts or any(
+        shift % prefix_row_bytes or not 0 <= shift < 128 for shift in shifts
+    ):
+        raise ValueError(
+            f"shifts_bytes must include 0 and be multiples of 16 below 128: {shifts}"
+        )
+    batch, num_tables = config.batch_size, config.num_tables
+    lengths = torch.cat(
+        [
+            torch.zeros(batch, dtype=torch.long, device=device),
+            torch.full(
+                (num_tables * batch,), config.bag_size, dtype=torch.long, device=device
+            ),
+        ]
+    )
+    offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
+    generator = torch.Generator(device=device).manual_seed(config.seed)
+    indices = torch.randint(
+        0,
+        config.num_embeddings,
+        (num_tables * batch * config.bag_size,),
+        generator=generator,
+        device=device,
+    )
+
+    def median_forward_ms(table_alignment_bytes: int, shift: int) -> float:
+        # 1024 prefix rows fill whole 128-byte blocks; each extra row adds 16 bytes.
+        prefix_rows = 1024 + shift // prefix_row_bytes
+        module = TritonUVMCappedTableBatchedEmbeddingBags(
+            embedding_specs=[(prefix_rows, 8)]
+            + [(config.num_embeddings, config.embedding_dim)] * num_tables,
+            weights_precision=torch.float16,
+            output_dtype=torch.float32,
+            stochastic_rounding=False,
+            optimizer=OptimType.EXACT_SGD,
+            device=device,
+            forward_block_limit=config.forward_block_limit,
+            uvm_host_mapped=config.uvm_host_mapped,
+            table_alignment_bytes=table_alignment_bytes,
+        )
+        times_ms = []
+        with torch.no_grad():
+            torch.ops.fbgemm.uvm_to_cpu(module.weight).zero_()
+            for _ in range(config.num_warmups):
+                module(indices, offsets)
+            for _ in range(config.num_benchmarks):
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                module(indices, offsets)
+                end.record()
+                torch.cuda.synchronize()
+                times_ms.append(start.elapsed_time(end))
+        del module
+        torch.cuda.empty_cache()
+        return statistics.median(times_ms)
+
+    return TableAlignmentResult(
+        shifts_bytes=shifts,
+        packed_ms=[median_forward_ms(0, shift) for shift in shifts],
+        aligned_ms=[
+            median_forward_ms(config.table_alignment_bytes, shift) for shift in shifts
+        ],
+    )
+
+
+@register_benchmark(TritonUVMTableAlignmentConfig)
+def triton_uvm_table_alignment(config: TritonUVMTableAlignmentConfig) -> None:
+    """Compare packed and aligned table starts in the capped Triton UVM forward."""
+
+    for row in run_table_alignment_benchmark(config).rows():
+        print(row)
+
+
 if __name__ == "__main__":
     # pyrefly: ignore[missing-attribute]
     _cc.main()
