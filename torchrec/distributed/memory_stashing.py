@@ -48,6 +48,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 # restore) overrides this independently -- see ``set_embedding_trunk_size`` /
 # ``set_optimizer_trunk_size``, driven from ``MemoryBouncerConfig``.
 _DEFAULT_CHUNK_SIZE_BYTES: int = 32 * 1024**2
+DEFAULT_MIN_STASH_TENSOR_BYTES: int = 1 << 20
 
 # Upper bound on how many distinct values a single stash cycle summary may log
 # per process, so a summary whose value keeps changing cannot flood the event
@@ -1310,6 +1311,7 @@ class MemoryStashingManager:
         optimizer: torch.optim.Optimizer,
         sync_event: Optional[torch.cuda.Event] = None,
         num_slices: int = 1,
+        min_stash_tensor_bytes: int = DEFAULT_MIN_STASH_TENSOR_BYTES,
     ) -> Tuple[
         Callable[[Optional[torch.Tensor]], None],
         Callable[[Optional[torch.Tensor]], None],
@@ -1339,6 +1341,10 @@ class MemoryStashingManager:
                 callback (slice 0 first), to be driven per-hook via
                 ``restore_optimizer_state_next``; the returned ``await_restore``
                 then gates on ALL slices' restore completion.
+            min_stash_tensor_bytes: Inclusive minimum in bytes per local CUDA
+                tensor before slicing (default 1 MiB). Zero includes all nonempty
+                CUDA tensors. A custom cutoff keeps a shared storage resident
+                if any of its optimizer tensors falls below the cutoff.
 
         Returns:
             A tuple of two callback functions:
@@ -1361,22 +1367,20 @@ class MemoryStashingManager:
             - record_stream tells the caching allocator not to reuse memory until
               the D2H copy completes, avoiding GIL deadlocks from background threads
             - restore starts async copy, await_restore blocks GPU stream until complete
-            - Only CUDA tensors are stashed; CPU tensors and non-tensor state are left unchanged
+            - Only dense CUDA tensors are stashed; sparse tensors, CPU tensors and
+              non-tensor state are left unchanged
             - Supports nested structures like Shampoo's ShampooKroneckerFactors
         """
-        # Collect all CUDA tensors from optimizer state
+        tensors = _collect_optimizer_state_tensors(
+            optimizer.state, min_stash_tensor_bytes
+        )
         cls._optimizer_num_slices = num_slices
-        tensors: List[torch.Tensor] = []
-        for _param, state_dict in optimizer.state.items():
-            if not isinstance(state_dict, dict):
-                continue
-            for _state_key, state_value in state_dict.items():
-                tensors.extend(_collect_cuda_tensors_from_value(state_value))
 
         cls._log_once(
             "oms_stash_optimizer_state_collected",
             {
                 "optimizer": type(optimizer).__name__,
+                "min_stash_tensor_bytes": str(min_stash_tensor_bytes),
                 "num_tensors": str(len(tensors)),
             },
             technique=OptimizationTechnique.OMS,
@@ -1447,9 +1451,13 @@ class MemoryStashingManager:
         cls,
         optimizer: torch.optim.Optimizer,
         num_slices: int = 1,
+        min_stash_tensor_bytes: int = DEFAULT_MIN_STASH_TENSOR_BYTES,
     ) -> "Future[Tuple[Callable[[Optional[torch.Tensor]], None], Callable[[Optional[torch.Tensor]], None]]]":
         """
         Submit ``stash_optimizer_state`` to a background thread.
+
+        The worker applies the same inclusive ``min_stash_tensor_bytes`` cutoff
+        as inline stashing, before partitioning the selected state.
 
         Records a CUDA event on the caller's current stream before submitting,
         so the D2H stream in the background thread correctly waits for all
@@ -1470,7 +1478,10 @@ class MemoryStashingManager:
         ]:
             torch.cuda.set_device(device)
             return cls.stash_optimizer_state(
-                optimizer, sync_event=sync_event, num_slices=num_slices
+                optimizer,
+                sync_event=sync_event,
+                num_slices=num_slices,
+                min_stash_tensor_bytes=min_stash_tensor_bytes,
             )
 
         cls._optimizer_stash_async = True
@@ -1529,6 +1540,34 @@ class MemoryStashingManager:
         return cls.thread_submit(_work)
 
 
+def _collect_optimizer_state_tensors(
+    state: Mapping[torch.Tensor, Any], min_stash_tensor_bytes: int
+) -> list[torch.Tensor]:
+    """Filter local tensors before splitting the state into restore slices."""
+    if min_stash_tensor_bytes < 0:
+        raise ValueError("min_stash_tensor_bytes must be non-negative")
+
+    # Keep the existing fast path at 1 MiB. For other cutoffs, collect small
+    # siblings too: resize_(0) would free bytes from a skipped view that the
+    # restore would never copy back.
+    default_cutoff = min_stash_tensor_bytes == DEFAULT_MIN_STASH_TENSOR_BYTES
+    collect_minimum = min_stash_tensor_bytes if default_cutoff else 0
+    tensors = [
+        tensor
+        for slots in state.values()
+        if isinstance(slots, dict)
+        for value in slots.values()
+        for tensor in _collect_cuda_tensors_from_value(value, collect_minimum)
+        if tensor.layout == torch.strided  # sparse tensors have no storage to free
+    ]
+    if default_cutoff or min_stash_tensor_bytes == 0:
+        return tensors
+    resident = {
+        t.untyped_storage()._cdata for t in tensors if t.nbytes < min_stash_tensor_bytes
+    }
+    return [t for t in tensors if t.untyped_storage()._cdata not in resident]
+
+
 def _partition_tensors_into_slices(
     tensors: List[torch.Tensor],
     num_slices: int,
@@ -1578,7 +1617,7 @@ def _partition_tensors_into_slices(
 
 def _collect_cuda_tensors_from_value(
     value: Any,
-    min_size_bytes: int = 1024 * 1024,  # 1MB default threshold
+    min_size_bytes: int = DEFAULT_MIN_STASH_TENSOR_BYTES,
 ) -> List[torch.Tensor]:
     """
     Recursively collect CUDA tensors from a value.
