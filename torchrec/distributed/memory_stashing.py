@@ -673,6 +673,7 @@ class MemoryStashingManager:
         use_case: str,
         label: str = "tensor",
         sync_event: Optional[torch.cuda.Event] = None,
+        producer_event: torch.cuda.Event | torch.Event | None = None,
         delay: bool = False,
         stash_chunk_size_bytes: Optional[int] = None,
         restore_chunk_size_bytes: Optional[int] = None,
@@ -701,6 +702,9 @@ class MemoryStashingManager:
                 calling ``torch.cuda.current_stream()``.  This is required
                 when ``_stash_tensors`` runs on a background thread, where
                 ``current_stream()`` would return the wrong (idle) stream.
+            producer_event (torch.cuda.Event, optional): Additional dependency on
+                the stream that wrote the tensors. Does not replace the caller's
+                stream dependency. Default: ``None``.
             delay: If True, do NOT execute the stash immediately.  The
                 returned ``execute_stash`` callable must be invoked later
                 to perform the actual D2H copy and free HBM.  A sync event
@@ -771,6 +775,11 @@ class MemoryStashingManager:
             """Perform the D2H copy and free HBM."""
             d2h_stream = cls.d2h_stream()
             freed_bytes = 0
+
+            # A worker may pick up a different copy stream than the submitter.
+            # Order the stream that actually reads the tensors, not the caller.
+            if producer_event is not None:
+                d2h_stream.wait_event(producer_event)
 
             # Ensure all operations on the caller's stream complete before we
             # start copying — prevents reading while still being written.
@@ -1310,6 +1319,8 @@ class MemoryStashingManager:
         optimizer: torch.optim.Optimizer,
         sync_event: Optional[torch.cuda.Event] = None,
         num_slices: int = 1,
+        *,
+        producer_event: torch.cuda.Event | torch.Event | None = None,
     ) -> Tuple[
         Callable[[Optional[torch.Tensor]], None],
         Callable[[Optional[torch.Tensor]], None],
@@ -1329,9 +1340,11 @@ class MemoryStashingManager:
 
         Args:
             optimizer: A PyTorch optimizer containing state tensors to stash.
-            sync_event: Optional CUDA event recorded on the caller's stream that
-                the D2H/H2D streams wait on (required when run on a background
-                thread). Forwarded to every slice's stash.
+            sync_event: Event representing the caller's stream for a worker.
+                When omitted, D2H waits on the current stream.
+            producer_event (torch.cuda.Event, optional): Already-recorded event
+                for the last optimizer update on another stream. Each D2H slice
+                waits on it in addition to the caller. Default: ``None``.
             num_slices: Number of byte-balanced slices to partition the collected
                 state into for gradual restore. ``1`` (default) preserves the
                 single-shot behavior. When ``> 1`` each slice is stashed
@@ -1387,6 +1400,7 @@ class MemoryStashingManager:
                 tensors,
                 label="optimizer state",
                 sync_event=sync_event,
+                producer_event=producer_event,
                 stash_chunk_size_bytes=cls._optimizer_stash_chunk_size_bytes,
                 restore_chunk_size_bytes=cls._optimizer_restore_chunk_size_bytes,
                 use_case="optimizer_state",
@@ -1416,6 +1430,7 @@ class MemoryStashingManager:
                 slice_tensors,
                 label=f"optimizer state slice {k + 1}/{len(slices)}",
                 sync_event=sync_event,
+                producer_event=producer_event,
                 stash_chunk_size_bytes=cls._optimizer_stash_chunk_size_bytes,
                 restore_chunk_size_bytes=cls._optimizer_restore_chunk_size_bytes,
                 use_case="optimizer_state",
@@ -1447,13 +1462,17 @@ class MemoryStashingManager:
         cls,
         optimizer: torch.optim.Optimizer,
         num_slices: int = 1,
+        *,
+        producer_event: torch.cuda.Event | torch.Event | None = None,
     ) -> "Future[Tuple[Callable[[Optional[torch.Tensor]], None], Callable[[Optional[torch.Tensor]], None]]]":
         """
         Submit ``stash_optimizer_state`` to a background thread.
 
         Records a CUDA event on the caller's current stream before submitting,
         so the D2H stream in the background thread correctly waits for all
-        prior GPU work (e.g. ``optimizer.step()``) to complete.
+        prior GPU work (e.g. ``optimizer.step()``) to complete. If supplied,
+        ``producer_event`` is a separate, already-recorded dependency on the
+        optimizer update. The worker waits on both events on the D2H stream.
 
         The returned ``Future`` resolves to the same
         ``(await_restore, restore)`` tuple as ``stash_optimizer_state``.
@@ -1470,7 +1489,10 @@ class MemoryStashingManager:
         ]:
             torch.cuda.set_device(device)
             return cls.stash_optimizer_state(
-                optimizer, sync_event=sync_event, num_slices=num_slices
+                optimizer,
+                sync_event=sync_event,
+                num_slices=num_slices,
+                producer_event=producer_event,
             )
 
         cls._optimizer_stash_async = True

@@ -1864,6 +1864,49 @@ class TestStashOptimizerStateSliced(unittest.TestCase):
                             f"State {key} not restored correctly",
                         )
 
+    def test_sliced_stash_waits_for_both_streams(self) -> None:
+        optimizer = self._adam_with_state()
+        weight = optimizer.param_groups[0]["params"][0]
+        first = optimizer.state[weight]["exp_avg"]
+        second = optimizer.state[weight]["exp_avg_sq"]
+        producer = torch.cuda.Stream(device=self.device)
+        caller = torch.cuda.Stream(device=self.device)
+        for threaded in (False, True):
+            for slow_producer in (False, True):
+                with self.subTest(threaded=threaded, slow_producer=slow_producer):
+                    first.zero_()
+                    second.zero_()
+                    producer.wait_stream(torch.cuda.current_stream())
+                    caller.wait_stream(torch.cuda.current_stream())
+                    # Each stream owns a different moment. Alternate which write
+                    # is outstanding so neither dependency can mask the other.
+                    with torch.cuda.stream(producer):
+                        if slow_producer:
+                            torch.cuda._sleep(20_000_000)
+                        first.fill_(3.0)
+                        ready = producer.record_event()
+                    with torch.cuda.stream(caller):
+                        if not slow_producer:
+                            torch.cuda._sleep(20_000_000)
+                        second.fill_(7.0)
+                        if threaded:
+                            wait, _ = (
+                                MemoryStashingManager.stash_optimizer_state_threaded(
+                                    optimizer, num_slices=2, producer_event=ready
+                                ).result()
+                            )
+                        else:
+                            wait, _ = MemoryStashingManager.stash_optimizer_state(
+                                optimizer, num_slices=2, producer_event=ready
+                            )
+                    self.assertTrue(first.is_cpu and second.is_cpu)
+                    MemoryStashingManager.restore_optimizer_state_next()
+                    MemoryStashingManager.restore_optimizer_state_next()
+                    wait(None)
+                    self.assertTrue(first.is_cuda and second.is_cuda)
+                    self.assertTrue(torch.equal(first, torch.full_like(first, 3.0)))
+                    self.assertTrue(torch.equal(second, torch.full_like(second, 7.0)))
+
     def test_sliced_stash_registers_one_callback_per_slice(self) -> None:
         optimizer = self._adam_with_state()
         MemoryStashingManager.stash_optimizer_state(optimizer, num_slices=2)
