@@ -110,6 +110,7 @@ USE_ONE_TBE_PER_TABLE: str = "use_one_tbe_per_table"
 TRITON_UVM_ONLY_FUSED_PARAMS: frozenset[str] = frozenset(
     {
         "forward_block_limit",
+        "table_alignment_bytes",
         "uvm_cache_lookup_block_limit",
         "uvm_cache_materialize_block_limit",
         "uvm_cache_populate_block_limit",
