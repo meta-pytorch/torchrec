@@ -7,12 +7,17 @@
 
 
 import unittest
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from fbgemm_gpu.split_embedding_configs import EmbOptimType
+from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
+    SplitTableBatchedEmbeddingBagsCodegen,
+)
 from torch._C._distributed_c10d import Backend as C10dBackend
 from torch.distributed.device_mesh import BackendConfig
 from torch.distributed.remote_device import _remote_device
@@ -43,6 +48,7 @@ from torchrec.modules.embedding_modules import (
     EmbeddingBagCollection,
     EmbeddingCollection,
 )
+from torchrec.optim.keyed import CombinedOptimizer
 
 
 class MockModule(nn.Module):
@@ -616,6 +622,68 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
 
         dmp._restore_stashed_sync_tensors.assert_not_called()
         dmp._allreduce_tensors.assert_not_called()
+
+    def test_gradient_sync_rejects_conventional_weight_state_sync(self) -> None:
+        dmp = self._dmp_shell(MockModule())
+        dmp._replica_gradient_sync_enabled = True
+        dmp._ctxs = []
+
+        with self.assertRaisesRegex(RuntimeError, "cannot run"):
+            dmp.sync()
+
+    def _gradient_sync_shell(self, dtype: torch.dtype) -> tuple[DMPCollection, Any]:
+        flat_weight = torch.zeros(6, 2, dtype=dtype)
+        kernel = MagicMock(spec=SplitTableBatchedEmbeddingBagsCodegen)
+        # Set explicitly: an installed fbgemm_gpu release can predate the method.
+        kernel.enable_none_fp32_gradients = MagicMock()
+        kernel.optimizer = EmbOptimType.NONE
+        kernel.weights_dev = flat_weight
+        kernel.split_embedding_weights.return_value = [flat_weight[:4], flat_weight[4:]]
+        kernel.table_names = ["table_0", "table_1"]
+        kernel.weights_physical_offsets = [0, 8]
+        dmp = self._dmp_shell(MockModule())
+        dmp._replica_gradient_sync_enabled = False
+        dmp._optim = CombinedOptimizer([])
+        dmp._ctxs = cast(
+            Any,
+            [
+                SimpleNamespace(
+                    replica_pg=MagicMock(spec=dist.ProcessGroup),
+                    modules_to_sync=[(kernel, None)],
+                )
+            ],
+        )
+        return dmp, kernel
+
+    def test_replica_gradient_sync_keeps_fp32_gradients(self) -> None:
+        dmp, kernel = self._gradient_sync_shell(torch.float16)
+
+        dmp.enable_replica_gradient_sync(lr=0.1, eps=1e-8)
+
+        kernel.enable_none_fp32_gradients.assert_called_once_with()
+        self.assertTrue(dmp._replica_gradient_sync_enabled)
+
+    def test_replica_gradient_sync_requires_fbgemm_fp32_gradient_support(
+        self,
+    ) -> None:
+        dmp, kernel = self._gradient_sync_shell(torch.float16)
+        del kernel.enable_none_fp32_gradients
+
+        with self.assertRaisesRegex(RuntimeError, "enable_none_fp32_gradients"):
+            dmp.enable_replica_gradient_sync(lr=0.1, eps=1e-8)
+        self.assertFalse(dmp._replica_gradient_sync_enabled)
+
+    def test_replica_gradient_sync_rejects_bf16_tbe_weights(self) -> None:
+        dmp, kernel = self._gradient_sync_shell(torch.bfloat16)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"supports only FP32 and FP16 TBE weights, got torch\.bfloat16 for "
+            r"tables \['table_0\.0', 'table_1\.1'\]",
+        ):
+            dmp.enable_replica_gradient_sync(lr=0.1, eps=1e-8)
+        self.assertFalse(dmp._replica_gradient_sync_enabled)
+        kernel.enable_none_fp32_gradients.assert_not_called()
 
     def test_sync_keeps_default_allreduce_for_non_triton_module(self) -> None:
         dmp = self._dmp_shell(MockModule())
@@ -1194,6 +1262,7 @@ class TestDMPCollectionSyncExclusion(unittest.TestCase):
 
         stub = MagicMock()
         stub._ctxs = ctxs
+        stub._replica_gradient_sync_enabled = False
         synced: "list[DMPCollectionContext]" = []
         stub._sync = lambda ctx, include_optimizer_state=True: synced.append(ctx)
         stub._sync_mcc_modules = MagicMock()
