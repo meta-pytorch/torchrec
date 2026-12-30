@@ -18,7 +18,7 @@ from torch.distributed.device_mesh import BackendConfig
 from torch.distributed.remote_device import _remote_device
 from torch.distributed.tensor import DTensor
 from torchrec.distributed.embedding_types import EmbeddingComputeKernel
-from torchrec.distributed.model_parallel import DMPCollection
+from torchrec.distributed.model_parallel import _sync_tensors_by_dtype, DMPCollection
 from torchrec.distributed.sharding_plan import (
     construct_module_sharding_plan,
     table_wise,
@@ -66,6 +66,51 @@ class MockSyncableEmbeddingKernel(nn.Module):
 
     def get_optimizer_state(self) -> list[dict[str, torch.Tensor]]:
         return [{"sum": self.optimizer_state}]
+
+
+class MockFlatEmbeddingKernel(MockSyncableEmbeddingKernel):
+    """Like a device TBE: its per-table weights and ``sum`` states are views of
+    one ``weights_dev`` and one ``momentum1_dev`` buffer."""
+
+    def __init__(self, rows: tuple[int, ...] = (3, 5), dim: int = 4) -> None:
+        super().__init__()
+        self._rows = rows
+        self._dim = dim
+        self.weights_dev = torch.zeros(sum(rows) * dim, dtype=torch.float16)
+        self.momentum1_dev = torch.zeros(sum(rows))
+
+    def split_embedding_weights(self) -> list[torch.Tensor]:
+        views, offset = [], 0
+        for rows in self._rows:
+            size = rows * self._dim
+            views.append(self.weights_dev[offset : offset + size].view(rows, -1))
+            offset += size
+        return views
+
+    def get_optimizer_state(self) -> list[dict[str, torch.Tensor]]:
+        states, offset = [], 0
+        for rows in self._rows:
+            states.append({"sum": self.momentum1_dev[offset : offset + rows]})
+            offset += rows
+        return states
+
+
+class MockFlatKernelWithTableOutsideBuffer(MockFlatEmbeddingKernel):
+    def split_embedding_weights(self) -> list[torch.Tensor]:
+        outside = torch.zeros(2, self._dim, dtype=torch.float16)
+        return super().split_embedding_weights() + [outside]
+
+
+class MockFlatKernelWithStatesOutsideBuffer(MockFlatEmbeddingKernel):
+    def get_optimizer_state(self) -> list[dict[str, torch.Tensor]]:
+        return [{"sum": torch.zeros(rows)} for rows in self._rows]
+
+
+class MockFlatKernelWithoutSumStates(MockFlatEmbeddingKernel):
+    """Like a TBE whose optimizer keeps no ``sum`` state, e.g. SGD."""
+
+    def get_optimizer_state(self) -> list[dict[str, torch.Tensor]]:
+        return [{} for _ in self._rows]
 
 
 class MockLookupContainer(nn.Module):
@@ -138,6 +183,22 @@ class MockManagedCollisionKernel(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self._table_to_tbe_and_index = {"table_0": (MagicMock(), 0)}
+
+
+def _num_tensors(tensors_by_dtype: dict[torch.dtype, list[torch.Tensor]]) -> int:
+    return sum(len(tensors) for tensors in tensors_by_dtype.values())
+
+
+def _flat_sync_tensors(
+    *kernels: MockFlatEmbeddingKernel,
+) -> tuple[
+    dict[torch.dtype, list[torch.Tensor]], dict[torch.dtype, list[torch.Tensor]]
+]:
+    """What a flat sync of ``kernels`` all-reduces: their buffers."""
+    return (
+        {torch.float16: [kernel.weights_dev for kernel in kernels]},
+        {torch.float32: [kernel.momentum1_dev for kernel in kernels]},
+    )
 
 
 class TestDMPCollectionConfig(unittest.TestCase):
@@ -490,6 +551,8 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
         nn.Module.__init__(dmp)
         dmp._all_reduce_hook = None
         dmp._dmp_wrapped_module = module
+        dmp._sync_groups = {}
+        dmp._flat_sync = False
         return dmp
 
     def test_marked_triton_kernel_discovery_caches_sync_tensors_once(self) -> None:
@@ -687,7 +750,7 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
 
     def test_sync_rejects_unknown_groups_and_both_selectors(self) -> None:
         dmp = self._dmp_shell(MockModule())
-        dmp._sync_group_names = {"g"}
+        dmp._sync_groups = {"g": set()}
 
         with self.assertRaisesRegex(ValueError, "Unknown sync group"):
             dmp.sync(group="other")
@@ -701,7 +764,7 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
         context = self._context()
         context.hash_zch_modules = [(MockManagedCollisionKernel(), "table_0")]
         dmp._ctxs = [context]
-        dmp._sync_group_names = {"g"}
+        dmp._sync_groups = {"g": set()}
         dmp._sync = MagicMock()
         dmp._sync_mcc_modules = MagicMock()
 
@@ -778,7 +841,6 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
         context = self._context()
         context.modules_to_sync = [(kernel, chunked)]
         dmp._ctxs = [context]
-        dmp._sync_group_names = set()
 
         # A type and its subclass both select the subclass instance's kernel.
         with self.assertRaisesRegex(ValueError, "share embedding kernels"):
@@ -788,7 +850,108 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
 
         self.assertEqual(context.sync_group_tensors, {})
         self.assertEqual(context.sync_tensors_outside_group, {})
-        self.assertEqual(dmp._sync_group_names, set())
+        self.assertEqual(dmp._sync_groups, {})
+
+    def test_flat_sync_tensors_are_the_device_buffers_of_each_kernel(self) -> None:
+        kernel = MockFlatEmbeddingKernel()
+        without_states = MockFlatKernelWithoutSumStates()
+
+        weights, states = _sync_tensors_by_dtype(
+            [(kernel, kernel), (without_states, without_states)], flat=True
+        )
+
+        self.assertEqual(
+            weights, {torch.float16: [kernel.weights_dev, without_states.weights_dev]}
+        )
+        self.assertEqual(states, {torch.float32: [kernel.momentum1_dev]})
+
+    def test_flat_sync_keeps_per_table_tensors_its_buffers_do_not_hold(self) -> None:
+        empty_momentum = MockFlatEmbeddingKernel()
+        empty_momentum.momentum1_dev = torch.zeros(0)
+        larger_weights_dev = MockFlatEmbeddingKernel()
+        larger_weights_dev.weights_dev = torch.zeros(
+            larger_weights_dev.weights_dev.numel() + 4, dtype=torch.float16
+        )
+        larger_momentum1_dev = MockFlatEmbeddingKernel()
+        larger_momentum1_dev.momentum1_dev = torch.zeros(
+            larger_momentum1_dev.momentum1_dev.numel() + 1
+        )
+        for case, kernel in (
+            ("table outside weights_dev", MockFlatKernelWithTableOutsideBuffer()),
+            ("states outside momentum1_dev", MockFlatKernelWithStatesOutsideBuffer()),
+            ("weights_dev larger than its tables", larger_weights_dev),
+            ("momentum1_dev larger than its states", larger_momentum1_dev),
+            ("empty momentum1_dev", empty_momentum),
+            ("no weights_dev", MockSyncableEmbeddingKernel()),
+        ):
+            with self.subTest(case):
+                weights, states = _sync_tensors_by_dtype([(kernel, kernel)], flat=True)
+
+                self.assertEqual(
+                    (_num_tensors(weights), _num_tensors(states)),
+                    (
+                        len(kernel.split_embedding_weights()),
+                        len(kernel.get_optimizer_state()),
+                    ),
+                )
+
+    def test_flat_sync_keeps_the_weights_a_parent_picks(self) -> None:
+        kernel = MockFlatEmbeddingKernel()
+        container = MockChunkAwareLookupContainer(kernel)
+
+        weights, _ = _sync_tensors_by_dtype([(kernel, container)], flat=True)
+
+        self.assertEqual(weights, {torch.float32: container.sync_weight_chunks})
+
+    def test_flat_sync_and_sync_groups_build_every_sync_in_either_order(
+        self,
+    ) -> None:
+        for flat_first in (True, False):
+            with self.subTest(flat_first=flat_first):
+                grouped = MockFlatEmbeddingKernel()
+                kept = MockFlatEmbeddingKernel()
+                root = nn.Module()
+                root.selected = MockLookupContainer(grouped)
+                root.sibling = MockModuleWithRegisteredLookup(kept)
+                dmp = self._dmp_shell(root)
+                context = self._context()
+                dmp._ctxs = [context]
+                dmp._group_sharded_modules([context])
+                dmp._cache_sync_tensors([context])
+
+                if flat_first:
+                    self.assertEqual(dmp.set_flat_sync(True), 2)
+                    self.assertEqual(
+                        dmp.set_sync_groups({"g": MockLookupContainer}), {"g": 1}
+                    )
+                else:
+                    self.assertEqual(
+                        dmp.set_sync_groups({"g": MockLookupContainer}), {"g": 2}
+                    )
+                    self.assertEqual(dmp.set_flat_sync(True), 2)
+
+                self.assertEqual(
+                    (context.weights_by_dtype, context.optimizer_tensors_by_dtype),
+                    _flat_sync_tensors(grouped, kept),
+                )
+                self.assertEqual(
+                    context.sync_group_tensors, {"g": _flat_sync_tensors(grouped)}
+                )
+                self.assertEqual(
+                    context.sync_tensors_outside_group, {"g": _flat_sync_tensors(kept)}
+                )
+
+                # Turning flat sync off keeps the group, and clearing the groups
+                # keeps flat sync.
+                self.assertEqual(dmp.set_flat_sync(False), 4)
+                self.assertEqual(dmp._num_sync_weight_tensors("g"), 2)
+                dmp.set_flat_sync(True)
+                self.assertEqual(dmp.set_sync_groups({}), {})
+                self.assertEqual(context.sync_group_tensors, {})
+                self.assertEqual(
+                    (context.weights_by_dtype, context.optimizer_tensors_by_dtype),
+                    _flat_sync_tensors(grouped, kept),
+                )
 
     def test_sync_keeps_default_allreduce_for_non_triton_module(self) -> None:
         dmp = self._dmp_shell(MockModule())
