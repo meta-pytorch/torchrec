@@ -685,6 +685,24 @@ class TestDMPCollectionSyncTensors(unittest.TestCase):
         self.assertFalse(dmp._replica_gradient_sync_enabled)
         kernel.enable_none_fp32_gradients.assert_not_called()
 
+    def test_row_exchange_options_require_sparse_row_exchange(self) -> None:
+        dmp = self._dmp_shell(MockModule())
+        dmp._replica_gradient_sync_enabled = False
+        dmp._ctxs = []
+
+        options: tuple[dict[str, Any], ...] = (
+            {"early_exchange": True},
+            {"apply_before_next_lookup": True},
+            {"exchange_all_gather": True},
+            {"exchange_min_ctas": 16},
+            {"use_backward_lr": True},
+        )
+        for option in options:
+            with self.subTest(option=option):
+                with self.assertRaisesRegex(ValueError, "require sparse_row_exchange"):
+                    dmp.enable_replica_gradient_sync(lr=0.1, eps=1e-8, **option)
+        self.assertFalse(dmp._replica_gradient_sync_enabled)
+
     def test_sync_keeps_default_allreduce_for_non_triton_module(self) -> None:
         dmp = self._dmp_shell(MockModule())
         dmp._custom_all_reduce = None
