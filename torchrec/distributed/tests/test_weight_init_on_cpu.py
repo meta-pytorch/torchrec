@@ -11,6 +11,7 @@ import unittest
 from typing import cast, List
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from fbgemm_gpu.split_embedding_configs import SparseType
 from fbgemm_gpu.split_table_batched_embeddings_ops_training import (
@@ -253,6 +254,7 @@ class WeightInitOnCpuTest(unittest.TestCase):
         self.device = torch.device("cuda:0")
         torch.cuda.set_device(self.device)
         self.pg = init_distributed_single_host(backend="nccl", rank=0, world_size=1)
+        self.addCleanup(dist.destroy_process_group)
 
         self.embedding_config = [
             EmbeddingBagConfig(
