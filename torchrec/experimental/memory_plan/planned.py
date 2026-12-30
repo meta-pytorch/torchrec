@@ -33,6 +33,7 @@ STATS: tuple[str, ...] = (
     "requests",
     "live_bytes",
     "deferred_frees",
+    "release_calls",
 )
 
 
@@ -77,12 +78,20 @@ class PlannedPool:
     def stats(self) -> dict[str, int]:
         return dict(zip(STATS, forwarding.ops().plan_stats()))
 
+    def footprint_adjustment(self) -> int:
+        """Bytes to add to torch.cuda reserved reads: none, the wrapper
+        already reports the arena in the device stats."""
+        return 0
+
     def min_size(self) -> int:
         return forwarding.ops().plan_min_size()
 
     def large_handles(self) -> int:
         """64 MiB handles the arena has mapped (the rest uses 2 MiB handles)."""
         return forwarding.ops().plan_large_handles()
+
+    def release_idle(self) -> int:
+        return forwarding.ops().plan_release_idle()
 
     def dump_log(self, path: str) -> int:
         return forwarding.ops().plan_log_dump(path)
