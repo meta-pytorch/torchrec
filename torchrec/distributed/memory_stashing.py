@@ -1312,11 +1312,12 @@ class MemoryStashingManager:
         sync_event: Optional[torch.cuda.Event] = None,
         num_slices: int = 1,
         min_stash_tensor_bytes: int = DEFAULT_MIN_STASH_TENSOR_BYTES,
+        max_stash_bytes: int | None = None,
     ) -> Tuple[
         Callable[[Optional[torch.Tensor]], None],
         Callable[[Optional[torch.Tensor]], None],
     ]:
-        """
+        r"""
         Stash optimizer state tensors from HBM to CPU asynchronously.
 
         Starts an async copy of optimizer state tensors from GPU (HBM) to CPU
@@ -1345,6 +1346,11 @@ class MemoryStashingManager:
                 tensor before slicing (default 1 MiB). Zero includes all nonempty
                 CUDA tensors. A custom cutoff keeps a shared storage resident
                 if any of its optimizer tensors falls below the cutoff.
+            max_stash_bytes (int, optional): Cap selected local optimizer-state
+                storage across all slices. ``None`` retains the original selection.
+                Only contiguous tensors covering an entire resizable storage
+                with a single eligible entry can be selected. Zero selects
+                nothing; a negative budget is invalid. Tensors are never split.
 
         Returns:
             A tuple of two callback functions:
@@ -1374,6 +1380,8 @@ class MemoryStashingManager:
         tensors = _collect_optimizer_state_tensors(
             optimizer.state, min_stash_tensor_bytes
         )
+        if max_stash_bytes is not None:
+            tensors = _select_optimizer_stash_tensors(tensors, max_stash_bytes)
         cls._optimizer_num_slices = num_slices
 
         cls._log_once(
@@ -1381,6 +1389,7 @@ class MemoryStashingManager:
             {
                 "optimizer": type(optimizer).__name__,
                 "min_stash_tensor_bytes": str(min_stash_tensor_bytes),
+                "max_stash_bytes": str(max_stash_bytes),
                 "num_tensors": str(len(tensors)),
             },
             technique=OptimizationTechnique.OMS,
@@ -1452,12 +1461,13 @@ class MemoryStashingManager:
         optimizer: torch.optim.Optimizer,
         num_slices: int = 1,
         min_stash_tensor_bytes: int = DEFAULT_MIN_STASH_TENSOR_BYTES,
+        max_stash_bytes: int | None = None,
     ) -> "Future[Tuple[Callable[[Optional[torch.Tensor]], None], Callable[[Optional[torch.Tensor]], None]]]":
-        """
+        r"""
         Submit ``stash_optimizer_state`` to a background thread.
 
-        The worker applies the same inclusive ``min_stash_tensor_bytes`` cutoff
-        as inline stashing, before partitioning the selected state.
+        The worker applies the same ``min_stash_tensor_bytes`` cutoff and
+        ``max_stash_bytes`` budget as inline stashing, before slicing.
 
         Records a CUDA event on the caller's current stream before submitting,
         so the D2H stream in the background thread correctly waits for all
@@ -1482,6 +1492,7 @@ class MemoryStashingManager:
                 sync_event=sync_event,
                 num_slices=num_slices,
                 min_stash_tensor_bytes=min_stash_tensor_bytes,
+                max_stash_bytes=max_stash_bytes,
             )
 
         cls._optimizer_stash_async = True
@@ -1613,6 +1624,47 @@ def _partition_tensors_into_slices(
         bin_bytes[idx] += group_bytes(group)
 
     return [b for b in bins if b]
+
+
+def _select_optimizer_stash_tensors(
+    tensors: Sequence[torch.Tensor],
+    max_stash_bytes: int,
+) -> List[torch.Tensor]:
+    """Pick the largest tensors that fit the budget, before slicing."""
+    if max_stash_bytes < 0:
+        raise ValueError("max_stash_bytes must be non-negative")
+    # The pinned copy stores logical values in contiguous order. Restoring it
+    # must also preserve the original byte layout for other views and DCP.
+    by_storage: dict[int, torch.Tensor | None] = {}
+    for tensor in tensors:
+        storage = tensor.untyped_storage()
+        key = storage._cdata
+        if key in by_storage:
+            # Two eligible entries can describe the same bytes differently.
+            by_storage[key] = None
+        elif (
+            tensor.nbytes == storage.nbytes()
+            and tensor.storage_offset() == 0
+            and tensor.is_contiguous()
+            and not tensor.is_conj()
+            and not tensor.is_neg()
+            and not tensor.requires_grad
+            and not tensor.is_inference()
+            and storage.resizable()
+        ):
+            by_storage[key] = tensor
+        else:
+            by_storage[key] = None
+    candidates = [t for t in by_storage.values() if t is not None]
+    # Prefer fewer copies and keep traversal order for equal-sized candidates.
+    candidates.sort(key=lambda tensor: tensor.nbytes, reverse=True)
+    selected = []
+    remaining = max_stash_bytes
+    for tensor in candidates:
+        if tensor.nbytes <= remaining:
+            selected.append(tensor)
+            remaining -= tensor.nbytes
+    return selected
 
 
 def _collect_cuda_tensors_from_value(

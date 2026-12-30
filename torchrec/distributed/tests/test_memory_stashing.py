@@ -34,12 +34,59 @@ from torchrec.distributed.memory_stashing import (
     _collect_cuda_tensors_from_value,
     _DEFAULT_CHUNK_SIZE_BYTES,
     _partition_tensors_into_slices,
+    _select_optimizer_stash_tensors,
     chunked_copy_,
     MemoryStashingManager,
 )
 from torchrec.distributed.model_parallel import DMPCollection
 from torchrec.modules.embedding_configs import DataType, EmbeddingBagConfig, PoolingType
 from torchrec.modules.embedding_modules import EmbeddingBagCollection
+
+
+class TestOptimizerStashBudget(unittest.TestCase):
+    def test_packs_largest_whole_storages_within_budget(self) -> None:
+        mib = 1 << 20
+        small = torch.empty(2 * mib, dtype=torch.uint8)
+        large = torch.empty(3 * mib, dtype=torch.uint8)
+        oversize = torch.empty(6 * mib, dtype=torch.uint8)
+        tied = torch.empty(3 * mib, dtype=torch.uint8)
+        candidates = [small, oversize, large, tied]
+        selected = _select_optimizer_stash_tensors(candidates, 5 * mib)
+        self.assertEqual([id(t) for t in selected], [id(large), id(small)])
+        self.assertEqual(_select_optimizer_stash_tensors(candidates, 0), [])
+
+    def test_budget_skips_unsafe_layouts(self) -> None:
+        external = torch.frombuffer(bytearray(64), dtype=torch.uint8)
+        transposed = torch.empty(4, 4).t()
+        conjugate = torch.empty(8, dtype=torch.complex64).conj()
+        grad = torch.empty(16, requires_grad=True)
+        with torch.inference_mode():
+            inference = torch.empty(16)
+        self.assertEqual(
+            _select_optimizer_stash_tensors(
+                [external, transposed, conjugate, grad, inference], 320
+            ),
+            [],
+        )
+
+    def test_budget_skips_repeated_storage(self) -> None:
+        shared = torch.empty(4, 4)
+        other = torch.empty_like(shared)
+        for alias in (shared, shared.view(-1), shared.t()):
+            with self.subTest(stride=alias.stride()):
+                selected = _select_optimizer_stash_tensors(
+                    [shared, alias, other], 2 * shared.nbytes
+                )
+                self.assertEqual([id(t) for t in selected], [id(other)])
+
+    def test_skips_tensors_smaller_than_their_storage(self) -> None:
+        mib = 1 << 20
+        whole = torch.empty(3 * mib, dtype=torch.uint8)
+        halves = torch.empty(4 * mib, dtype=torch.uint8).chunk(2)
+        # Only one half fits; taking it would free the other without a copy.
+        selected = _select_optimizer_stash_tensors([*halves, whole], 3 * mib)
+        self.assertEqual([id(t) for t in selected], [id(whole)])
+        self.assertEqual(_select_optimizer_stash_tensors(halves, 3 * mib), [])
 
 
 class TestStashTensors(unittest.TestCase):
@@ -53,6 +100,52 @@ class TestStashTensors(unittest.TestCase):
 
     def tearDown(self) -> None:
         MemoryStashingManager.reset()
+
+    def test_budget_below_minimum_and_sub_mib_override(self) -> None:
+        param = nn.Parameter(torch.ones(1, device=self.device))
+        optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
+        small = torch.randn(128, device=self.device)
+        original = small.clone()
+        empty = torch.empty(0, device=self.device)
+        optimizer.state[param].update(small=small, empty=empty)
+        budget = small.nbytes
+        for minimum in (None, budget + 1, budget, 0):
+            with self.subTest(minimum=minimum):
+                if minimum is None:
+                    wait, _ = MemoryStashingManager.stash_optimizer_state(
+                        optimizer, num_slices=2, max_stash_bytes=budget
+                    )
+                else:
+                    wait, _ = MemoryStashingManager.stash_optimizer_state(
+                        optimizer,
+                        num_slices=2,
+                        min_stash_tensor_bytes=minimum,
+                        max_stash_bytes=budget,
+                    )
+                self.assertEqual(small.is_cpu, minimum in (budget, 0))
+                self.assertTrue(empty.is_cuda)
+                MemoryStashingManager.restore_optimizer_state()
+                wait(None)
+                self.assertTrue(torch.equal(small, original))
+
+    def test_capped_optimizer_stash_moves_only_selected_state(self) -> None:
+        param = nn.Parameter(torch.ones(1, device=self.device))
+        optimizer = torch.optim.Adam([param], foreach=True)
+        selected = torch.full((3 << 20,), 7, dtype=torch.uint8, device=self.device)
+        resident = torch.full((2 << 20,), 9, dtype=torch.uint8, device=self.device)
+        optimizer.state[param].update(selected=selected, resident=resident)
+
+        await_restore, _ = MemoryStashingManager.stash_optimizer_state(
+            optimizer, max_stash_bytes=4 << 20
+        )
+        self.assertFalse(selected.is_cuda)
+        self.assertTrue(resident.is_cuda)
+
+        MemoryStashingManager.restore_optimizer_state_next()
+        await_restore(None)
+        self.assertTrue(selected.is_cuda)
+        torch.testing.assert_close(selected, torch.full_like(selected, 7))
+        torch.testing.assert_close(resident, torch.full_like(resident, 9))
 
     def test_basic_stash_and_restore(self) -> None:
         """Test basic stash and restore with a single tensor."""
@@ -944,6 +1037,77 @@ class TestStashOptimizerState(unittest.TestCase):
             MemoryStashingManager.stash_optimizer_state_threaded(
                 optimizer, min_stash_tensor_bytes=-1
             ).result()
+
+    def test_negative_budget_rejected_before_stash(self) -> None:
+        optimizer = torch.optim.SGD(
+            [nn.Parameter(torch.ones(1, device=self.device))], lr=0.1, foreach=True
+        )
+        with self.assertRaisesRegex(ValueError, "max_stash_bytes"):
+            MemoryStashingManager.stash_optimizer_state(optimizer, max_stash_bytes=-1)
+        with self.assertRaisesRegex(ValueError, "max_stash_bytes"):
+            MemoryStashingManager.stash_optimizer_state_threaded(
+                optimizer, max_stash_bytes=-1
+            ).result()
+
+    def test_budget_keeps_transposed_state_and_checkpoint_view_resident(self) -> None:
+        for threaded in (False, True):
+            with self.subTest(threaded=threaded):
+                param = nn.Parameter(torch.ones(1, device=self.device))
+                optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
+                backing = torch.arange(1 << 19, device=self.device, dtype=torch.float32)
+                moment = backing.view(512, 1024).t()
+                captured = backing[9:109]
+                before = backing.clone()
+                stride = moment.stride()
+                safe = torch.full((1 << 18,), 7.0, device=self.device)
+                optimizer.state[param] = {"moment": moment, "safe": safe}
+                if threaded:
+                    wait, _ = MemoryStashingManager.stash_optimizer_state_threaded(
+                        optimizer, max_stash_bytes=moment.nbytes
+                    ).result()
+                else:
+                    wait, _ = MemoryStashingManager.stash_optimizer_state(
+                        optimizer, max_stash_bytes=moment.nbytes
+                    )
+                try:
+                    self.assertIsNone(
+                        MemoryStashingManager.staged_cpu_view_for(captured)
+                    )
+                    self.assertTrue(moment.is_cuda)
+                    self.assertTrue(safe.is_cpu)
+                    self.assertTrue(torch.equal(captured, before[9:109]))
+                finally:
+                    MemoryStashingManager.restore_optimizer_state()
+                    wait(None)
+                self.assertEqual(moment.stride(), stride)
+                self.assertTrue(torch.equal(backing, before))
+                self.assertTrue(torch.equal(safe, torch.full_like(safe, 7.0)))
+
+    def test_budget_restores_a_small_view_of_a_stashed_tensor(self) -> None:
+        for threaded in (False, True):
+            with self.subTest(threaded=threaded):
+                param = nn.Parameter(torch.ones(1, device=self.device))
+                optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
+                large = torch.randn(1 << 19, device=self.device)
+                view = large[100:200]
+                originals = [large.clone(), view.clone()]
+                optimizer.state[param] = {"large": large, "view": view}
+                if threaded:
+                    wait, _ = MemoryStashingManager.stash_optimizer_state_threaded(
+                        optimizer, max_stash_bytes=2 << 20
+                    ).result()
+                else:
+                    wait, _ = MemoryStashingManager.stash_optimizer_state(
+                        optimizer, max_stash_bytes=2 << 20
+                    )
+                self.assertTrue(large.is_cpu)
+                staged = MemoryStashingManager.staged_cpu_view_for(view)
+                self.assertIsNotNone(staged)
+                torch.testing.assert_close(staged, originals[1].cpu())
+                MemoryStashingManager.restore_optimizer_state()
+                wait(None)
+                self.assertTrue(torch.equal(large, originals[0]))
+                self.assertTrue(torch.equal(view, originals[1]))
 
     def test_sparse_momentum_stays_resident(self) -> None:
         # The momentum's dense size is 128 bytes, then 4 MiB.
@@ -1967,6 +2131,49 @@ class TestStashOptimizerStateSliced(unittest.TestCase):
                             f"State {key} not restored correctly",
                         )
 
+    def test_budget_applies_before_slicing_on_worker(self) -> None:
+        param = nn.Parameter(torch.ones(1, device=self.device))
+        optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
+        shared, first, second, extra, small = [
+            torch.full((size << 20,), size, dtype=torch.uint8, device=self.device)
+            for size in (6, 3, 2, 2, 1)
+        ]
+        optimizer.state[param].update(
+            nested=[shared, first, {"alias": shared[:1], "other": second}],
+            extra=extra,
+            small=small,
+        )
+        # 3 + 2 MiB fit. The other 2 MiB would exceed the shared budget;
+        # the remaining 1 MiB slot is big enough for small but below the cutoff.
+        await_restore, _ = MemoryStashingManager.stash_optimizer_state_threaded(
+            optimizer,
+            num_slices=2,
+            min_stash_tensor_bytes=2 << 20,
+            max_stash_bytes=6 << 20,
+        ).result()
+        self.assertTrue(shared.is_cuda and extra.is_cuda and small.is_cuda)
+        self.assertTrue(first.is_cpu and second.is_cpu)
+        MemoryStashingManager.restore_optimizer_state_next()
+        self.assertTrue(first.is_cuda and second.is_cpu)
+        MemoryStashingManager.restore_optimizer_state()
+        await_restore(None)
+        for tensor, size in zip(
+            (shared, first, second, extra, small), (6, 3, 2, 2, 1), strict=True
+        ):
+            self.assertTrue(tensor.is_cuda)
+            torch.testing.assert_close(tensor, torch.full_like(tensor, size))
+
+    def test_zero_budget_keeps_state_resident(self) -> None:
+        optimizer = self._adam_with_state()
+        original = self._clone_state(optimizer)
+        await_restore, _ = MemoryStashingManager.stash_optimizer_state(
+            optimizer, num_slices=2, max_stash_bytes=0
+        )
+        self._assert_restored(optimizer, original)
+        self.assertFalse(MemoryStashingManager._optimizer_state_restore_callbacks)
+        MemoryStashingManager.restore_optimizer_state()
+        await_restore(None)
+
     def test_sliced_stash_registers_one_callback_per_slice(self) -> None:
         optimizer = self._adam_with_state()
         MemoryStashingManager.stash_optimizer_state(optimizer, num_slices=2)
@@ -2309,6 +2516,38 @@ class TestCheckpointWhileStashed(unittest.TestCase):
         self.assertIsNotNone(cpu_src)
         assert cpu_src is not None
         torch.testing.assert_close(cpu_src, original.cpu())
+
+    def test_budgeted_dtensor_checkpoint_only_redirects_selected_state(self) -> None:
+        mesh = DeviceMesh("cuda", [0])
+        param = nn.Parameter(torch.ones(1, device=self.device))
+        optimizer = torch.optim.SGD([param], lr=0.1, foreach=True)
+        moments = [
+            DTensor.from_local(
+                torch.randn(rows, 512, device=self.device),
+                mesh,
+                [Replicate()],
+                run_check=False,
+            )
+            for rows in (512, 1024, 1536)
+        ]
+        optimizer.state[param] = {"moments": moments}
+        captured = [moment.to_local() for moment in moments]
+        originals = [t.clone() for t in captured]
+        wait, _ = MemoryStashingManager.stash_optimizer_state(
+            optimizer, min_stash_tensor_bytes=2 << 20, max_stash_bytes=4 << 20
+        )
+        for t in captured[:2]:
+            self.assertIsNone(MemoryStashingManager.staged_cpu_view_for(t))
+            self.assertGreater(t.untyped_storage().nbytes(), 0)
+        self.assertEqual(captured[2].untyped_storage().nbytes(), 0)
+        staged = MemoryStashingManager.staged_cpu_view_for(captured[2])
+        self.assertIsNotNone(staged)
+        torch.testing.assert_close(staged, originals[2].cpu())
+        MemoryStashingManager.restore_optimizer_state()
+        wait(None)
+        for t, expected in zip(captured, originals, strict=True):
+            self.assertTrue(torch.equal(t, expected))
+            self.assertIsNone(MemoryStashingManager.staged_cpu_view_for(t))
 
     def test_cutoff_redirects_only_eligible_dtensor_state(self) -> None:
         mesh = DeviceMesh("cuda", [0])
