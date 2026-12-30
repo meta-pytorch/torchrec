@@ -11,6 +11,7 @@ import copy
 import logging
 import pdb  # noqa
 import sys
+import warnings
 from collections import OrderedDict
 from collections.abc import Collection, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -748,6 +749,19 @@ def add_params_from_parameter_sharding(
     """
     if fused_params is None:
         fused_params = {}
+
+    if (
+        fused_params.get("optimizer") == EmbOptimType.EXACT_ROWWISE_ADAGRAD
+        and parameter_sharding.sharding_type
+        in (ShardingType.COLUMN_WISE.value, ShardingType.TABLE_COLUMN_WISE.value)
+        and len(parameter_sharding.ranks or []) > 1
+    ):
+        warnings.warn(
+            "RowWiseAdagrad computes the mean squared gradient separately for each "
+            "column shard. Updates can differ from those for the full row. "
+            "Use table-wise or row-wise sharding to keep each row together.",
+            stacklevel=2,
+        )
 
     if parameter_sharding.compute_kernel not in {
         EmbeddingComputeKernel.FUSED.value,

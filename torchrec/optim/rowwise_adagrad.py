@@ -26,6 +26,11 @@ class RowWiseAdagrad(Optimizer):
     embedding row. Since we only need to store state for an embedding row, rather than every single
     parameter, we can have drastic memory savings (factor of embedding_dim).
 
+    With a fused optimizer on a column-wise sharded table, each shard maintains
+    its own accumulator per row. The mean squared gradient is taken over that
+    shard's columns, so changing the column partition can change the update.
+    Table-wise and row-wise sharding keep all columns of a row together.
+
     Note that this implementation does not currently support sparse gradients.
 
     Args:
