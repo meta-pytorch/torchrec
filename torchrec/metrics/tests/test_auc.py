@@ -306,6 +306,40 @@ class AUCMetricValueTest(unittest.TestCase):
         multiple_batch = self.auc.compute()["auc-DefaultTask|window_auc"]
         torch.allclose(expected_auc, multiple_batch)
 
+    def test_calc_auc_tied_predictions(self) -> None:
+        # Tied predictions must not depend on the order of the tied samples:
+        # every tied positive/negative pair counts 1/2, as in
+        # sklearn.metrics.roc_auc_score.
+        for labels, predictions, weights, expected in [
+            ([0, 0, 1, 1], [0.5] * 4, [1.0] * 4, 0.5),
+            ([1, 1, 0, 0], [0.5] * 4, [1.0] * 4, 0.5),
+            ([1, 0, 1, 0], [0.9, 0.5, 0.5, 0.1], [1.0] * 4, 0.875),
+            ([1, 1, 0, 0], [0.9, 0.5, 0.5, 0.1], [1.0] * 4, 0.875),
+            (
+                [0, 1, 0, 1, 1],
+                [0.2, 0.2, 0.7, 0.7, 0.9],
+                [2.0, 1.0, 1.0, 3.0, 0.5],
+                10 / 13.5,
+            ),
+        ]:
+            auc = AUCMetric(
+                world_size=1,
+                my_rank=0,
+                batch_size=len(labels),
+                tasks=[DefaultTaskInfo],
+            )
+            self.labels["DefaultTask"] = torch.tensor([labels], dtype=torch.float)
+            self.predictions["DefaultTask"] = torch.tensor([predictions])
+            self.weights["DefaultTask"] = torch.tensor([weights])
+            auc.update(**self.batches)
+            actual_auc = auc.compute()["auc-DefaultTask|window_auc"]
+            torch.testing.assert_close(
+                actual_auc,
+                torch.tensor([expected], dtype=torch.double),
+                check_dtype=False,
+                msg=f"labels={labels}, predictions={predictions}",
+            )
+
     def test_window_size_auc(self) -> None:
         # for determinisitc batches
         torch.manual_seed(0)
