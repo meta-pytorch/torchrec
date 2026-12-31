@@ -85,6 +85,21 @@ Check out the [Getting Started](https://pytorch.org/torchrec/setup-torchrec.html
    ```
 
 5. Test the installation.
+
+   **Verifying Your Installation**
+
+   To verify that TorchRec can be imported successfully, run:
+
+   ```bash
+   python -c "import torchrec; print('TorchRec imported successfully')"
+   ```
+
+   This verifies basic import functionality without initializing distributed workers or allocating large embedding tables.
+
+   The full installation test additionally initializes distributed workers and constructs an example model. On CPU, the float32 embedding weights across the model alone may require approximately 4.77 GiB of RAM, excluding other model allocations and process overhead. Actual per-process memory depends on sharding.
+
+   If the import check succeeds but the full installation test fails, investigate distributed initialization, available system memory, and runtime configuration before concluding that TorchRec was installed incorrectly.
+
    ```
    GPU mode
 
