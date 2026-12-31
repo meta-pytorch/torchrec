@@ -38,7 +38,7 @@ class TestRecallMetric(TestMetric):
     ) -> Dict[str, torch.Tensor]:
         predictions = predictions.double()
         true_pos_sum = torch.sum(weights * ((predictions >= 0.5) * labels))
-        false_neg_sum = torch.sum(weights * ((predictions <= 0.5) * (labels)))
+        false_neg_sum = torch.sum(weights * ((predictions < 0.5) * (labels)))
         return {
             "true_pos_sum": true_pos_sum,
             "false_neg_sum": false_neg_sum,
@@ -148,6 +148,17 @@ class RecallMetricValueTest(unittest.TestCase):
         self.recall.update(**self.batches)
         actual_recall = self.recall.compute()["recall-DefaultTask|window_recall"]
         torch.allclose(expected_recall, actual_recall)
+
+    def test_recall_at_threshold(self) -> None:
+        self.predictions["DefaultTask"] = torch.tensor([[0.5, 0.75, 0.25]])
+        self.labels["DefaultTask"] = torch.ones(1, 3)
+        self.weights["DefaultTask"] = torch.ones(1, 3)
+
+        self.recall.update(**self.batches)
+        actual_recall = self.recall.compute()["recall-DefaultTask|window_recall"]
+        torch.testing.assert_close(
+            actual_recall, torch.tensor([2 / 3], dtype=torch.double)
+        )
 
     def test_calc_recall_balanced(self) -> None:
         self.predictions["DefaultTask"] = torch.Tensor(
