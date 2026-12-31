@@ -1039,6 +1039,32 @@ class ConstructParameterShardingTest(unittest.TestCase):
             str(context.exception),
         )
 
+    def test_column_wise_ranks_not_filled(self) -> None:
+        """column_wise(ranks=...) must place one shard on every given rank or raise."""
+
+        # 40 / 4 = 10 columns per rank, which is not a multiple of 4, so the
+        # shard width is rounded up to 20 and only two shards are produced.
+        embedding_bag_config = [
+            EmbeddingBagConfig(
+                name="table_0",
+                feature_names=["feature_0"],
+                embedding_dim=40,
+                num_embeddings=1024,
+                data_type=DataType.FP32,
+            )
+        ]
+
+        with self.assertRaisesRegex(ValueError, "4 ranks"):
+            construct_module_sharding_plan(
+                EmbeddingBagCollection(tables=embedding_bag_config),
+                per_param_sharding={
+                    "table_0": column_wise(ranks=[0, 1, 2, 3]),
+                },
+                local_size=4,
+                world_size=4,
+                device_type="cuda",
+            )
+
     def test_column_wise_size_per_rank_with_device_types(self) -> None:
         """Test column_wise sharding with both size_per_rank and device_types parameters."""
 

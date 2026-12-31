@@ -506,9 +506,11 @@ def dynamic_sharding_test(
         ranks_per_tables_for_CW = []
         for table in tables:
 
-            # CW sharding
+            # CW sharding: column_wise needs a per-rank width that is a multiple of 4
             valid_candidates = [
-                i for i in range(1, world_size + 1) if table.embedding_dim % i == 0
+                i
+                for i in range(1, world_size + 1)
+                if table.embedding_dim % i == 0 and (table.embedding_dim // i) % 4 == 0
             ]
             ranks_per_tables_for_CW.append(random.choice(valid_candidates))
 
