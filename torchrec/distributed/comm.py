@@ -8,6 +8,7 @@
 
 import logging
 import os
+import re
 from contextlib import contextmanager
 from typing import cast, Iterator, List, Optional, Tuple
 
@@ -128,6 +129,26 @@ def _env2int(env_list: List[str], default: int = -1) -> int:
     return default
 
 
+def _slurm_local_size(world_size: int) -> Optional[int]:
+    # A nested launcher inherits the entire step environment. Only the launcher
+    # knows whether its workers are the Slurm tasks, even when their counts match.
+    if os.environ.get("TORCHREC_USE_SLURM_TOPOLOGY") != "1":
+        return None
+    # Only the first component describes placement across nodes. The group
+    # builder partitions consecutive global ranks into equal-sized node groups.
+    distribution = os.environ.get("SLURM_DISTRIBUTION", "")
+    if not re.match(r"block(?:[,:]|$)", distribution):
+        return None
+
+    layout = os.environ.get("SLURM_STEP_TASKS_PER_NODE", "")
+    match = re.fullmatch(r"([1-9][0-9]*)(?:\(x([1-9][0-9]*)\))?", layout)
+    if match:
+        tasks = int(match[1])
+        if tasks * int(match[2] or 1) == world_size:
+            return tasks
+    return None
+
+
 def get_local_size(world_size: Optional[int] = None) -> int:
     if world_size is None:
         world_size = dist.get_world_size()
@@ -145,11 +166,13 @@ def get_local_size(world_size: Optional[int] = None) -> int:
                 "OMPI_COMM_WORLD_LOCAL_SIZE",
                 "MV2_COMM_WORLD_LOCAL_SIZE",
             ],
-            8,
         )
     )
 
-    if local_size == -1 or world_size % local_size != 0:
+    if local_size == -1:
+        local_size = _slurm_local_size(world_size) or 8
+
+    if world_size % local_size != 0:
         logging.warning(
             "Could not determine LOCAL_WORLD_SIZE from environment, falling back to WORLD_SIZE."
         )
@@ -184,7 +207,18 @@ def get_local_rank(world_size: Optional[int] = None, rank: Optional[int] = None)
             -1,
         )
     )
+    if world_size is None:
+        world_size = dist.get_world_size()
     local_size = get_local_size(world_size)
+    if (
+        my_local_rank == -1
+        and "SLURM_LOCALID" in os.environ
+        and _slurm_local_size(world_size) == local_size
+    ):
+        try:
+            my_local_rank = _env2int(["SLURM_LOCALID"])
+        except ValueError:
+            my_local_rank = -1
 
     if my_local_rank == -1 or my_local_rank >= local_size:
         logging.warning(

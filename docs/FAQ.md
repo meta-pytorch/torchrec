@@ -31,6 +31,25 @@ Yes, TorchRec models can benefit from DTensor support in PyTorch distributed com
 
 ## Sharding and Distributed Training
 
+### How can a direct Slurm step supply the local worker size and rank?
+
+When each Slurm task runs one distributed worker and the global ranks follow
+Slurm task order, enable topology discovery on the worker command. For example,
+with four nodes and two tasks per node:
+
+```sh
+srun --nodes=4 --ntasks=8 --ntasks-per-node=2 --distribution=block \
+    env TORCHREC_USE_SLURM_TOPOLOGY=1 python train.py
+```
+
+The training script still initializes its PyTorch process group. TorchRec reads
+the uniform step layout and local task ID when the step total matches the world
+size and Slurm reports block placement across nodes. In this example the local
+size is two and the intra-node groups are the consecutive rank pairs.
+For nested launchers, leave the opt-in unset and use the worker launcher's
+topology. Explicit TorchRec overrides and torchrun or MPI local values take
+precedence.
+
 ### How do you choose the best sharding strategy for embedding tables?
 
 TorchRec offers multiple sharding strategies:
