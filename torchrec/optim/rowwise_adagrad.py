@@ -26,7 +26,7 @@ class RowWiseAdagrad(Optimizer):
     embedding row. Since we only need to store state for an embedding row, rather than every single
     parameter, we can have drastic memory savings (factor of embedding_dim).
 
-    Note that this implementation does not currently support sparse gradients.
+    Sparse (COO) gradients are supported only when ``sparse_gradients=True``.
 
     Args:
         params (iterable): iterable of parameters to optimize or dicts defining
@@ -38,6 +38,9 @@ class RowWiseAdagrad(Optimizer):
             numerical stability (default: 1e-10)
         maximize (bool, optional): maximize the params based on the objective, instead of
             minimizing (default: False)
+        sparse_gradients (bool, optional): apply row-sparse COO gradients, such
+            as those of ``nn.EmbeddingBag(sparse=True)``, to the rows they
+            touch. Otherwise a sparse gradient raises (default: False)
     """
 
     def __init__(
@@ -50,6 +53,7 @@ class RowWiseAdagrad(Optimizer):
         eps: float = 1e-10,
         *,
         maximize: bool = False,
+        sparse_gradients: bool = False,
         **unused,
     ) -> None:
         if not 0.0 <= lr:
@@ -75,6 +79,10 @@ class RowWiseAdagrad(Optimizer):
             initial_accumulator_value=initial_accumulator_value,
             maximize=maximize,
         )
+        if sparse_gradients:
+            # Only opted-in optimizers carry the key, so the param groups and
+            # state dicts of every other optimizer stay unchanged.
+            defaults["sparse_gradients"] = True
         super().__init__(params, defaults)
 
         for group in self.param_groups:
@@ -130,9 +138,13 @@ class RowWiseAdagrad(Optimizer):
             grads = []
             state_sums = []
             state_steps = []
+            sparse_params = []
 
             for p in group["params"]:
                 if p.grad is not None:
+                    if group.get("sparse_gradients", False) and p.grad.is_sparse:
+                        sparse_params.append(p)
+                        continue
                     params_with_grad.append(p)
                     grads.append(p.grad)
                     state = self.state[p]
@@ -150,6 +162,21 @@ class RowWiseAdagrad(Optimizer):
                 eps=group["eps"],
                 maximize=group["maximize"],
             )
+
+            for p in sparse_params:
+                state = self.state[p]
+                state["step"] += 1
+                _sparse_rowwise_adagrad(
+                    param=p,
+                    grad=p.grad,
+                    state_sum=state["sum"],
+                    lr=group["lr"],
+                    weight_decay=group["weight_decay"],
+                    lr_decay=group["lr_decay"],
+                    eps=group["eps"],
+                    maximize=group["maximize"],
+                    step=state["step"].item(),
+                )
 
         # pyrefly: ignore[bad-return]
         return loss
@@ -229,3 +256,37 @@ def _single_tensor_adagrad(
         clr = lr / (1 + (step - 1) * lr_decay)
 
         param.addcdiv_(grad, std, value=-clr)
+
+
+def _sparse_rowwise_adagrad(
+    param: Tensor,
+    grad: Tensor,
+    state_sum: Tensor,
+    *,
+    lr: float,
+    weight_decay: float,
+    lr_decay: float,
+    eps: float,
+    maximize: bool,
+    step: float,
+) -> None:
+    """Apply one row-wise Adagrad update from a row-sparse COO gradient."""
+    grad = grad.coalesce()
+    if grad.sparse_dim() != 1 or grad.dense_dim() != 1 or param.dim() != 2:
+        raise RuntimeError(
+            "Sparse RowWiseAdagrad requires a 2-D parameter and a COO gradient "
+            "with one sparse row dimension and one dense embedding dimension"
+        )
+    rows = grad.indices()[0]
+    values = grad.values()
+    if rows.numel() == 0:
+        return
+    values = values if not maximize else -values
+    if weight_decay != 0:
+        values = values.add(param.index_select(0, rows), alpha=weight_decay)
+
+    row_squares = values.square().mean(dim=1, keepdim=True)
+    state_sum.index_add_(0, rows, row_squares)
+    std = state_sum.index_select(0, rows).sqrt().add_(eps)
+    clr = lr / (1 + (step - 1) * lr_decay)
+    param.index_add_(0, rows, values / std, alpha=-clr)
