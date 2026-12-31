@@ -313,3 +313,20 @@ class GAUCMetricValueTest(unittest.TestCase):
                     actual_gauc, expected_gauc
                 )
             )
+
+    def test_calc_gauc_partially_tied_predictions(self) -> None:
+        # A negative tied with a positive counts 1/2, as in
+        # sklearn.metrics.roc_auc_score, whatever the order of the tied samples.
+        # Each session has one positive and one negative at the tied score 0.5,
+        # so its AUC is (1 + 1 + 1 + 0.5) / 4 = 0.875.
+        predictions = torch.tensor([[[0.9, 0.5, 0.5, 0.1]]])
+        for session_labels in ([1.0, 0.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0]):
+            labels = torch.tensor([[session_labels]])
+            gauc_res = compute_gauc_3d(
+                predictions, labels, torch.ones_like(predictions)
+            )
+            torch.testing.assert_close(
+                gauc_res["auc_sum"],
+                torch.tensor([0.875]),
+                msg=f"labels={session_labels}",
+            )
